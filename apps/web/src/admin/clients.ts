@@ -1,7 +1,9 @@
 import {
   formatKopeks,
+  formatPhoneDisplay,
   rubToKopeks,
   type AdminClientDto,
+  type AdminImpersonateResponse,
   type AdminNumberDto,
   type AdminTariffDto,
 } from '@finenumbers/shared';
@@ -86,9 +88,15 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         const numPills =
           c.numbers.length > 0
             ? `<div class="fn-number-pills">${c.numbers
-                .map((n) => `<span class="fn-number-pill">${escapeHtml(n)}</span>`)
+                .map((n) => `<span class="fn-number-pill">${escapeHtml(formatPhoneDisplay(n))}</span>`)
                 .join('')}</div>`
             : `<span class="fn-field-hint">Не назначены</span>`;
+        const canImpersonate = c.isActive && c.users.some((u) => u.isActive);
+        const impersonateTitle = !c.isActive
+          ? 'Клиент заблокирован — сначала активируйте его'
+          : !c.users.some((u) => u.isActive)
+            ? 'У клиента нет активных пользователей'
+            : 'Открыть клиентский кабинет от имени администратора';
 
         return `
           <tr>
@@ -120,6 +128,9 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
             </td>
             <td>
               <div class="fn-actions-row">
+                <button type="button" class="fn-btn-dark fn-btn-sm" data-action="impersonate" data-id="${c.id}" ${
+                  canImpersonate ? '' : 'disabled'
+                } title="${escapeHtml(impersonateTitle)}">Кабинет</button>
                 <button type="button" class="fn-btn-yellow fn-btn-sm" data-action="topup" data-id="${c.id}">Пополнить</button>
                 <button type="button" class="outline fn-btn-sm" data-action="numbers" data-id="${c.id}">Номера</button>
                 <button type="button" class="outline fn-btn-sm" data-action="edit" data-id="${c.id}">Изм.</button>
@@ -137,7 +148,8 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         const client = clients.find((c) => c.id === id);
         if (!client) return;
         const action = btn.dataset.action;
-        if (action === 'edit') openEditDialog(client);
+        if (action === 'impersonate') openImpersonateDialog(client);
+        else if (action === 'edit') openEditDialog(client);
         else if (action === 'numbers') openNumbersDialog(client);
         else if (action === 'topup') openTopupDialog(client);
         else if (action === 'password') openPasswordDialog(client);
@@ -216,7 +228,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
                         (n) => `
                           <label class="fn-checkbox-label">
                             <input type="checkbox" name="numbers" value="${escapeHtml(n.phoneNumber)}" />
-                            <span class="tabular">${escapeHtml(n.phoneNumber)}</span>
+                            <span class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</span>
                             <span class="fn-field-hint">
                               ${escapeHtml(n.cityName || n.regionName || '')}
                               · SMS: ${n.smsDomOut ? 'РФ ✓' : 'РФ ✗'} / ${n.smsIntOut ? 'МН ✓' : 'МН ✗'}
@@ -360,7 +372,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
                             <input type="checkbox" name="numbers" value="${escapeHtml(n.phoneNumber)}" ${
                               assignedSet.has(n.phoneNumber) ? 'checked' : ''
                             } />
-                            <span class="tabular" style="font-weight:600">${escapeHtml(n.phoneNumber)}</span>
+                            <span class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</span>
                             <span class="fn-field-hint">
                               ${escapeHtml(n.cityName || n.regionName || '')}
                               · SMS: ${n.smsDomOut ? 'РФ ✓' : 'РФ ✗'} / ${n.smsIntOut ? 'МН ✓' : 'МН ✗'} / ${n.smsIn ? 'Вх ✓' : 'Вх ✗'}
@@ -503,6 +515,73 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         showToast('Пароль успешно обновлён', 'success');
       } catch (err) {
         showToast(err instanceof ApiError ? err.message : 'Ошибка сброса пароля', 'danger');
+      }
+    });
+  };
+
+  const openImpersonateDialog = (client: AdminClientDto) => {
+    const primaryUser = client.users.find((u) => u.isActive);
+    const dialog = openDialog(
+      'admin-dialog',
+      `Вход в кабинет клиента: ${client.companyName}`,
+      `
+        <div class="fn-form-stack">
+          <div class="fn-alert" data-variant="warning">
+            Вы открываете <strong>полнофункциональный клиентский кабинет</strong> компании «${escapeHtml(client.companyName)}».
+            Все действия (отправка одиночных SMS, запуск XLSX-рассылок) выполняются от имени клиента и списывают средства с его баланса.
+          </div>
+          <div class="fn-field-hint">
+            Пользователь: <strong>${escapeHtml(primaryUser ? `${primaryUser.fullName || primaryUser.email} (${primaryUser.email})` : '—')}</strong><br/>
+            Доступный баланс: <strong class="tabular">${escapeHtml(formatKopeks(client.availableKopeks))}</strong>
+          </div>
+          <div class="fn-field-hint">
+            Вход фиксируется в журнале аудита. Сессия привязана к вашей текущей админ-сессии, действует до 2 часов и автоматически завершается при выходе из админ-панели.
+          </div>
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="button" class="fn-btn-yellow" id="confirm-impersonate-btn">Открыть кабинет</button>
+          </div>
+        </div>
+      `,
+    );
+
+    const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-impersonate-btn');
+    confirmBtn?.addEventListener('click', async () => {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = 'Открытие…';
+
+      // Open blank tab synchronously on user click to avoid popup blockers
+      const popup = window.open('about:blank', '_blank');
+      if (popup) {
+        try {
+          popup.opener = null;
+        } catch {
+          // Ignore cross-browser restrictions
+        }
+      }
+
+      try {
+        const res = await apiRequest<AdminImpersonateResponse>(
+          `/api/admin/clients/${client.id}/impersonate`,
+          { method: 'POST' },
+        );
+        closeDialog('admin-dialog');
+        showToast(`Открыт кабинет клиента «${res.companyName}»`, 'success');
+        if (popup && !popup.closed) {
+          popup.location.href = res.redirectUrl || '/';
+        } else {
+          window.location.href = res.redirectUrl || '/';
+        }
+      } catch (err) {
+        if (popup && !popup.closed) {
+          popup.close();
+        }
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = 'Открыть кабинет';
+        showToast(
+          err instanceof ApiError ? err.message : 'Не удалось открыть клиентский кабинет',
+          'danger',
+        );
       }
     });
   };

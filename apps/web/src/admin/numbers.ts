@@ -1,4 +1,4 @@
-import type { AdminNumberDto } from '@finenumbers/shared';
+import { formatPhoneDisplay, type AdminNumberDto } from '@finenumbers/shared';
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
 import { escapeHtml, formatDateTime, showToast } from '../lib/dom';
 import type { AdminAppContext } from './main';
@@ -29,7 +29,7 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
         </label>
         <label class="fn-field" style="flex:1 1 240px;max-width:360px">
           <span>Поиск по номеру или клиенту</span>
-          <input type="search" id="num-search" placeholder="7939… или название компании" />
+          <input type="search" id="num-search" placeholder="+7 (939)… или название компании" />
         </label>
         <button type="button" class="outline fn-btn-sm" id="num-refresh-btn">Обновить список</button>
       </div>
@@ -84,8 +84,10 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       if (f === 'free' && n.assignedClientId !== null) return false;
       if (f === 'assigned' && n.assignedClientId === null) return false;
       if (q) {
-        const hay = `${n.phoneNumber} ${n.assignedClientName ?? ''} ${n.regionName ?? ''} ${n.cityName ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        const qDigits = q.replace(/\D/g, '');
+        const formatted = formatPhoneDisplay(n.phoneNumber);
+        const hay = `${n.phoneNumber} ${formatted} ${n.assignedClientName ?? ''} ${n.regionName ?? ''} ${n.cityName ?? ''}`.toLowerCase();
+        if (!hay.includes(q) && !(qDigits.length >= 2 && n.phoneNumber.includes(qDigits))) return false;
       }
       return true;
     });
@@ -99,7 +101,7 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       .map(
         (n) => `
           <tr>
-            <td class="tabular" style="font-weight:600">${escapeHtml(n.phoneNumber)}</td>
+            <td class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</td>
             <td>${escapeHtml([n.regionName, n.cityName].filter(Boolean).join(', ') || '—')}</td>
             <td>
               <span class="fn-status" data-variant="${n.blockStatus === 'active' ? 'success' : 'neutral'}">

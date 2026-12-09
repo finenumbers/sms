@@ -115,10 +115,25 @@ export function normalizePhone(input: string): PhoneNormalizationResult {
   };
 }
 
-export function formatPhoneDisplay(normalized: string): string {
-  const digits = normalized.replace(/\D/g, '');
-  if (digits.length === 11 && digits.startsWith('7')) {
+export function formatPhoneDisplay(value: string): string {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return '';
+
+  // Keep alphanumeric sender IDs (e.g. "Sberbank", "Alfa123") intact
+  if (/[A-Za-zА-Яа-яЁё]/.test(raw)) {
+    return raw;
+  }
+
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 11 && (digits.startsWith('7') || digits.startsWith('8'))) {
     return `+7 (${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7, 9)}-${digits.slice(9, 11)}`;
   }
-  return digits.length > 0 ? `+${digits}` : normalized;
+  if (digits.length === 10 && digits.startsWith('9')) {
+    return `+7 (${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6, 8)}-${digits.slice(8, 10)}`;
+  }
+  // Keep short numeric service codes (e.g. "900", "1010") without "+"
+  if (digits.length > 0 && digits.length < 7) {
+    return raw;
+  }
+  return digits.length > 0 ? `+${digits}` : raw;
 }

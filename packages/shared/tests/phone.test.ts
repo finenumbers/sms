@@ -87,6 +87,13 @@ describe('normalizePhone', () => {
 
   it('formats normalized phones for display', () => {
     expect(formatPhoneDisplay('79991112233')).toBe('+7 (999) 111-22-33');
+    expect(formatPhoneDisplay('+79991112233')).toBe('+7 (999) 111-22-33');
+    expect(formatPhoneDisplay('89991112233')).toBe('+7 (999) 111-22-33');
+    expect(formatPhoneDisplay('9991112233')).toBe('+7 (999) 111-22-33');
     expect(formatPhoneDisplay('375291234567')).toBe('+375291234567');
+    expect(formatPhoneDisplay('900')).toBe('900');
+    expect(formatPhoneDisplay('Sberbank')).toBe('Sberbank');
+    expect(formatPhoneDisplay('Alfa123')).toBe('Alfa123');
+    expect(formatPhoneDisplay('')).toBe('');
   });
 });

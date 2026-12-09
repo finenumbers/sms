@@ -6,7 +6,7 @@ import {
   type ClientMeResponse,
 } from '@finenumbers/shared';
 import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
-import { showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
+import { formatDateTime, showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
 import { mountOutgoingSingle } from './outgoing-single';
 import { mountOutgoingBulk } from './outgoing-bulk';
 import { mountIncoming } from './incoming';
@@ -58,6 +58,11 @@ function updateBalanceUI(balance: ClientBalanceResponse): void {
 async function refreshBalance(): Promise<ClientBalanceResponse | null> {
   try {
     const balance = await apiRequest<ClientBalanceResponse>('/api/client/balance');
+    // Guard against stale tab if an impersonating admin switched to another client in another tab
+    if (balance.clientId !== undefined && currentMe && balance.clientId !== currentMe.client.id) {
+      window.location.reload();
+      return null;
+    }
     updateBalanceUI(balance);
     return balance;
   } catch {
@@ -171,26 +176,53 @@ async function bootstrap(): Promise<void> {
     const companyEl = document.getElementById('top-company');
     const userEl = document.getElementById('top-user');
     const versionEl = document.getElementById('app-version');
+    const logoutBtn = document.getElementById('logout-btn');
+    const impBanner = document.getElementById('impersonation-banner');
+    const impText = document.getElementById('impersonation-banner-text');
+    const impExitBtn = document.getElementById('impersonation-exit-btn');
 
     if (companyEl) companyEl.textContent = me.client.companyName;
     if (userEl) userEl.textContent = me.user.fullName || me.user.email;
     if (versionEl) versionEl.textContent = `Версия ${me.appVersion || '1.0.0'}`;
 
+    const isImpersonating = Boolean(me.impersonation);
+    if (isImpersonating && me.impersonation) {
+      setAuthRedirectPath('/admin#clients');
+      if (impBanner) impBanner.hidden = false;
+      if (impText) {
+        impText.textContent = `Режим администратора (${me.impersonation.adminFullName}) · Кабинет «${me.client.companyName}» · Доступ до ${formatDateTime(me.impersonation.expiresAt)}`;
+      }
+      if (logoutBtn) {
+        logoutBtn.textContent = 'Вернуться в админку';
+      }
+    }
+
     updateBalanceUI({
+      clientId: me.client.id,
       balanceKopeks: me.client.balanceKopeks,
       heldKopeks: me.client.heldKopeks,
       availableKopeks: me.client.availableKopeks,
     });
 
-    const logoutBtn = document.getElementById('logout-btn');
-    logoutBtn?.addEventListener('click', async () => {
+    const handleLogout = async () => {
       try {
         await apiRequest('/api/auth/logout', { method: 'POST', redirectOn401: false });
       } catch {
         // Ignore logout network errors
       }
-      window.location.href = '/login';
-    });
+      window.location.href = isImpersonating ? '/admin#clients' : '/login';
+    };
+
+    logoutBtn?.addEventListener('click', () => void handleLogout());
+    impExitBtn?.addEventListener('click', () => void handleLogout());
+
+    if (isImpersonating) {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          void refreshBalance();
+        }
+      });
+    }
 
     window.addEventListener('hashchange', renderRoute);
     renderRoute();

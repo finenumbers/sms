@@ -68,15 +68,24 @@ export interface ClientAccountDto {
   tariff: ClientTariffDto;
 }
 
+export interface ClientImpersonationDto {
+  adminId: number;
+  adminEmail: string;
+  adminFullName: string;
+  expiresAt: string;
+}
+
 export interface ClientMeResponse {
   user: ClientUserDto;
   client: ClientAccountDto;
   numbers: ClientNumberDto[];
   csrfToken: string;
   appVersion: string;
+  impersonation?: ClientImpersonationDto;
 }
 
 export interface ClientBalanceResponse {
+  clientId?: number;
   balanceKopeks: number;
   heldKopeks: number;
   availableKopeks: number;
@@ -279,6 +288,14 @@ export interface AdminNumberDto {
   lastSyncedAt: string;
 }
 
+export interface AdminImpersonateResponse {
+  ok: true;
+  redirectUrl: string;
+  clientId: number;
+  companyName: string;
+  expiresAt: string;
+}
+
 export interface AdminBillingSummaryDto {
   totalBalanceKopeks: number;
   totalHeldKopeks: number;
@@ -364,4 +381,89 @@ export interface QueueStatsDto {
 
 export interface QueueHealthDto {
   queues: QueueStatsDto[];
+}
+
+export type AdminSmsTaskKind = 'outgoing' | 'incoming';
+
+export interface AdminSmsTaskDto {
+  kind: AdminSmsTaskKind;
+  id: string;
+  clientId: number;
+  clientCompanyName: string;
+  campaignId: number | null;
+  campaignName: string | null;
+  senderNumber: string;
+  recipientNumber: string;
+  text: string;
+  pdu: number;
+  status: OutgoingMessageStatus | 'received';
+  billingStatus: BillingStatus | null;
+  heldKopeks: number;
+  chargedKopeks: number;
+  providerMessageId: string | null;
+  providerErrorRaw: string | null;
+  eventsCount: number;
+  hasUndocumentedData: boolean;
+  createdAt: string;
+}
+
+export interface AdminSmsProcedureEventDto {
+  id: number;
+  eventType: string;
+  source: string;
+  statusSummary: string;
+  rawPayload: unknown;
+  rawText: string | null;
+  extraFields: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface AdminQueueJobDto {
+  id: string;
+  name: string;
+  state: string;
+  retryCount: number;
+  retryLimit: number;
+  createdOn: string | null;
+  startedOn: string | null;
+  completedOn: string | null;
+  data: unknown;
+  output: unknown;
+}
+
+export interface AdminSmsTaskDetailDto {
+  kind: AdminSmsTaskKind;
+  id: string;
+  clientId: number;
+  clientCompanyName: string;
+  clientContactName: string;
+  campaignId: number | null;
+  campaignName: string | null;
+  senderNumber: string;
+  recipientNumber: string;
+  text: string;
+  direction: PhoneDirection | null;
+  estimatedPdu: number | null;
+  actualPdu: number | null;
+  pdu: number;
+  pricePerPduKopeks: number | null;
+  heldKopeks: number;
+  chargedKopeks: number;
+  status: OutgoingMessageStatus | 'received';
+  billingStatus: BillingStatus | null;
+  providerMessageId: string | null;
+  providerSent: boolean | null;
+  providerDelivered: boolean | null;
+  clientErrorMessage: string | null;
+  providerErrorRaw: string | null;
+  createdAt: string;
+  sentAt: string | null;
+  deliveredAt: string | null;
+  expiresAt: string | null;
+  updatedAt: string | null;
+  receivedAt: string | null;
+  procedureEvents: AdminSmsProcedureEventDto[];
+  relatedWebhooks: ProviderWebhookLogDto[];
+  ledgerTransactions: ClientLedgerTransactionDto[];
+  queueJobs: AdminQueueJobDto[];
 }

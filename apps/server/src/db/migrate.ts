@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   actor_type VARCHAR(16) NOT NULL CHECK (actor_type IN ('admin', 'client')),
   actor_id INTEGER NOT NULL,
   csrf_token VARCHAR(128) NOT NULL,
+  impersonated_by_admin_id INTEGER REFERENCES admins(id) ON DELETE CASCADE,
+  impersonator_session_id VARCHAR(128) REFERENCES sessions(id) ON DELETE CASCADE,
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -201,6 +203,41 @@ CREATE TABLE IF NOT EXISTS provider_webhook_logs (
 CREATE INDEX IF NOT EXISTS idx_webhook_logs_received_at ON provider_webhook_logs(received_at DESC);
 
 ALTER TABLE system_settings DROP COLUMN IF EXISTS runexis_mode;
+
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS impersonated_by_admin_id INTEGER REFERENCES admins(id) ON DELETE CASCADE;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS impersonator_session_id VARCHAR(128) REFERENCES sessions(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_sessions_impersonator ON sessions(impersonator_session_id) WHERE impersonator_session_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+  id SERIAL PRIMARY KEY,
+  admin_id INTEGER REFERENCES admins(id) ON DELETE SET NULL,
+  action VARCHAR(64) NOT NULL,
+  target_client_id INTEGER REFERENCES clients(id) ON DELETE SET NULL,
+  target_client_user_id INTEGER REFERENCES client_users(id) ON DELETE SET NULL,
+  ip_address VARCHAR(128),
+  user_agent TEXT,
+  details JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sms_procedure_events (
+  id SERIAL PRIMARY KEY,
+  direction VARCHAR(16) NOT NULL CHECK (direction IN ('outgoing', 'incoming')),
+  outgoing_message_id UUID REFERENCES outgoing_messages(id) ON DELETE CASCADE,
+  incoming_message_id INTEGER REFERENCES incoming_messages(id) ON DELETE CASCADE,
+  provider_message_id VARCHAR(128),
+  event_type VARCHAR(48) NOT NULL,
+  source VARCHAR(32) NOT NULL,
+  status_summary TEXT NOT NULL DEFAULT '',
+  raw_payload JSONB,
+  raw_text TEXT,
+  extra_fields JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_sms_proc_events_outgoing ON sms_procedure_events(outgoing_message_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sms_proc_events_incoming ON sms_procedure_events(incoming_message_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sms_proc_events_provider_id ON sms_procedure_events(provider_message_id);
 `;
 
 export async function runMigrations(pool: Pool = getPool()): Promise<void> {

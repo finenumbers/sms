@@ -32,6 +32,7 @@ export function renderStatusBadge(status: string): string {
     sending: { label: 'Отправка', variant: 'warning' },
     sent: { label: 'Отправлено', variant: 'warning' },
     delivered: { label: 'Доставлено', variant: 'success' },
+    received: { label: 'Получено', variant: 'success' },
     failed: { label: 'Ошибка', variant: 'danger' },
     expired: { label: 'Истёк срок', variant: 'neutral' },
     processing: { label: 'В процессе', variant: 'warning' },
@@ -52,12 +53,12 @@ export function renderBillingBadge(
     return `<span class="fn-money-neutral">Списано ${escapeHtml(formatKopeks(chargedKopeks))}</span>`;
   }
   if (billingStatus === 'held') {
-    return `<span class="fn-status" data-variant="warning">В резерве ${escapeHtml(formatKopeks(heldKopeks))}</span>`;
+    return `<span class="fn-money-muted">В резерве ${escapeHtml(formatKopeks(heldKopeks))}</span>`;
   }
   if (billingStatus === 'released') {
-    return `<span class="fn-status" data-variant="neutral">Возвращено 0,00 ₽</span>`;
+    return `<span class="fn-money-muted">Возвращено 0,00 ₽</span>`;
   }
-  return `<span class="fn-status" data-variant="neutral">${escapeHtml(billingStatus)}</span>`;
+  return `<span class="fn-money-muted">${escapeHtml(billingStatus)}</span>`;
 }
 
 export function txTypeLabel(txType: string): string {

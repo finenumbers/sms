@@ -1,3 +1,4 @@
+import { formatPhoneDisplay } from '@finenumbers/shared';
 import ExcelJS from 'exceljs';
 
 export interface ExportOutgoingRow {
@@ -73,8 +74,8 @@ export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Prom
   ws.columns = [
     { header: 'Дата и время', key: 'createdAt', width: 20 },
     { header: 'Тип / Рассылка', key: 'campaign', width: 26 },
-    { header: 'Отправитель', key: 'sender', width: 16 },
-    { header: 'Получатель', key: 'recipient', width: 16 },
+    { header: 'Отправитель', key: 'sender', width: 20 },
+    { header: 'Получатель', key: 'recipient', width: 20 },
     { header: 'Текст', key: 'text', width: 48 },
     { header: 'PDU', key: 'pdu', width: 8 },
     { header: 'Статус доставки', key: 'status', width: 18 },
@@ -95,8 +96,8 @@ export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Prom
     ws.addRow({
       createdAt: formatDateRu(r.createdAt),
       campaign: r.campaignName ?? 'Одиночное SMS',
-      sender: r.senderNumber,
-      recipient: r.recipientNumber,
+      sender: formatPhoneDisplay(r.senderNumber),
+      recipient: formatPhoneDisplay(r.recipientNumber),
       text: r.text,
       pdu: r.pdu,
       status: STATUS_LABELS[r.status] ?? r.status,
@@ -144,8 +145,8 @@ export function exportOutgoingDetailsCsv(rows: ExportOutgoingRow[]): string {
       [
         formatDateRu(r.createdAt),
         r.campaignName ?? 'Одиночное SMS',
-        r.senderNumber,
-        r.recipientNumber,
+        formatPhoneDisplay(r.senderNumber),
+        formatPhoneDisplay(r.recipientNumber),
         r.text,
         String(r.pdu),
         STATUS_LABELS[r.status] ?? r.status,

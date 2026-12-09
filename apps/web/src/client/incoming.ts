@@ -1,4 +1,4 @@
-import type { ClientIncomingMessageDto, PaginatedResponse } from '@finenumbers/shared';
+import { formatPhoneDisplay, type ClientIncomingMessageDto, type PaginatedResponse } from '@finenumbers/shared';
 import { apiRequest, buildQuery } from '../lib/api';
 import { escapeHtml, formatDateTime, openDialog } from '../lib/dom';
 import type { ClientAppContext } from './main';
@@ -33,7 +33,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
             <option value="">Все номера</option>
             ${numbers
               .map(
-                (n) => `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(n.phoneNumber)}</option>`,
+                (n) => `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</option>`,
               )
               .join('')}
           </select>
@@ -108,8 +108,8 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
           (msg) => `
             <tr>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.receivedAt))}</td>
-              <td class="tabular">${escapeHtml(msg.senderNumber)}</td>
-              <td class="tabular">${escapeHtml(msg.receiverNumber)}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
               <td>
                 <span class="fn-text-clickable" data-inc-id="${msg.id}" style="display:inline-block;white-space:pre-wrap;word-break:break-word">${escapeHtml(msg.text)}</span>
               </td>
@@ -125,12 +125,12 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
           if (!found) return;
           openDialog(
             'client-dialog',
-            `Входящее SMS от ${found.senderNumber}`,
+            `Входящее SMS от ${formatPhoneDisplay(found.senderNumber)}`,
             `
               <div class="fn-form-stack">
                 <div class="fn-actions-row">
-                  <span><strong>От:</strong> ${escapeHtml(found.senderNumber)}</span>
-                  <span><strong>На номер:</strong> ${escapeHtml(found.receiverNumber)}</span>
+                  <span><strong>От:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
+                  <span><strong>На номер:</strong> ${escapeHtml(formatPhoneDisplay(found.receiverNumber))}</span>
                 </div>
                 <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
                 <div class="fn-field-hint">Получено: ${escapeHtml(formatDateTime(found.receivedAt))}</div>

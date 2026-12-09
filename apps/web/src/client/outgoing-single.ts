@@ -2,6 +2,7 @@ import {
   analyzeSmsText,
   calculateSmsCostKopeks,
   formatKopeks,
+  formatPhoneDisplay,
   hasTemplateVariables,
   normalizePhone,
   type ClientOutgoingMessageDto,
@@ -30,7 +31,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     : numbers
         .map(
           (n) =>
-            `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(n.phoneNumber)}${
+            `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}${
               n.smsDomOut ? '' : ' (исходящие отключены)'
             }</option>`,
         )
@@ -61,7 +62,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
                 type="text"
                 id="single-recipient"
                 name="recipientNumber"
-                placeholder="7XXXXXXXXXX или +7 (999) 123-45-67"
+                placeholder="+7 (999) 123-45-67"
                 autocomplete="off"
               />
               <span class="fn-field-hint" id="single-recipient-hint"></span>
@@ -180,8 +181,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
         direction = norm.direction;
         recipientHint.textContent =
           norm.direction === 'ru'
-            ? `Нормализовано: ${norm.normalized} (РФ)`
-            : `Нормализовано: +${norm.normalized} (Международный)`;
+            ? `Нормализовано: ${formatPhoneDisplay(norm.normalized)} (РФ)`
+            : `Нормализовано: ${formatPhoneDisplay(norm.normalized)} (Международный)`;
         recipientHint.style.color = 'var(--fn-muted)';
       }
     } else {
@@ -260,8 +261,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
           return `
             <tr>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.createdAt))}</td>
-              <td class="tabular">${escapeHtml(msg.senderNumber)}</td>
-              <td class="tabular">${escapeHtml(msg.recipientNumber)}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
               <td>${renderStatusBadge(msg.status)}${errHint}</td>
               <td class="tabular">
                 <div>${pdu} PDU</div>
@@ -281,12 +282,12 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
           if (!found) return;
           openDialog(
             'client-dialog',
-            `SMS на номер ${found.recipientNumber}`,
+            `SMS на номер ${formatPhoneDisplay(found.recipientNumber)}`,
             `
               <div class="fn-form-stack">
                 <div class="fn-actions-row">
-                  <span><strong>От:</strong> ${escapeHtml(found.senderNumber)}</span>
-                  <span><strong>Кому:</strong> ${escapeHtml(found.recipientNumber)}</span>
+                  <span><strong>От:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
+                  <span><strong>Кому:</strong> ${escapeHtml(formatPhoneDisplay(found.recipientNumber))}</span>
                   ${renderStatusBadge(found.status)}
                 </div>
                 <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>

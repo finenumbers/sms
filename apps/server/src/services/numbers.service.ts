@@ -1,4 +1,4 @@
-import type { AdminNumberDto } from '@finenumbers/shared';
+import { formatPhoneDisplay, type AdminNumberDto } from '@finenumbers/shared';
 import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { clientNumbers, clients, runexisNumbers } from '../db/schema.js';
@@ -199,9 +199,12 @@ export async function listAdminNumbers(
 
   if (filters.search && filters.search.trim().length > 0) {
     const q = filters.search.trim().toLowerCase();
+    const qDigits = q.replace(/\D/g, '');
     result = result.filter(
       (n) =>
         n.phoneNumber.toLowerCase().includes(q) ||
+        formatPhoneDisplay(n.phoneNumber).toLowerCase().includes(q) ||
+        (qDigits.length >= 2 && n.phoneNumber.includes(qDigits)) ||
         (n.cityName?.toLowerCase().includes(q) ?? false) ||
         (n.regionName?.toLowerCase().includes(q) ?? false) ||
         (n.assignedClientName?.toLowerCase().includes(q) ?? false),

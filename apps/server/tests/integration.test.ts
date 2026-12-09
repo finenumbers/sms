@@ -9,6 +9,7 @@ import { loadConfig } from '../src/config.js';
 import { createIsolatedDb, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import {
+  adminAuditLogs,
   balanceTransactions,
   clientNumbers,
   clients,
@@ -41,6 +42,7 @@ import {
 } from '../src/services/numbers.service.js';
 import {
   clearUploadStore,
+  dispatchOutgoingMessage,
   expireStaleHolds,
   sendSingleSms,
 } from '../src/services/sms.service.js';
@@ -250,6 +252,8 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
 
     await pool.query(`
       TRUNCATE TABLE
+        sms_procedure_events,
+        admin_audit_logs,
         provider_webhook_logs,
         balance_transactions,
         incoming_messages,
@@ -1051,5 +1055,383 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       totalScanned: 5,
       smsEnabledCount: 2,
     });
+  });
+
+  it('supports secure admin impersonation with cookie-binding, audit trail, cascade revocation, and formatted phone exports', async () => {
+    const { client, email, password } = await seedTestClientFixture(50_000);
+    const [user] = await db.select().from(clientUsers).where(eq(clientUsers.clientId, client.id));
+    const adminAuth = await loginAsAdmin();
+
+    // 1. Unauthenticated caller cannot impersonate
+    const unauthRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/admin/clients/${client.id}/impersonate`,
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    // 2. Regular client cannot impersonate
+    const normalClient = await loginAsClient(email, password);
+    const clientAttempt = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/admin/clients/${client.id}/impersonate`,
+      headers: {
+        cookie: normalClient.cookie,
+        'x-csrf-token': normalClient.csrfToken,
+      },
+    });
+    expect(clientAttempt.statusCode).toBe(401);
+
+    // Normal client /api/auth/me must NOT expose any impersonation field
+    const normalMe = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: normalClient.cookie },
+    });
+    expect(normalMe.statusCode).toBe(200);
+    expect(normalMe.json().impersonation).toBeUndefined();
+
+    // Record normal client's lastLoginAt to verify impersonation does not overwrite it
+    const [userBeforeImp] = await db
+      .select({ lastLoginAt: clientUsers.lastLoginAt })
+      .from(clientUsers)
+      .where(eq(clientUsers.id, user.id));
+
+    // 3. Admin without CSRF is rejected
+    const noCsrfImp = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/admin/clients/${client.id}/impersonate`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(noCsrfImp.statusCode).toBe(403);
+
+    // 4. Blocked client cannot be impersonated
+    await db.update(clients).set({ isActive: false }).where(eq(clients.id, client.id));
+    const blockedImp = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/admin/clients/${client.id}/impersonate`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(blockedImp.statusCode).toBe(400);
+    await db.update(clients).set({ isActive: true }).where(eq(clients.id, client.id));
+
+    // 5. Valid admin impersonation succeeds and issues HttpOnly fn_client_sid cookie
+    const impRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/admin/clients/${client.id}/impersonate`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(impRes.statusCode).toBe(200);
+    expect(impRes.headers['cache-control']).toBe('no-store');
+    expect(impRes.json()).toMatchObject({
+      ok: true,
+      redirectUrl: '/',
+      clientId: client.id,
+      companyName: client.companyName,
+    });
+
+    const impCookieObj = impRes.cookies.find((c) => c.name === 'fn_client_sid');
+    expect(impCookieObj?.value).toBeTruthy();
+    expect(impCookieObj?.httpOnly).toBe(true);
+    const impClientCookie = `fn_client_sid=${impCookieObj!.value}`;
+
+    // Verify lastLoginAt was NOT altered by impersonation
+    const [userAfterImp] = await db
+      .select({ lastLoginAt: clientUsers.lastLoginAt })
+      .from(clientUsers)
+      .where(eq(clientUsers.id, user.id));
+    expect(userAfterImp.lastLoginAt?.toISOString()).toBe(userBeforeImp.lastLoginAt?.toISOString());
+
+    // 6. Security check: stolen fn_client_sid alone (without matching fn_admin_sid) MUST fail with 401
+    const stolenAlone = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: impClientCookie },
+    });
+    expect(stolenAlone.statusCode).toBe(401);
+
+    const stolenBalance = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/balance',
+      headers: { cookie: impClientCookie },
+    });
+    expect(stolenBalance.statusCode).toBe(401);
+
+    // 7. Paired cookies (fn_client_sid + fn_admin_sid) grant full client cabinet access
+    const pairedCookie = `${impClientCookie}; ${adminAuth.cookie}`;
+    const impMeRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: pairedCookie },
+    });
+    expect(impMeRes.statusCode).toBe(200);
+    const impMe = impMeRes.json();
+    expect(impMe.client.id).toBe(client.id);
+    expect(impMe.impersonation).toMatchObject({
+      adminEmail: 'admin@finenumbers.com',
+    });
+
+    // Full functionality: send an SMS while impersonating (using client session CSRF)
+    const sendRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: pairedCookie,
+        'x-csrf-token': impMe.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '+7 (999) 123-45-67',
+        text: 'Impersonated test SMS',
+      },
+    });
+    expect(sendRes.statusCode).toBe(200);
+
+    // Formatted phone filtering & CSV export format check
+    const filteredOut = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/outgoing?recipient=${encodeURIComponent('+7 (999) 123-45-67')}`,
+      headers: { cookie: pairedCookie },
+    });
+    expect(filteredOut.statusCode).toBe(200);
+    expect(filteredOut.json().items).toHaveLength(1);
+
+    const csvRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/details/export?format=csv',
+      headers: { cookie: pairedCookie },
+    });
+    expect(csvRes.statusCode).toBe(200);
+    expect(csvRes.body).toContain('+7 (939) 112-59-68');
+    expect(csvRes.body).toContain('+7 (999) 123-45-67');
+
+    // 8. Exiting impersonation via /api/auth/logout ends client session but keeps admin session alive
+    const exitImp = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: {
+        cookie: pairedCookie,
+        'x-csrf-token': impMe.csrfToken,
+      },
+    });
+    expect(exitImp.statusCode).toBe(200);
+
+    const afterExitClientMe = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: pairedCookie },
+    });
+    expect(afterExitClientMe.statusCode).toBe(401);
+
+    const afterExitAdminMe = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/auth/me',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(afterExitAdminMe.statusCode).toBe(200);
+
+    // 9. Cascade revocation: admin logout immediately invalidates active impersonation session
+    const imp2Res = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/admin/clients/${client.id}/impersonate`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(imp2Res.statusCode).toBe(200);
+    const imp2Cookie = `fn_client_sid=${imp2Res.cookies.find((c) => c.name === 'fn_client_sid')!.value}`;
+    const paired2 = `${imp2Cookie}; ${adminAuth.cookie}`;
+
+    const adminLogout = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/auth/logout',
+      headers: {
+        cookie: paired2,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(adminLogout.statusCode).toBe(200);
+
+    const afterAdminLogout = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: paired2 },
+    });
+    expect(afterAdminLogout.statusCode).toBe(401);
+
+    // 10. Audit log recorded start and stop events
+    const audits = await db.select().from(adminAuditLogs);
+    const actions = audits.map((a) => a.action);
+    expect(actions.filter((a) => a === 'impersonate_start')).toHaveLength(2);
+    expect(actions.filter((a) => a === 'impersonate_stop')).toHaveLength(2);
+  });
+
+  it('serves Admin Details with outgoing & incoming tasks, full procedure events, undocumented fields, and unparsed webhooks', async () => {
+    const { client, email, password } = await seedTestClientFixture(50_000);
+    const adminAuth = await loginAsAdmin();
+    const clientAuth = await loginAsClient(email, password);
+
+    // Client cannot access /api/admin/details
+    const forbiddenClient = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/details',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(forbiddenClient.statusCode).toBe(401);
+
+    // Send an outgoing SMS and dispatch it
+    const sendRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '+7 (999) 555-44-33',
+        text: 'Diagnostic test outgoing',
+      },
+    });
+    expect(sendRes.statusCode).toBe(200);
+    const outgoingId = sendRes.json().message.id as string;
+
+    // With enableWorkers:false, enqueueSend dispatches inline; ensure sent and get providerMessageId
+    let [msgRow] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, outgoingId));
+    if (msgRow.status === 'queued') {
+      await dispatchOutgoingMessage(db, outgoingId, registry);
+      [msgRow] = await db
+        .select()
+        .from(outgoingMessages)
+        .where(eq(outgoingMessages.id, outgoingId));
+    }
+    expect(msgRow.status).toBe('sent');
+    const providerId = msgRow.providerMessageId!;
+
+    const [settingsRow] = await db
+      .select()
+      .from(systemSettings)
+      .where(sql`${systemSettings.id} = 1`);
+
+    // 1. Send a DLR webhook containing an undocumented field (e.g. operator_code, dlr_raw_hex)
+    const dlrHook = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      payload: {
+        sms_id: providerId,
+        delivered: true,
+        sent: true,
+        pdu: 1,
+        operator_code: 'MTS-RU',
+        undocumented_trace: { hop: 3, rawCode: '0x1F' },
+      },
+    });
+    expect(dlrHook.statusCode).toBe(200);
+
+    // 2. Also send an UNPARSED webhook mentioning the same providerId (cannot be parsed by documented schema)
+    const unparsedHook = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      payload: {
+        weird_notice: `unknown callback for ${providerId}`,
+        opaque_flag: 42,
+      },
+    });
+    expect(unparsedHook.statusCode).toBe(200);
+    expect(unparsedHook.json().received).toBe(0);
+
+    // 3. Deliver an inbound SMS webhook with undocumented fields
+    const inHook = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/inbound/${settingsRow.webhookSecret}`,
+      payload: {
+        sms_id: 'in-diag-777',
+        from_number: '79995554433',
+        to_number: '79391125968',
+        message: 'Ответ от абонента',
+        pdu: 1,
+        date: '2026-06-01 10:00:00',
+        carrier_tag: 'BEELINE-MO',
+      },
+    });
+    expect(inHook.statusCode).toBe(200);
+
+    // Query unified Admin Details list
+    const listAll = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/details',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(listAll.statusCode).toBe(200);
+    const listBody = listAll.json();
+    expect(listBody.total).toBe(2);
+
+    const outItem = listBody.items.find((i: { kind: string }) => i.kind === 'outgoing');
+    const inItem = listBody.items.find((i: { kind: string }) => i.kind === 'incoming');
+    expect(outItem).toBeTruthy();
+    expect(inItem).toBeTruthy();
+    expect(outItem.status).toBe('delivered');
+    expect(outItem.hasUndocumentedData).toBe(true);
+    expect(inItem.status).toBe('received');
+    expect(inItem.hasUndocumentedData).toBe(true);
+
+    // Filter by formatted phone number
+    const filteredList = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details?search=${encodeURIComponent('+7 (999) 555-44-33')}&clientId=${client.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(filteredList.statusCode).toBe(200);
+    expect(filteredList.json().total).toBe(2);
+
+    // Inspect outgoing task detail: full events + undocumented extraFields + unparsed webhook + ledger
+    const outDetailRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/outgoing/${outgoingId}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(outDetailRes.statusCode).toBe(200);
+    const outDetail = outDetailRes.json();
+    expect(outDetail.providerMessageId).toBe(providerId);
+    expect(outDetail.procedureEvents.map((e: { eventType: string }) => e.eventType)).toEqual([
+      'queued',
+      'send_response',
+      'dlr_webhook',
+    ]);
+    const dlrEvt = outDetail.procedureEvents.find(
+      (e: { eventType: string }) => e.eventType === 'dlr_webhook',
+    );
+    expect(dlrEvt.extraFields).toMatchObject({
+      operator_code: 'MTS-RU',
+      undocumented_trace: { hop: 3, rawCode: '0x1F' },
+    });
+    expect(outDetail.relatedWebhooks.some((w: { parsedOk: boolean }) => w.parsedOk === false)).toBe(
+      true,
+    );
+    expect(outDetail.ledgerTransactions.length).toBeGreaterThanOrEqual(2);
+
+    // Inspect incoming task detail: event + undocumented carrier_tag + related webhook
+    const inDetailRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/incoming/${inItem.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(inDetailRes.statusCode).toBe(200);
+    const inDetail = inDetailRes.json();
+    expect(inDetail.providerMessageId).toBe('in-diag-777');
+    expect(inDetail.procedureEvents).toHaveLength(1);
+    expect(inDetail.procedureEvents[0].extraFields).toMatchObject({
+      carrier_tag: 'BEELINE-MO',
+    });
+    expect(inDetail.relatedWebhooks).toHaveLength(1);
   });
 });

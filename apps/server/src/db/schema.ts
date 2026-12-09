@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   bigint,
   boolean,
   check,
@@ -80,13 +81,41 @@ export const sessions = pgTable(
     actorType: varchar('actor_type', { length: 16 }).notNull().$type<'admin' | 'client'>(),
     actorId: integer('actor_id').notNull(),
     csrfToken: varchar('csrf_token', { length: 128 }).notNull(),
+    impersonatedByAdminId: integer('impersonated_by_admin_id').references(() => admins.id, {
+      onDelete: 'cascade',
+    }),
+    impersonatorSessionId: varchar('impersonator_session_id', { length: 128 }).references(
+      (): AnyPgColumn => sessions.id,
+      { onDelete: 'cascade' },
+    ),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     index('idx_sessions_actor').on(table.actorType, table.actorId),
     index('idx_sessions_expires_at').on(table.expiresAt),
+    index('idx_sessions_impersonator').on(table.impersonatorSessionId),
   ],
+);
+
+export const adminAuditLogs = pgTable(
+  'admin_audit_logs',
+  {
+    id: serial('id').primaryKey(),
+    adminId: integer('admin_id').references(() => admins.id, { onDelete: 'set null' }),
+    action: varchar('action', { length: 64 }).notNull(),
+    targetClientId: integer('target_client_id').references(() => clients.id, {
+      onDelete: 'set null',
+    }),
+    targetClientUserId: integer('target_client_user_id').references(() => clientUsers.id, {
+      onDelete: 'set null',
+    }),
+    ipAddress: varchar('ip_address', { length: 128 }),
+    userAgent: text('user_agent'),
+    details: jsonb('details').$type<Record<string, unknown>>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_admin_audit_logs_created').on(table.createdAt)],
 );
 
 export const runexisNumbers = pgTable('runexis_numbers', {
@@ -283,6 +312,33 @@ export const providerWebhookLogs = pgTable(
   (table) => [index('idx_webhook_logs_received_at').on(table.receivedAt)],
 );
 
+export const smsProcedureEvents = pgTable(
+  'sms_procedure_events',
+  {
+    id: serial('id').primaryKey(),
+    direction: varchar('direction', { length: 16 }).notNull().$type<'outgoing' | 'incoming'>(),
+    outgoingMessageId: uuid('outgoing_message_id').references(() => outgoingMessages.id, {
+      onDelete: 'cascade',
+    }),
+    incomingMessageId: integer('incoming_message_id').references(() => incomingMessages.id, {
+      onDelete: 'cascade',
+    }),
+    providerMessageId: varchar('provider_message_id', { length: 128 }),
+    eventType: varchar('event_type', { length: 48 }).notNull(),
+    source: varchar('source', { length: 32 }).notNull(),
+    statusSummary: text('status_summary').notNull().default(''),
+    rawPayload: jsonb('raw_payload').$type<unknown>(),
+    rawText: text('raw_text'),
+    extraFields: jsonb('extra_fields').$type<Record<string, unknown> | null>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_sms_proc_events_outgoing').on(table.outgoingMessageId, table.createdAt),
+    index('idx_sms_proc_events_incoming').on(table.incomingMessageId, table.createdAt),
+    index('idx_sms_proc_events_provider_id').on(table.providerMessageId),
+  ],
+);
+
 export type AdminRow = typeof admins.$inferSelect;
 export type TariffRow = typeof tariffs.$inferSelect;
 export type ClientRow = typeof clients.$inferSelect;
@@ -296,3 +352,5 @@ export type IncomingMessageRow = typeof incomingMessages.$inferSelect;
 export type BalanceTransactionRow = typeof balanceTransactions.$inferSelect;
 export type SystemSettingsRow = typeof systemSettings.$inferSelect;
 export type ProviderWebhookLogRow = typeof providerWebhookLogs.$inferSelect;
+export type SmsProcedureEventRow = typeof smsProcedureEvents.$inferSelect;
+export type AdminAuditLogRow = typeof adminAuditLogs.$inferSelect;

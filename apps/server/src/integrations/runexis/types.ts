@@ -37,6 +37,8 @@ export interface ProviderSendSmsInput {
 export interface ProviderSendSmsResult {
   id: string;
   pdu: number;
+  requestId?: string;
+  rawResponse?: unknown;
 }
 
 export interface ProviderSmsStatQuery {
@@ -59,6 +61,7 @@ export interface ProviderSmsStatItem {
   pdu: number;
   sent: boolean;
   delivered: boolean;
+  rawItem?: Record<string, unknown>;
 }
 
 export interface ProviderSmsStatResponse {

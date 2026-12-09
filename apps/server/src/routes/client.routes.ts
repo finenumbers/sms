@@ -11,6 +11,7 @@ import type { Database } from '../db/client.js';
 import { balanceTransactions, campaigns } from '../db/schema.js';
 import { badRequest, unauthorized } from '../lib/errors.js';
 import {
+  ADMIN_SESSION_COOKIE,
   assertCsrf,
   CLIENT_SESSION_COOKIE,
   getClientAuthContext,
@@ -64,7 +65,8 @@ export function registerClientRoutes(
   app.register(async (clientScope) => {
     clientScope.addHook('preHandler', async (request: FastifyRequest) => {
       const rawToken = request.cookies[CLIENT_SESSION_COOKIE];
-      const ctx = await getClientAuthContext(db, rawToken);
+      const adminRawToken = request.cookies[ADMIN_SESSION_COOKIE];
+      const ctx = await getClientAuthContext(db, rawToken, adminRawToken);
       if (!ctx) {
         throw unauthorized('Требуется авторизация в личном кабинете');
       }
@@ -75,6 +77,7 @@ export function registerClientRoutes(
     clientScope.get('/api/client/balance', async (request): Promise<ClientBalanceResponse> => {
       const ctx = request.clientAuth!;
       return {
+        clientId: ctx.client.id,
         balanceKopeks: ctx.client.balanceKopeks,
         heldKopeks: ctx.client.heldKopeks,
         availableKopeks: ctx.client.availableKopeks,

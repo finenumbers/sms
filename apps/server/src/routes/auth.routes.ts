@@ -8,6 +8,7 @@ import {
   clearSessionCookie,
   getAdminAuthContext,
   getClientAuthContext,
+  logAdminAudit,
   loginAdmin,
   loginClient,
   logoutByRawToken,
@@ -23,6 +24,7 @@ const loginSchema = z.object({
 export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
   // ---- Client Auth ----
   app.post('/api/auth/login', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const parsed = loginSchema.safeParse(request.body);
     if (!parsed.success) {
       throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные входа');
@@ -41,11 +43,24 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
   });
 
   app.post('/api/auth/logout', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const rawToken = request.cookies[CLIENT_SESSION_COOKIE];
+    const adminRawToken = request.cookies[ADMIN_SESSION_COOKIE];
     if (rawToken) {
-      const ctx = await getClientAuthContext(db, rawToken);
+      const ctx = await getClientAuthContext(db, rawToken, adminRawToken);
       if (ctx) {
         assertCsrf(request, ctx.csrfToken);
+        if (ctx.impersonation) {
+          await logAdminAudit(db, {
+            adminId: ctx.impersonation.adminId,
+            action: 'impersonate_stop',
+            targetClientId: ctx.client.id,
+            targetClientUserId: ctx.user.id,
+            ipAddress: request.ip,
+            userAgent: request.headers['user-agent'] ?? null,
+            details: { companyName: ctx.client.companyName },
+          });
+        }
       }
       await logoutByRawToken(db, rawToken);
     }
@@ -53,9 +68,11 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
     return { ok: true };
   });
 
-  app.get('/api/auth/me', async (request) => {
+  app.get('/api/auth/me', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const rawToken = request.cookies[CLIENT_SESSION_COOKIE];
-    const ctx = await getClientAuthContext(db, rawToken);
+    const adminRawToken = request.cookies[ADMIN_SESSION_COOKIE];
+    const ctx = await getClientAuthContext(db, rawToken, adminRawToken);
     if (!ctx) {
       throw unauthorized('Сессия недействительна или истекла');
     }
@@ -65,11 +82,13 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
       numbers: ctx.numbers,
       csrfToken: ctx.csrfToken,
       appVersion: ctx.appVersion,
+      ...(ctx.impersonation ? { impersonation: ctx.impersonation } : {}),
     };
   });
 
   // ---- Admin Auth ----
   app.post('/api/admin/auth/login', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const parsed = loginSchema.safeParse(request.body);
     if (!parsed.success) {
       throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные входа');
@@ -86,19 +105,44 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
   });
 
   app.post('/api/admin/auth/logout', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const rawToken = request.cookies[ADMIN_SESSION_COOKIE];
+    const clientRawToken = request.cookies[CLIENT_SESSION_COOKIE];
+    let shouldClearClientCookie = false;
+
     if (rawToken) {
       const ctx = await getAdminAuthContext(db, rawToken);
       if (ctx) {
         assertCsrf(request, ctx.csrfToken);
+        if (clientRawToken) {
+          const clientCtx = await getClientAuthContext(db, clientRawToken, rawToken);
+          if (clientCtx?.impersonation?.adminId === ctx.admin.id) {
+            shouldClearClientCookie = true;
+            await logAdminAudit(db, {
+              adminId: ctx.admin.id,
+              action: 'impersonate_stop',
+              targetClientId: clientCtx.client.id,
+              targetClientUserId: clientCtx.user.id,
+              ipAddress: request.ip,
+              userAgent: request.headers['user-agent'] ?? null,
+              details: { reason: 'admin_logout', companyName: clientCtx.client.companyName },
+            });
+          }
+        }
       }
+      // Deleting the admin session also cascades to any linked impersonation sessions in DB
       await logoutByRawToken(db, rawToken);
     }
+
     clearSessionCookie(reply, ADMIN_SESSION_COOKIE);
+    if (shouldClearClientCookie) {
+      clearSessionCookie(reply, CLIENT_SESSION_COOKIE);
+    }
     return { ok: true };
   });
 
-  app.get('/api/admin/auth/me', async (request) => {
+  app.get('/api/admin/auth/me', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const rawToken = request.cookies[ADMIN_SESSION_COOKIE];
     const ctx = await getAdminAuthContext(db, rawToken);
     if (!ctx) {

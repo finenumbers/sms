@@ -2,6 +2,9 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Database } from '../db/client.js';
 import { providerWebhookLogs } from '../db/schema.js';
 import {
+  DOCUMENTED_DLR_KEYS,
+  DOCUMENTED_INBOUND_KEYS,
+  extractUndocumentedFields,
   parseDlrWebhook,
   parseInboundWebhook,
 } from '../integrations/runexis/webhook-parser.js';
@@ -40,13 +43,26 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       }
     }
 
+    const headers = sanitizeHeaders(request.headers);
     const events = parseDlrWebhook(parsedPayload);
     let processedCount = 0;
     let processNote: string | null = null;
 
     try {
       for (const evt of events) {
-        const res = await processDlrEvent(db, evt);
+        const res = await processDlrEvent(db, {
+          ...evt,
+          source: 'webhook',
+          rawPayload: {
+            method: request.method.toUpperCase(),
+            path: request.url,
+            headers,
+            body: parsedPayload,
+            item: evt.rawItem ?? null,
+          },
+          rawText: rawBody,
+          extraFields: extractUndocumentedFields(evt.rawItem, DOCUMENTED_DLR_KEYS),
+        });
         if (res.matched) processedCount += 1;
       }
       if (events.length === 0) {
@@ -60,7 +76,7 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       hookType: 'delivery',
       method: request.method.toUpperCase(),
       path: request.url,
-      headers: sanitizeHeaders(request.headers),
+      headers,
       rawBody,
       parsedPayload,
       processed: events.length > 0 && processNote === null,
@@ -90,13 +106,26 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       }
     }
 
+    const headers = sanitizeHeaders(request.headers);
     const events = parseInboundWebhook(parsedPayload);
     let storedCount = 0;
     let processNote: string | null = null;
 
     try {
       for (const evt of events) {
-        const res = await recordIncomingSms(db, evt);
+        const res = await recordIncomingSms(db, {
+          ...evt,
+          source: 'webhook',
+          rawPayload: {
+            method: request.method.toUpperCase(),
+            path: request.url,
+            headers,
+            body: parsedPayload,
+            item: evt.rawItem ?? null,
+          },
+          rawText: rawBody,
+          extraFields: extractUndocumentedFields(evt.rawItem, DOCUMENTED_INBOUND_KEYS),
+        });
         if (res.stored) storedCount += 1;
       }
       if (events.length === 0) {
@@ -110,7 +139,7 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       hookType: 'inbound',
       method: request.method.toUpperCase(),
       path: request.url,
-      headers: sanitizeHeaders(request.headers),
+      headers,
       rawBody,
       parsedPayload,
       processed: events.length > 0 && processNote === null,

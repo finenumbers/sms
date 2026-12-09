@@ -7,13 +7,14 @@ import { mountAdminClients } from './clients';
 import { mountAdminTariffs } from './tariffs';
 import { mountAdminNumbers } from './numbers';
 import { mountAdminBilling } from './billing';
+import { mountAdminDetails } from './details';
 import { mountAdminSettings } from './settings';
 
 export interface AdminAppContext {
   me: AdminMeResponse;
 }
 
-type AdminSection = 'clients' | 'tariffs' | 'numbers' | 'billing' | 'settings';
+type AdminSection = 'clients' | 'tariffs' | 'numbers' | 'billing' | 'details' | 'settings';
 
 let currentMe: AdminMeResponse | null = null;
 let currentCleanup: (() => void) | null = null;
@@ -25,6 +26,7 @@ function getSectionFromHash(): AdminSection {
   if (raw === 'tariffs') return 'tariffs';
   if (raw === 'numbers') return 'numbers';
   if (raw === 'billing') return 'billing';
+  if (raw === 'details') return 'details';
   if (raw === 'settings') return 'settings';
   return 'clients';
 }
@@ -65,6 +67,8 @@ function renderRoute(): void {
     currentCleanup = mountAdminNumbers(root, ctx);
   } else if (section === 'billing') {
     currentCleanup = mountAdminBilling(root, ctx);
+  } else if (section === 'details') {
+    currentCleanup = mountAdminDetails(root, ctx);
   } else {
     currentCleanup = mountAdminSettings(root, ctx);
   }

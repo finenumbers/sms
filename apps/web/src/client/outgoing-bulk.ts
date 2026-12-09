@@ -2,6 +2,7 @@ import {
   analyzeSmsText,
   calculateSmsCostKopeks,
   formatKopeks,
+  formatPhoneDisplay,
   normalizePhone,
   renderTemplate,
   type ClientCampaignDto,
@@ -48,7 +49,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const senderOptionsHtml = hasNoNumbers
     ? `<option value="">Нет назначенных номеров</option>`
     : numbers
-        .map((n) => `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(n.phoneNumber)}</option>`)
+        .map((n) => `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</option>`)
         .join('');
 
   container.innerHTML = `
@@ -331,9 +332,9 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       if (seenPhones.has(norm.normalized)) {
         skipped.push({
           rowNum,
-          phoneRaw,
+          phoneRaw: formatPhoneDisplay(norm.normalized),
           reason: 'duplicate',
-          detail: `Дубликат номера ${norm.normalized}`,
+          detail: `Дубликат номера ${formatPhoneDisplay(norm.normalized)}`,
         });
         return;
       }
@@ -347,7 +348,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       if (rendered.missingVars.length > 0) {
         skipped.push({
           rowNum,
-          phoneRaw: norm.normalized,
+          phoneRaw: formatPhoneDisplay(norm.normalized),
           reason: 'missing_var',
           detail: `Пустые переменные: ${rendered.missingVars.map((v) => `{{${v}}}`).join(', ')}`,
         });
@@ -358,7 +359,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       if (!finalText) {
         skipped.push({
           rowNum,
-          phoneRaw: norm.normalized,
+          phoneRaw: formatPhoneDisplay(norm.normalized),
           reason: 'empty_text',
           detail: 'Пустой итоговый текст SMS',
         });
@@ -442,7 +443,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
           (row) => `
             <tr>
               <td class="tabular">${row.rowNum}</td>
-              <td class="tabular">${escapeHtml(row.phone)}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(row.phone))}</td>
               <td style="white-space:pre-wrap;word-break:break-word">${escapeHtml(row.text)}</td>
               <td class="tabular">${escapeHtml(row.encoding)} · ${row.pdu} PDU</td>
               <td class="tabular" style="font-weight:600">${escapeHtml(formatKopeks(row.costKopeks))}</td>
@@ -560,7 +561,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const renderProgress = (camp: ClientCampaignDto) => {
     progressCard.hidden = false;
     progressTitle.textContent = `Рассылка #${camp.id}: ${camp.name}`;
-    progressSub.textContent = `Файл: ${camp.sourceFilename} · Отправитель: ${camp.senderNumber}`;
+    progressSub.textContent = `Файл: ${camp.sourceFilename} · Отправитель: ${formatPhoneDisplay(camp.senderNumber)}`;
     progressStatus.innerHTML = renderStatusBadge(camp.status);
 
     const delivered = camp.deliveredCount ?? 0;
@@ -621,7 +622,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
                 <div style="font-weight:500">${escapeHtml(c.name)}</div>
                 <div class="fn-field-hint">${escapeHtml(c.sourceFilename)}</div>
               </td>
-              <td class="tabular">${escapeHtml(c.senderNumber)}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(c.senderNumber))}</td>
               <td>${renderStatusBadge(c.status)}</td>
               <td class="tabular">
                 ${c.validRows} из ${c.totalRows}

@@ -5,6 +5,10 @@ import {
   calculateSmsCostKopeks,
   normalizePhone,
   renderTemplate,
+  type AdminQueueJobDto,
+  type AdminSmsTaskDetailDto,
+  type AdminSmsTaskDto,
+  type AdminSmsTaskKind,
   type ClientCampaignDto,
   type ClientIncomingMessageDto,
   type ClientOutgoingMessageDto,
@@ -12,18 +16,26 @@ import {
   type ParsedXlsxResponse,
   type SendSingleSmsResponse,
 } from '@finenumbers/shared';
-import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, ilike, inArray, lte, or, sql, type SQL } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import {
+  balanceTransactions,
   campaigns,
   clients,
   incomingMessages,
   outgoingMessages,
+  providerWebhookLogs,
+  smsProcedureEvents,
   tariffs,
   type OutgoingMessageRow,
 } from '../db/schema.js';
 import { getProviderRegistry, type ProviderRegistry } from '../integrations/runexis/factory.js';
 import { RunexisApiError } from '../integrations/runexis/live-client.js';
+import {
+  DOCUMENTED_SEND_KEYS,
+  DOCUMENTED_STAT_KEYS,
+  extractUndocumentedFields,
+} from '../integrations/runexis/webhook-parser.js';
 import { badRequest, forbidden, notFound, sanitizeClientError } from '../lib/errors.js';
 import {
   adjustHold,
@@ -54,6 +66,61 @@ function pruneExpiredUploads(): void {
 
 export function clearUploadStore(): void {
   uploadStore.clear();
+}
+
+export async function recordProcedureEvent(
+  db: Database,
+  params: {
+    direction: 'outgoing' | 'incoming';
+    outgoingMessageId?: string | null;
+    incomingMessageId?: number | null;
+    providerMessageId?: string | null;
+    eventType: string;
+    source: string;
+    statusSummary: string;
+    rawPayload?: unknown;
+    rawText?: string | null;
+    extraFields?: Record<string, unknown> | null;
+    dedupeBySummary?: boolean;
+  },
+): Promise<void> {
+  if (params.dedupeBySummary && params.outgoingMessageId) {
+    const [latest] = await db
+      .select({
+        statusSummary: smsProcedureEvents.statusSummary,
+        rawPayload: smsProcedureEvents.rawPayload,
+      })
+      .from(smsProcedureEvents)
+      .where(
+        and(
+          eq(smsProcedureEvents.outgoingMessageId, params.outgoingMessageId),
+          eq(smsProcedureEvents.eventType, params.eventType),
+        ),
+      )
+      .orderBy(desc(smsProcedureEvents.createdAt), desc(smsProcedureEvents.id))
+      .limit(1);
+
+    if (
+      latest &&
+      latest.statusSummary === params.statusSummary &&
+      JSON.stringify(latest.rawPayload ?? null) === JSON.stringify(params.rawPayload ?? null)
+    ) {
+      return;
+    }
+  }
+
+  await db.insert(smsProcedureEvents).values({
+    direction: params.direction,
+    outgoingMessageId: params.outgoingMessageId ?? null,
+    incomingMessageId: params.incomingMessageId ?? null,
+    providerMessageId: params.providerMessageId ?? null,
+    eventType: params.eventType,
+    source: params.source,
+    statusSummary: params.statusSummary,
+    rawPayload: params.rawPayload ?? null,
+    rawText: params.rawText ?? null,
+    extraFields: params.extraFields ?? null,
+  });
 }
 
 function cellValueToString(val: ExcelJS.CellValue): string {
@@ -320,6 +387,23 @@ export async function sendSingleSms(
     };
   });
 
+  await recordProcedureEvent(db, {
+    direction: 'outgoing',
+    outgoingMessageId: created.message.id,
+    eventType: 'queued',
+    source: 'system',
+    statusSummary: `Поставлено в очередь (${created.message.estimatedPdu} PDU, резерв ${created.message.heldKopeks} коп.)`,
+    rawPayload: {
+      senderNumber: created.message.senderNumber,
+      recipientNumber: created.message.recipientNumber,
+      direction: created.message.direction,
+      estimatedPdu: created.message.estimatedPdu,
+      pricePerPduKopeks: created.message.pricePerPduKopeks,
+      heldKopeks: Number(created.message.heldKopeks),
+      expiresAt: created.message.expiresAt.toISOString(),
+    },
+  });
+
   if (params.enqueueSend) {
     await params.enqueueSend(created.message.id);
   }
@@ -548,6 +632,27 @@ export async function launchCampaign(
 
   uploadStore.delete(params.uploadId);
 
+  if (created.messageIds.length > 0) {
+    const chunkSize = 200;
+    for (let i = 0; i < created.messageIds.length; i += chunkSize) {
+      const slice = created.messageIds.slice(i, i + chunkSize);
+      await db.insert(smsProcedureEvents).values(
+        slice.map((msgId) => ({
+          direction: 'outgoing' as const,
+          outgoingMessageId: msgId,
+          eventType: 'queued',
+          source: 'system',
+          statusSummary: `Поставлено в очередь рассылки #${created.campaign.id} («${created.campaign.name}»)`,
+          rawPayload: {
+            campaignId: created.campaign.id,
+            campaignName: created.campaign.name,
+            senderNumber: created.campaign.senderNumber,
+          },
+        })),
+      );
+    }
+  }
+
   if (params.enqueueSendBatch) {
     await params.enqueueSendBatch(created.messageIds);
   }
@@ -642,6 +747,24 @@ export async function dispatchOutgoingMessage(
       });
     }
 
+    const rawEnvelope = result.rawResponse as Record<string, unknown> | undefined;
+    const rawDataObj =
+      rawEnvelope && typeof rawEnvelope === 'object' && 'data' in rawEnvelope
+        ? rawEnvelope.data
+        : rawEnvelope;
+    const extraFields = extractUndocumentedFields(rawDataObj, DOCUMENTED_SEND_KEYS);
+
+    await recordProcedureEvent(db, {
+      direction: 'outgoing',
+      outgoingMessageId: msg.id,
+      providerMessageId: result.id,
+      eventType: 'send_response',
+      source: 'api_send',
+      statusSummary: `Отправлено в Runexis (sms_id=${result.id}, pdu=${actualPdu})${newHold !== oldHold ? `, скорректирован резерв ${oldHold}→${newHold} коп.` : ''}`,
+      rawPayload: result.rawResponse ?? { id: result.id, pdu: actualPdu },
+      extraFields,
+    });
+
     return { status: 'sent', providerMessageId: result.id };
   } catch (err) {
     const rawError =
@@ -650,6 +773,37 @@ export async function dispatchOutgoingMessage(
         : err instanceof Error
           ? err.message
           : 'Unknown send error';
+
+    let parsedErrorBody: unknown = null;
+    if (err instanceof RunexisApiError && err.rawBody) {
+      try {
+        parsedErrorBody = JSON.parse(err.rawBody);
+      } catch {
+        parsedErrorBody = null;
+      }
+    }
+
+    await recordProcedureEvent(db, {
+      direction: 'outgoing',
+      outgoingMessageId: msg.id,
+      eventType: 'send_error',
+      source: 'api_send',
+      statusSummary: rawError,
+      rawPayload:
+        err instanceof RunexisApiError
+          ? {
+              statusCode: err.statusCode,
+              message: err.message,
+              requestId: err.requestId ?? null,
+              parsedBody: parsedErrorBody,
+            }
+          : { message: rawError },
+      rawText: err instanceof RunexisApiError ? (err.rawBody ?? null) : null,
+      extraFields:
+        parsedErrorBody && typeof parsedErrorBody === 'object' && !Array.isArray(parsedErrorBody)
+          ? (parsedErrorBody as Record<string, unknown>)
+          : null,
+    });
 
     await releaseHold(db, {
       clientId: msg.clientId,
@@ -672,7 +826,12 @@ export async function processDlrEvent(
     delivered: boolean | null;
     sent: boolean | null;
     pdu?: number;
+    statusRaw?: string;
     errorRaw?: string;
+    source?: 'webhook' | 'poll_statistic';
+    rawPayload?: unknown;
+    rawText?: string | null;
+    extraFields?: Record<string, unknown> | null;
   },
 ): Promise<{ matched: boolean; action: 'captured' | 'released' | 'ignored' }> {
   const rows = await db
@@ -685,6 +844,36 @@ export async function processDlrEvent(
   if (!msg) {
     return { matched: false, action: 'ignored' };
   }
+
+  const eventSource = event.source ?? 'webhook';
+  const eventType = eventSource === 'poll_statistic' ? 'stat_poll' : 'dlr_webhook';
+  const summaryParts = [
+    `sent=${String(event.sent)}`,
+    `delivered=${String(event.delivered)}`,
+  ];
+  if (event.statusRaw) summaryParts.push(`status=${event.statusRaw}`);
+  if (event.pdu) summaryParts.push(`pdu=${event.pdu}`);
+  if (event.errorRaw) summaryParts.push(`error=${event.errorRaw}`);
+
+  await recordProcedureEvent(db, {
+    direction: 'outgoing',
+    outgoingMessageId: msg.id,
+    providerMessageId: event.providerMessageId,
+    eventType,
+    source: eventSource,
+    statusSummary: summaryParts.join(', '),
+    rawPayload: event.rawPayload ?? {
+      providerMessageId: event.providerMessageId,
+      sent: event.sent,
+      delivered: event.delivered,
+      statusRaw: event.statusRaw ?? null,
+      pdu: event.pdu ?? null,
+      errorRaw: event.errorRaw ?? null,
+    },
+    rawText: event.rawText ?? null,
+    extraFields: event.extraFields ?? null,
+    dedupeBySummary: eventSource === 'poll_statistic',
+  });
 
   if (event.delivered === true) {
     const res = await captureHold(db, {
@@ -720,12 +909,16 @@ export async function recordIncomingSms(
     text: string;
     pdu: number;
     receivedAt: Date;
+    source?: 'webhook' | 'poll_statistic';
+    rawPayload?: unknown;
+    rawText?: string | null;
+    extraFields?: Record<string, unknown> | null;
   },
-): Promise<{ stored: boolean; clientId: number | null }> {
+): Promise<{ stored: boolean; clientId: number | null; incomingMessageId: number | null }> {
   const receiverClean = event.receiverNumber.replace(/\D/g, '');
   const clientId = await findActiveClientIdByPhoneNumber(db, receiverClean);
   if (!clientId) {
-    return { stored: false, clientId: null };
+    return { stored: false, clientId: null, incomingMessageId: null };
   }
 
   const inserted = await db
@@ -742,7 +935,42 @@ export async function recordIncomingSms(
     .onConflictDoNothing({ target: incomingMessages.providerMessageId })
     .returning({ id: incomingMessages.id });
 
-  return { stored: inserted.length > 0, clientId };
+  const eventSource = event.source ?? 'webhook';
+  let incomingMessageId = inserted[0]?.id ?? null;
+
+  if (!incomingMessageId && eventSource === 'webhook') {
+    const [existing] = await db
+      .select({ id: incomingMessages.id })
+      .from(incomingMessages)
+      .where(eq(incomingMessages.providerMessageId, event.providerMessageId))
+      .limit(1);
+    incomingMessageId = existing?.id ?? null;
+  }
+
+  if (incomingMessageId && (inserted.length > 0 || eventSource === 'webhook')) {
+    await recordProcedureEvent(db, {
+      direction: 'incoming',
+      incomingMessageId,
+      providerMessageId: event.providerMessageId,
+      eventType: eventSource === 'poll_statistic' ? 'stat_poll' : 'inbound_webhook',
+      source: eventSource,
+      statusSummary:
+        inserted.length > 0
+          ? `Входящее SMS получено (${eventSource === 'poll_statistic' ? 'поллинг статистики' : 'вебхук'})`
+          : 'Повторное уведомление входящего SMS (вебхук)',
+      rawPayload: event.rawPayload ?? {
+        providerMessageId: event.providerMessageId,
+        senderNumber: event.senderNumber,
+        receiverNumber: receiverClean,
+        pdu: event.pdu,
+        receivedAt: event.receivedAt.toISOString(),
+      },
+      rawText: event.rawText ?? null,
+      extraFields: event.extraFields ?? null,
+    });
+  }
+
+  return { stored: inserted.length > 0, clientId, incomingMessageId };
 }
 
 function formatStatDateUtc(date: Date): string {
@@ -780,6 +1008,8 @@ export async function syncStatisticsFromProvider(
 
     for (const item of res.data) {
       checked += 1;
+      const rawStat = item.rawItem ?? item;
+      const extraFields = extractUndocumentedFields(item.rawItem, DOCUMENTED_STAT_KEYS);
       if (item.incoming) {
         const parsedDate = new Date(item.date.replace(' ', 'T') + 'Z');
         const inboundRes = await recordIncomingSms(db, {
@@ -789,6 +1019,9 @@ export async function syncStatisticsFromProvider(
           text: item.message,
           pdu: item.pdu,
           receivedAt: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
+          source: 'poll_statistic',
+          rawPayload: rawStat,
+          extraFields,
         });
         if (inboundRes.stored) inboundStored += 1;
       } else {
@@ -798,6 +1031,9 @@ export async function syncStatisticsFromProvider(
             delivered: true,
             sent: item.sent,
             pdu: item.pdu,
+            source: 'poll_statistic',
+            rawPayload: rawStat,
+            extraFields,
           });
           if (dlrRes.action === 'captured') captured += 1;
         } else if (item.sent === false) {
@@ -807,8 +1043,22 @@ export async function syncStatisticsFromProvider(
             sent: false,
             pdu: item.pdu,
             errorRaw: 'Statistic reported sent=false',
+            source: 'poll_statistic',
+            rawPayload: rawStat,
+            extraFields,
           });
           if (dlrRes.action === 'released') released += 1;
+        } else {
+          // Still pending delivery (sent=true, delivered=false): log deduped poll snapshot
+          await processDlrEvent(db, {
+            providerMessageId: item.smsId,
+            delivered: null,
+            sent: true,
+            pdu: item.pdu,
+            source: 'poll_statistic',
+            rawPayload: rawStat,
+            extraFields,
+          });
         }
       }
     }
@@ -847,7 +1097,17 @@ export async function expireStaleHolds(db: Database): Promise<{ expiredCount: nu
       clientError: 'Истёк срок ожидания подтверждения доставки',
       rawError: 'DLR TTL expired',
     });
-    if (res.applied) expiredCount += 1;
+    if (res.applied) {
+      expiredCount += 1;
+      await recordProcedureEvent(db, {
+        direction: 'outgoing',
+        outgoingMessageId: row.id,
+        eventType: 'ttl_expired',
+        source: 'ttl_worker',
+        statusSummary: 'Истёк срок ожидания подтверждения доставки (DLR TTL), резерв возвращён',
+        rawPayload: { reason: 'DLR TTL expired', releasedKopeks: res.releasedKopeks },
+      });
+    }
   }
 
   await touchSyncTimestamp(db, 'lastTtlCheckAt');
@@ -882,10 +1142,16 @@ export async function queryClientOutgoing(
     if (!Number.isNaN(d.getTime())) conditions.push(lte(outgoingMessages.createdAt, d));
   }
   if (filters.sender) {
-    conditions.push(ilike(outgoingMessages.senderNumber, `%${filters.sender.trim()}%`));
+    const raw = filters.sender.trim();
+    const digits = raw.replace(/\D/g, '');
+    const pattern = digits.length > 0 && !/[A-Za-zА-Яа-яЁё]/.test(raw) ? digits : raw;
+    conditions.push(ilike(outgoingMessages.senderNumber, `%${pattern}%`));
   }
   if (filters.recipient) {
-    conditions.push(ilike(outgoingMessages.recipientNumber, `%${filters.recipient.trim()}%`));
+    const raw = filters.recipient.trim();
+    const digits = raw.replace(/\D/g, '');
+    const pattern = digits.length > 0 && !/[A-Za-zА-Яа-яЁё]/.test(raw) ? digits : raw;
+    conditions.push(ilike(outgoingMessages.recipientNumber, `%${pattern}%`));
   }
   if (
     filters.status &&
@@ -965,10 +1231,22 @@ export async function queryClientIncoming(
     conditions.push(eq(incomingMessages.receiverNumber, filters.receiver.replace(/\D/g, '')));
   }
   if (filters.search && filters.search.trim().length > 0) {
-    const q = `%${filters.search.trim()}%`;
-    conditions.push(
-      or(ilike(incomingMessages.senderNumber, q), ilike(incomingMessages.text, q))!,
-    );
+    const raw = filters.search.trim();
+    const q = `%${raw}%`;
+    const digits = raw.replace(/\D/g, '');
+    if (digits.length >= 3 && !/[A-Za-zА-Яа-яЁё]/.test(raw)) {
+      conditions.push(
+        or(
+          ilike(incomingMessages.senderNumber, q),
+          ilike(incomingMessages.senderNumber, `%${digits}%`),
+          ilike(incomingMessages.text, q),
+        )!,
+      );
+    } else {
+      conditions.push(
+        or(ilike(incomingMessages.senderNumber, q), ilike(incomingMessages.text, q))!,
+      );
+    }
   }
 
   const whereClause = and(...conditions);
@@ -1048,5 +1326,557 @@ export async function getClientCampaignWithProgress(
     expiredCount: Number(counts.expired_count ?? 0),
     createdAt: c.createdAt.toISOString(),
     completedAt: c.completedAt?.toISOString() ?? null,
+  };
+}
+
+function parseDateFilterBound(raw: string | undefined, endOfDay: boolean): Date | null {
+  if (!raw || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  const normalized =
+    /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? `${trimmed}${endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z'}`
+      : trimmed;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export async function queryAdminSmsTasks(
+  db: Database,
+  filters: {
+    direction?: 'all' | 'outgoing' | 'incoming';
+    clientId?: number;
+    status?: string;
+    from?: string;
+    to?: string;
+    search?: string;
+    page?: number;
+    limit?: number;
+  } = {},
+): Promise<PaginatedResponse<AdminSmsTaskDto>> {
+  const page = Math.max(1, filters.page ?? 1);
+  const limit = Math.min(200, Math.max(1, filters.limit ?? 30));
+  const offset = (page - 1) * limit;
+
+  const whereParts: SQL[] = [];
+
+  if (filters.direction === 'outgoing' || filters.direction === 'incoming') {
+    whereParts.push(sql`t.kind = ${filters.direction}`);
+  }
+  if (filters.clientId && Number.isInteger(filters.clientId) && filters.clientId > 0) {
+    whereParts.push(sql`t.client_id = ${filters.clientId}`);
+  }
+  if (
+    filters.status &&
+    ['queued', 'sending', 'sent', 'delivered', 'failed', 'expired', 'received'].includes(
+      filters.status,
+    )
+  ) {
+    whereParts.push(sql`t.status = ${filters.status}`);
+  }
+  const fromDate = parseDateFilterBound(filters.from, false);
+  if (fromDate) {
+    whereParts.push(sql`t.created_at >= ${fromDate}`);
+  }
+  const toDate = parseDateFilterBound(filters.to, true);
+  if (toDate) {
+    whereParts.push(sql`t.created_at <= ${toDate}`);
+  }
+  if (filters.search && filters.search.trim().length > 0) {
+    const raw = filters.search.trim();
+    const pattern = `%${raw}%`;
+    const digits = raw.replace(/\D/g, '');
+    if (digits.length >= 3 && !/[A-Za-zА-Яа-яЁё]/.test(raw)) {
+      const digitPattern = `%${digits}%`;
+      whereParts.push(sql`(
+        t.sender_number ILIKE ${digitPattern}
+        OR t.recipient_number ILIKE ${digitPattern}
+        OR t.text ILIKE ${pattern}
+        OR COALESCE(t.provider_message_id, '') ILIKE ${pattern}
+        OR t.id ILIKE ${pattern}
+        OR t.client_company_name ILIKE ${pattern}
+      )`);
+    } else {
+      whereParts.push(sql`(
+        t.sender_number ILIKE ${pattern}
+        OR t.recipient_number ILIKE ${pattern}
+        OR t.text ILIKE ${pattern}
+        OR COALESCE(t.provider_message_id, '') ILIKE ${pattern}
+        OR t.id ILIKE ${pattern}
+        OR t.client_company_name ILIKE ${pattern}
+      )`);
+    }
+  }
+
+  const whereSql =
+    whereParts.length > 0 ? sql`WHERE ${sql.join(whereParts, sql` AND `)}` : sql``;
+
+  const cteSql = sql`
+    WITH unified_tasks AS (
+      SELECT
+        'outgoing'::text AS kind,
+        om.id::text AS id,
+        om.client_id,
+        cl.company_name AS client_company_name,
+        om.campaign_id,
+        cp.name AS campaign_name,
+        om.sender_number,
+        om.recipient_number,
+        om.text,
+        COALESCE(om.actual_pdu, om.estimated_pdu) AS pdu,
+        om.status::text AS status,
+        om.billing_status::text AS billing_status,
+        om.held_kopeks,
+        om.charged_kopeks,
+        om.provider_message_id,
+        om.provider_error_raw,
+        (
+          SELECT COUNT(*)::int
+          FROM sms_procedure_events spe
+          WHERE spe.outgoing_message_id = om.id
+        ) AS events_count,
+        (
+          EXISTS (
+            SELECT 1
+            FROM sms_procedure_events spe
+            WHERE spe.outgoing_message_id = om.id
+              AND spe.extra_fields IS NOT NULL
+          )
+          OR (
+            om.provider_message_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+              FROM provider_webhook_logs pwl
+              WHERE pwl.processed = FALSE
+                AND pwl.raw_body ILIKE ('%' || om.provider_message_id || '%')
+            )
+          )
+        ) AS has_undocumented_data,
+        om.created_at
+      FROM outgoing_messages om
+      INNER JOIN clients cl ON cl.id = om.client_id
+      LEFT JOIN campaigns cp ON cp.id = om.campaign_id
+
+      UNION ALL
+
+      SELECT
+        'incoming'::text AS kind,
+        im.id::text AS id,
+        im.client_id,
+        cl.company_name AS client_company_name,
+        NULL::integer AS campaign_id,
+        NULL::varchar AS campaign_name,
+        im.sender_number,
+        im.receiver_number AS recipient_number,
+        im.text,
+        im.pdu,
+        'received'::text AS status,
+        NULL::text AS billing_status,
+        0::bigint AS held_kopeks,
+        0::bigint AS charged_kopeks,
+        im.provider_message_id,
+        NULL::text AS provider_error_raw,
+        (
+          SELECT COUNT(*)::int
+          FROM sms_procedure_events spe
+          WHERE spe.incoming_message_id = im.id
+        ) AS events_count,
+        (
+          EXISTS (
+            SELECT 1
+            FROM sms_procedure_events spe
+            WHERE spe.incoming_message_id = im.id
+              AND spe.extra_fields IS NOT NULL
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM provider_webhook_logs pwl
+            WHERE pwl.processed = FALSE
+              AND pwl.raw_body ILIKE ('%' || im.provider_message_id || '%')
+          )
+        ) AS has_undocumented_data,
+        im.received_at AS created_at
+      FROM incoming_messages im
+      INNER JOIN clients cl ON cl.id = im.client_id
+    )
+  `;
+
+  const countRes = await db.execute(sql`
+    ${cteSql}
+    SELECT COUNT(*)::int AS total
+    FROM unified_tasks t
+    ${whereSql}
+  `);
+  const total = Number((countRes.rows[0] as { total?: number } | undefined)?.total ?? 0);
+
+  const dataRes = await db.execute(sql`
+    ${cteSql}
+    SELECT *
+    FROM unified_tasks t
+    ${whereSql}
+    ORDER BY t.created_at DESC, t.id DESC
+    LIMIT ${limit}
+    OFFSET ${offset}
+  `);
+
+  const items: AdminSmsTaskDto[] = (
+    dataRes.rows as Array<{
+      kind: AdminSmsTaskKind;
+      id: string;
+      client_id: number | string;
+      client_company_name: string;
+      campaign_id: number | string | null;
+      campaign_name: string | null;
+      sender_number: string;
+      recipient_number: string;
+      text: string;
+      pdu: number | string;
+      status: AdminSmsTaskDto['status'];
+      billing_status: AdminSmsTaskDto['billingStatus'];
+      held_kopeks: number | string;
+      charged_kopeks: number | string;
+      provider_message_id: string | null;
+      provider_error_raw: string | null;
+      events_count: number | string;
+      has_undocumented_data: boolean;
+      created_at: Date | string;
+    }>
+  ).map((r) => ({
+    kind: r.kind,
+    id: r.id,
+    clientId: Number(r.client_id),
+    clientCompanyName: r.client_company_name,
+    campaignId: r.campaign_id !== null ? Number(r.campaign_id) : null,
+    campaignName: r.campaign_name ?? null,
+    senderNumber: r.sender_number,
+    recipientNumber: r.recipient_number,
+    text: r.text,
+    pdu: Number(r.pdu),
+    status: r.status,
+    billingStatus: r.billing_status ?? null,
+    heldKopeks: Number(r.held_kopeks),
+    chargedKopeks: Number(r.charged_kopeks),
+    providerMessageId: r.provider_message_id ?? null,
+    providerErrorRaw: r.provider_error_raw ?? null,
+    eventsCount: Number(r.events_count ?? 0),
+    hasUndocumentedData: Boolean(r.has_undocumented_data),
+    createdAt:
+      r.created_at instanceof Date
+        ? r.created_at.toISOString()
+        : new Date(r.created_at).toISOString(),
+  }));
+
+  return {
+    items,
+    total,
+    page,
+    limit,
+  };
+}
+
+export async function getAdminSmsTaskDetail(
+  db: Database,
+  kind: AdminSmsTaskKind,
+  id: string,
+): Promise<AdminSmsTaskDetailDto> {
+  if (kind === 'outgoing') {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      throw badRequest('Некорректный UUID исходящего сообщения');
+    }
+
+    const rows = await db
+      .select({
+        msg: outgoingMessages,
+        clientCompanyName: clients.companyName,
+        clientContactName: clients.contactName,
+        campaignName: campaigns.name,
+      })
+      .from(outgoingMessages)
+      .innerJoin(clients, eq(outgoingMessages.clientId, clients.id))
+      .leftJoin(campaigns, eq(outgoingMessages.campaignId, campaigns.id))
+      .where(eq(outgoingMessages.id, id))
+      .limit(1);
+
+    const row = rows[0];
+    if (!row) {
+      throw notFound('Исходящее SMS не найдено');
+    }
+    const { msg } = row;
+
+    const events = await db
+      .select()
+      .from(smsProcedureEvents)
+      .where(
+        msg.providerMessageId
+          ? or(
+              eq(smsProcedureEvents.outgoingMessageId, msg.id),
+              eq(smsProcedureEvents.providerMessageId, msg.providerMessageId),
+            )
+          : eq(smsProcedureEvents.outgoingMessageId, msg.id),
+      )
+      .orderBy(asc(smsProcedureEvents.createdAt), asc(smsProcedureEvents.id));
+
+    const txRows = await db
+      .select()
+      .from(balanceTransactions)
+      .where(eq(balanceTransactions.outgoingMessageId, msg.id))
+      .orderBy(asc(balanceTransactions.createdAt), asc(balanceTransactions.id));
+
+    // Match related webhooks (both parsed & unparsed) by providerMessageId or recipient phone in procedure window
+    const windowStart = new Date(msg.createdAt.getTime() - 2 * 60 * 1000);
+    const windowEnd = new Date(
+      Math.max(msg.expiresAt.getTime(), msg.updatedAt.getTime()) + 60 * 60 * 1000,
+    );
+    const recipTail = msg.recipientNumber.slice(-10);
+
+    const webhookMatchConditions: SQL[] = [];
+    if (msg.providerMessageId) {
+      webhookMatchConditions.push(
+        ilike(providerWebhookLogs.rawBody, `%${msg.providerMessageId}%`),
+      );
+    }
+    if (recipTail.length >= 7) {
+      webhookMatchConditions.push(
+        and(
+          eq(providerWebhookLogs.hookType, 'delivery'),
+          gte(providerWebhookLogs.receivedAt, windowStart),
+          lte(providerWebhookLogs.receivedAt, windowEnd),
+          or(
+            ilike(providerWebhookLogs.rawBody, `%${msg.recipientNumber}%`),
+            ilike(providerWebhookLogs.rawBody, `%${recipTail}%`),
+          )!,
+        )!,
+      );
+    }
+
+    const relatedWebhookRows =
+      webhookMatchConditions.length > 0
+        ? await db
+            .select()
+            .from(providerWebhookLogs)
+            .where(or(...webhookMatchConditions))
+            .orderBy(desc(providerWebhookLogs.receivedAt))
+            .limit(50)
+        : [];
+
+    // Safely query pg-boss queue job(s) if pgboss schema is initialized
+    let queueJobs: AdminQueueJobDto[] = [];
+    try {
+      const jobRes = await db.execute(sql`
+        SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
+        FROM pgboss.job
+        WHERE data->>'messageId' = ${msg.id}
+        ORDER BY created_on DESC
+        LIMIT 10
+      `);
+      queueJobs = (
+        jobRes.rows as Array<{
+          id: string;
+          name: string;
+          state: string;
+          retry_count: number;
+          retry_limit: number;
+          created_on: Date | string | null;
+          started_on: Date | string | null;
+          completed_on: Date | string | null;
+          data: unknown;
+          output: unknown;
+        }>
+      ).map((j) => ({
+        id: j.id,
+        name: j.name,
+        state: j.state,
+        retryCount: Number(j.retry_count ?? 0),
+        retryLimit: Number(j.retry_limit ?? 0),
+        createdOn: j.created_on ? new Date(j.created_on).toISOString() : null,
+        startedOn: j.started_on ? new Date(j.started_on).toISOString() : null,
+        completedOn: j.completed_on ? new Date(j.completed_on).toISOString() : null,
+        data: j.data,
+        output: j.output,
+      }));
+    } catch {
+      queueJobs = [];
+    }
+
+    return {
+      kind: 'outgoing',
+      id: msg.id,
+      clientId: msg.clientId,
+      clientCompanyName: row.clientCompanyName,
+      clientContactName: row.clientContactName,
+      campaignId: msg.campaignId,
+      campaignName: row.campaignName ?? null,
+      senderNumber: msg.senderNumber,
+      recipientNumber: msg.recipientNumber,
+      text: msg.text,
+      direction: msg.direction,
+      estimatedPdu: msg.estimatedPdu,
+      actualPdu: msg.actualPdu,
+      pdu: msg.actualPdu ?? msg.estimatedPdu,
+      pricePerPduKopeks: msg.pricePerPduKopeks,
+      heldKopeks: Number(msg.heldKopeks),
+      chargedKopeks: Number(msg.chargedKopeks),
+      status: msg.status,
+      billingStatus: msg.billingStatus,
+      providerMessageId: msg.providerMessageId,
+      providerSent: msg.providerSent,
+      providerDelivered: msg.providerDelivered,
+      clientErrorMessage: msg.clientErrorMessage,
+      providerErrorRaw: msg.providerErrorRaw,
+      createdAt: msg.createdAt.toISOString(),
+      sentAt: msg.sentAt?.toISOString() ?? null,
+      deliveredAt: msg.deliveredAt?.toISOString() ?? null,
+      expiresAt: msg.expiresAt.toISOString(),
+      updatedAt: msg.updatedAt.toISOString(),
+      receivedAt: null,
+      procedureEvents: events.map((e) => ({
+        id: e.id,
+        eventType: e.eventType,
+        source: e.source,
+        statusSummary: e.statusSummary,
+        rawPayload: e.rawPayload,
+        rawText: e.rawText,
+        extraFields: e.extraFields ?? null,
+        createdAt: e.createdAt.toISOString(),
+      })),
+      relatedWebhooks: relatedWebhookRows.map((w) => ({
+        id: w.id,
+        hookType: w.hookType,
+        method: w.method,
+        headers: (w.headers ?? {}) as Record<string, unknown>,
+        payload: w.parsedPayload ?? w.rawBody,
+        parsedOk: w.processed,
+        processingError: w.processNote,
+        createdAt: w.receivedAt.toISOString(),
+      })),
+      ledgerTransactions: txRows.map((t) => ({
+        id: t.id,
+        outgoingMessageId: t.outgoingMessageId,
+        txType: t.txType,
+        amountKopeks: Number(t.amountKopeks),
+        balanceAfterKopeks: Number(t.balanceAfterKopeks),
+        heldAfterKopeks: Number(t.heldAfterKopeks),
+        comment: t.comment || null,
+        createdAt: t.createdAt.toISOString(),
+      })),
+      queueJobs,
+    };
+  }
+
+  // Incoming SMS detail
+  const numId = Number(id);
+  if (!Number.isInteger(numId) || numId <= 0) {
+    throw badRequest('Некорректный ID входящего сообщения');
+  }
+
+  const rows = await db
+    .select({
+      msg: incomingMessages,
+      clientCompanyName: clients.companyName,
+      clientContactName: clients.contactName,
+    })
+    .from(incomingMessages)
+    .innerJoin(clients, eq(incomingMessages.clientId, clients.id))
+    .where(eq(incomingMessages.id, numId))
+    .limit(1);
+
+  const row = rows[0];
+  if (!row) {
+    throw notFound('Входящее SMS не найдено');
+  }
+  const { msg } = row;
+
+  const events = await db
+    .select()
+    .from(smsProcedureEvents)
+    .where(
+      or(
+        eq(smsProcedureEvents.incomingMessageId, msg.id),
+        eq(smsProcedureEvents.providerMessageId, msg.providerMessageId),
+      ),
+    )
+    .orderBy(asc(smsProcedureEvents.createdAt), asc(smsProcedureEvents.id));
+
+  const windowStart = new Date(msg.receivedAt.getTime() - 15 * 60 * 1000);
+  const windowEnd = new Date(msg.receivedAt.getTime() + 15 * 60 * 1000);
+  const recvTail = msg.receiverNumber.slice(-10);
+
+  const webhookConditions: SQL[] = [
+    ilike(providerWebhookLogs.rawBody, `%${msg.providerMessageId}%`),
+  ];
+  if (recvTail.length >= 7) {
+    webhookConditions.push(
+      and(
+        eq(providerWebhookLogs.hookType, 'inbound'),
+        gte(providerWebhookLogs.receivedAt, windowStart),
+        lte(providerWebhookLogs.receivedAt, windowEnd),
+        or(
+          ilike(providerWebhookLogs.rawBody, `%${msg.receiverNumber}%`),
+          ilike(providerWebhookLogs.rawBody, `%${recvTail}%`),
+          ilike(providerWebhookLogs.rawBody, `%${msg.senderNumber}%`),
+        )!,
+      )!,
+    );
+  }
+
+  const relatedWebhookRows = await db
+    .select()
+    .from(providerWebhookLogs)
+    .where(or(...webhookConditions))
+    .orderBy(desc(providerWebhookLogs.receivedAt))
+    .limit(50);
+
+  return {
+    kind: 'incoming',
+    id: String(msg.id),
+    clientId: msg.clientId,
+    clientCompanyName: row.clientCompanyName,
+    clientContactName: row.clientContactName,
+    campaignId: null,
+    campaignName: null,
+    senderNumber: msg.senderNumber,
+    recipientNumber: msg.receiverNumber,
+    text: msg.text,
+    direction: null,
+    estimatedPdu: null,
+    actualPdu: msg.pdu,
+    pdu: msg.pdu,
+    pricePerPduKopeks: 0,
+    heldKopeks: 0,
+    chargedKopeks: 0,
+    status: 'received',
+    billingStatus: null,
+    providerMessageId: msg.providerMessageId,
+    providerSent: null,
+    providerDelivered: true,
+    clientErrorMessage: null,
+    providerErrorRaw: null,
+    createdAt: msg.createdAt.toISOString(),
+    sentAt: null,
+    deliveredAt: null,
+    expiresAt: null,
+    updatedAt: null,
+    receivedAt: msg.receivedAt.toISOString(),
+    procedureEvents: events.map((e) => ({
+      id: e.id,
+      eventType: e.eventType,
+      source: e.source,
+      statusSummary: e.statusSummary,
+      rawPayload: e.rawPayload,
+      rawText: e.rawText,
+      extraFields: e.extraFields ?? null,
+      createdAt: e.createdAt.toISOString(),
+    })),
+    relatedWebhooks: relatedWebhookRows.map((w) => ({
+      id: w.id,
+      hookType: w.hookType,
+      method: w.method,
+      headers: (w.headers ?? {}) as Record<string, unknown>,
+      payload: w.parsedPayload ?? w.rawBody,
+      parsedOk: w.processed,
+      processingError: w.processNote,
+      createdAt: w.receivedAt.toISOString(),
+    })),
+    ledgerTransactions: [],
+    queueJobs: [],
   };
 }

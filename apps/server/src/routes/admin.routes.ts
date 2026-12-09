@@ -1,6 +1,7 @@
 import type {
   AdminBillingSummaryDto,
   AdminClientDto,
+  AdminImpersonateResponse,
   AdminLedgerTransactionDto,
   AdminTariffDto,
   PaginatedResponse,
@@ -26,7 +27,10 @@ import { badRequest, conflict, notFound, unauthorized } from '../lib/errors.js';
 import {
   ADMIN_SESSION_COOKIE,
   assertCsrf,
+  CLIENT_SESSION_COOKIE,
   getAdminAuthContext,
+  impersonateClient,
+  setSessionCookie,
   type AdminAuthContext,
 } from '../services/auth.service.js';
 import { manualBalanceOperation } from '../services/billing.service.js';
@@ -44,6 +48,8 @@ import {
 } from '../services/settings.service.js';
 import {
   expireStaleHolds,
+  getAdminSmsTaskDetail,
+  queryAdminSmsTasks,
   syncStatisticsFromProvider,
 } from '../services/sms.service.js';
 import type { WorkerRuntime } from '../workers/boss.js';
@@ -385,6 +391,44 @@ export function registerAdminRoutes(
       return { ok: true, numbers: assigned };
     });
 
+    adminScope.post(
+      '/api/admin/clients/:id/impersonate',
+      async (request, reply): Promise<AdminImpersonateResponse> => {
+        reply.header('Cache-Control', 'no-store');
+        const clientId = parseIdParam((request.params as { id: string }).id, 'ID клиента');
+        const adminAuth = request.adminAuth!;
+
+        const res = await impersonateClient(db, {
+          adminAuth,
+          clientId,
+          currentClientRawToken: request.cookies[CLIENT_SESSION_COOKIE],
+          ipAddress: request.ip,
+          userAgent: request.headers['user-agent'] ?? null,
+        });
+
+        setSessionCookie(reply, CLIENT_SESSION_COOKIE, res.rawToken, res.maxAgeSec);
+
+        request.log.info(
+          {
+            audit: 'impersonate_start',
+            adminId: adminAuth.admin.id,
+            adminEmail: adminAuth.admin.email,
+            clientId: res.clientId,
+            targetUserId: res.targetUserId,
+          },
+          'Admin impersonated client cabinet',
+        );
+
+        return {
+          ok: true,
+          redirectUrl: '/',
+          clientId: res.clientId,
+          companyName: res.companyName,
+          expiresAt: res.expiresAt,
+        };
+      },
+    );
+
     // ---- Tariffs ----
     adminScope.get('/api/admin/tariffs', async (): Promise<AdminTariffDto[]> => {
       const allTariffs = await db.select().from(tariffs).orderBy(tariffs.id);
@@ -641,6 +685,35 @@ export function registerAdminRoutes(
         amountKopeks: parsed.data.amountKopeks,
         comment: parsed.data.comment,
       });
+    });
+
+    // ---- SMS Details (Outgoing & Incoming Tasks + Full Diagnostic Payloads) ----
+    adminScope.get('/api/admin/details', async (request) => {
+      const q = request.query as Record<string, string | undefined>;
+      const direction =
+        q.direction === 'outgoing' || q.direction === 'incoming' ? q.direction : 'all';
+      const clientIdRaw = q.clientId ? Number(q.clientId) : undefined;
+      const clientId =
+        clientIdRaw && Number.isInteger(clientIdRaw) && clientIdRaw > 0 ? clientIdRaw : undefined;
+
+      return queryAdminSmsTasks(db, {
+        direction,
+        clientId,
+        status: q.status,
+        from: q.from,
+        to: q.to,
+        search: q.search,
+        page: parsePositiveInt(q.page, 1),
+        limit: Math.min(200, parsePositiveInt(q.limit, 30)),
+      });
+    });
+
+    adminScope.get('/api/admin/details/:kind/:id', async (request) => {
+      const params = request.params as { kind: string; id: string };
+      if (params.kind !== 'outgoing' && params.kind !== 'incoming') {
+        throw badRequest('Некорректный тип задачи (ожидается outgoing или incoming)');
+      }
+      return getAdminSmsTaskDetail(db, params.kind, params.id);
     });
 
     // ---- Dynamic Settings & Diagnostics ----

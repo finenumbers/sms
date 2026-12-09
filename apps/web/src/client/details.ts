@@ -1,5 +1,6 @@
 import {
   formatKopeks,
+  formatPhoneDisplay,
   type ClientCampaignDto,
   type ClientLedgerTransactionDto,
   type ClientOutgoingMessageDto,
@@ -58,14 +59,14 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
                 ${numbers
                   .map(
                     (n) =>
-                      `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(n.phoneNumber)}</option>`,
+                      `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</option>`,
                   )
                   .join('')}
               </select>
             </label>
             <label class="fn-field">
               <span>Получатель</span>
-              <input type="search" id="det-recipient" placeholder="7999…" />
+              <input type="search" id="det-recipient" placeholder="+7 (999)…" />
             </label>
             <label class="fn-field">
               <span>Статус</span>
@@ -265,8 +266,8 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
             <tr>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.createdAt))}</td>
               <td class="fn-col-campaign">${escapeHtml(typeLabel)}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(msg.senderNumber)}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(msg.recipientNumber)}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
               <td>
                 <div class="fn-text-preview fn-text-clickable" data-det-msg="${escapeHtml(msg.id)}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
               </td>
@@ -284,12 +285,12 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           if (!found) return;
           openDialog(
             'client-dialog',
-            `SMS на номер ${found.recipientNumber}`,
+            `SMS на номер ${formatPhoneDisplay(found.recipientNumber)}`,
             `
               <div class="fn-form-stack">
                 <div class="fn-actions-row">
-                  <span><strong>От:</strong> ${escapeHtml(found.senderNumber)}</span>
-                  <span><strong>Кому:</strong> ${escapeHtml(found.recipientNumber)}</span>
+                  <span><strong>От:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
+                  <span><strong>Кому:</strong> ${escapeHtml(formatPhoneDisplay(found.recipientNumber))}</span>
                   ${renderStatusBadge(found.status)}
                 </div>
                 <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>

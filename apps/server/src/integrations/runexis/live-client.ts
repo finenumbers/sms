@@ -369,6 +369,8 @@ export class LiveRunexisClient implements SmsProviderClient {
     return {
       id: String(d.id),
       pdu: Math.max(1, Number(d.pdu) || 1),
+      requestId: res.request_id,
+      rawResponse: res,
     };
   }
 
@@ -403,6 +405,7 @@ export class LiveRunexisClient implements SmsProviderClient {
         pdu: number;
         sent: boolean;
         delivered: boolean;
+        [key: string]: unknown;
       }>
     >('GET', '/api/v1/sms/statistic', { query: params });
 
@@ -416,6 +419,7 @@ export class LiveRunexisClient implements SmsProviderClient {
       pdu: Math.max(1, Number(row.pdu) || 1),
       sent: Boolean(row.sent),
       delivered: Boolean(row.delivered),
+      rawItem: row,
     }));
 
     return {

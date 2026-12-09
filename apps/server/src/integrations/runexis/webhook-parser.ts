@@ -7,6 +7,7 @@ export interface ParsedDlrEvent {
   statusRaw?: string;
   errorRaw?: string;
   pdu?: number;
+  rawItem?: Record<string, unknown>;
 }
 
 export interface ParsedInboundEvent {
@@ -16,6 +17,85 @@ export interface ParsedInboundEvent {
   text: string;
   pdu: number;
   receivedAt: Date;
+  rawItem?: Record<string, unknown>;
+}
+
+export const DOCUMENTED_SEND_KEYS = new Set(['id', 'pdu']);
+export const DOCUMENTED_STAT_KEYS = new Set([
+  'sms_id',
+  'date',
+  'sender_number',
+  'receiver_number',
+  'message',
+  'incoming',
+  'pdu',
+  'sent',
+  'delivered',
+]);
+export const DOCUMENTED_DLR_KEYS = new Set([
+  'sms_id',
+  'smsId',
+  'message_id',
+  'messageId',
+  'id',
+  'delivered',
+  'is_delivered',
+  'sent',
+  'is_sent',
+  'status',
+  'state',
+  'dlr_status',
+  'delivery_status',
+  'error',
+  'error_message',
+  'reason',
+  'description',
+  'pdu',
+]);
+export const DOCUMENTED_INBOUND_KEYS = new Set([
+  'sms_id',
+  'smsId',
+  'message_id',
+  'messageId',
+  'id',
+  'sender_number',
+  'senderNumber',
+  'from_number',
+  'fromNumber',
+  'from',
+  'sender',
+  'number_a',
+  'receiver_number',
+  'receiverNumber',
+  'to_number',
+  'toNumber',
+  'to',
+  'receiver',
+  'number_b',
+  'message',
+  'text',
+  'body',
+  'sms_text',
+  'date',
+  'received_at',
+  'receivedAt',
+  'timestamp',
+  'created_at',
+  'pdu',
+]);
+
+export function extractUndocumentedFields(
+  obj: unknown,
+  documentedKeys: Set<string>,
+): Record<string, unknown> | null {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const extra: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (!documentedKeys.has(k)) {
+      extra[k] = v;
+    }
+  }
+  return Object.keys(extra).length > 0 ? extra : null;
 }
 
 function asRecord(input: unknown): Record<string, unknown> | null {
@@ -107,6 +187,7 @@ export function parseDlrWebhook(body: unknown): ParsedDlrEvent[] {
       statusRaw,
       errorRaw,
       pdu: Number.isFinite(pduVal) && pduVal >= 1 ? Math.floor(pduVal) : undefined,
+      rawItem: item,
     });
   }
 
@@ -162,6 +243,7 @@ export function parseInboundWebhook(body: unknown): ParsedInboundEvent[] {
       text,
       pdu: Number.isFinite(pduVal) && pduVal >= 1 ? Math.floor(pduVal) : 1,
       receivedAt,
+      rawItem: item,
     });
   }
 

@@ -38,26 +38,37 @@
     </aside>
 
     <div class="fn-workspace">
-      <header data-topnav class="fn-topnav">
-        <div class="fn-topnav-left">
-          <button
-            type="button"
-            data-sidebar-toggle
-            class="fn-mobile-toggle outline"
-            aria-label="Открыть меню"
-          >
-            ☰
-          </button>
-          <div class="fn-user-meta">
-            <div class="fn-company-name" id="top-company">Загрузка…</div>
-            <div class="fn-user-name" id="top-user"></div>
+      <div class="fn-top-chrome">
+        <div id="impersonation-banner" class="fn-impersonation-banner" role="status" hidden>
+          <div class="fn-impersonation-info">
+            <span class="fn-impersonation-pill">АДМИН-ДОСТУП</span>
+            <span id="impersonation-banner-text"></span>
           </div>
+          <button type="button" class="fn-btn-yellow fn-btn-sm" id="impersonation-exit-btn">
+            Завершить и вернуться в админку
+          </button>
         </div>
-        <div class="fn-topnav-right">
-          <span class="fn-held-badge" id="top-held" hidden></span>
-          <div class="fn-balance-pill" id="top-balance" title="Доступный баланс">Баланс: —</div>
-        </div>
-      </header>
+        <header data-topnav class="fn-topnav">
+          <div class="fn-topnav-left">
+            <button
+              type="button"
+              data-sidebar-toggle
+              class="fn-mobile-toggle outline"
+              aria-label="Открыть меню"
+            >
+              ☰
+            </button>
+            <div class="fn-user-meta">
+              <div class="fn-company-name" id="top-company">Загрузка…</div>
+              <div class="fn-user-name" id="top-user"></div>
+            </div>
+          </div>
+          <div class="fn-topnav-right">
+            <span class="fn-held-badge" id="top-held" hidden></span>
+            <div class="fn-balance-pill" id="top-balance" title="Доступный баланс">Баланс: —</div>
+          </div>
+        </header>
+      </div>
 
       <main class="fn-main">
         <div id="client-root" class="fn-page-container">

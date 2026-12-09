@@ -47,7 +47,7 @@ export function renderBillingBadge(
     return `<span class="fn-money-muted">В резерве ${escapeHtml(formatKopeks(heldKopeks))}</span>`;
   }
   if (billingStatus === 'released') {
-    return `<span class="fn-money-muted">Возвращено 0,00 ₽</span>`;
+    return `<span class="fn-money-muted">Возвращено ${escapeHtml(formatKopeks(heldKopeks))}</span>`;
   }
   return `<span class="fn-money-muted">${escapeHtml(billingStatus)}</span>`;
 }

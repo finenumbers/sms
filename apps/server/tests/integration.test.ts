@@ -1716,6 +1716,15 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(msg2After.providerErrorRaw).toBe('DLR failed (message_status=3)');
     expect(msg2After.clientErrorMessage).toBe('Сообщение не доставлено оператором связи');
 
+    const msg2DlrEvents = await db
+      .select()
+      .from(smsProcedureEvents)
+      .where(eq(smsProcedureEvents.outgoingMessageId, sms2.id));
+    const dlrEvt = msg2DlrEvents.find((e) => e.eventType === 'dlr_webhook');
+    expect(dlrEvt).toBeDefined();
+    expect(dlrEvt!.statusSummary).toContain('message_status=3');
+    expect(dlrEvt!.statusSummary).not.toContain('status=message_status=');
+
     // 3. Fallback matching by jmx_id when id differs
     const sms3 = await sendOne('79991000003', 'Тест jmx_id fallback');
     const dlrFallback = await instance!.app.inject({

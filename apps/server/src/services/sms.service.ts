@@ -1011,7 +1011,11 @@ export async function processDlrEvent(
     `sent=${String(event.sent)}`,
     `delivered=${String(event.delivered)}`,
   ];
-  if (event.statusRaw) summaryParts.push(`status=${event.statusRaw}`);
+  if (event.statusRaw) {
+    summaryParts.push(
+      event.statusRaw.includes('=') ? event.statusRaw : `status=${event.statusRaw}`,
+    );
+  }
   if (event.pdu) summaryParts.push(`pdu=${event.pdu}`);
   if (event.deliveredAt) summaryParts.push(`donedate=${event.deliveredAt.toISOString()}`);
   if (event.errorRaw) summaryParts.push(`error=${event.errorRaw}`);

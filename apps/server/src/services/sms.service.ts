@@ -68,6 +68,17 @@ export function clearUploadStore(): void {
   uploadStore.clear();
 }
 
+export function clearClientUploads(clientId: number): number {
+  let removed = 0;
+  for (const [id, session] of uploadStore.entries()) {
+    if (session.clientId === clientId) {
+      uploadStore.delete(id);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);

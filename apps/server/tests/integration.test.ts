@@ -11,11 +11,16 @@ import { runMigrations } from '../src/db/migrate.js';
 import {
   adminAuditLogs,
   balanceTransactions,
+  campaigns,
   clientNumbers,
   clients,
   clientUsers,
+  incomingMessages,
   outgoingMessages,
+  providerWebhookLogs,
   runexisNumbers,
+  sessions,
+  smsProcedureEvents,
   systemSettings,
   tariffs,
 } from '../src/db/schema.js';
@@ -1607,5 +1612,336 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       .where(eq(clients.id, clientAuth.client.id));
     expect(Number(clientAfter.balanceKopeks)).toBe(9300);
     expect(Number(clientAfter.heldKopeks)).toBe(350);
+  });
+
+  it('completely deletes a client and ALL associated data while preserving other clients and freeing numbers', async () => {
+    const { tariff, client: clientA } = await seedTestClientFixture(100000);
+    const adminAuth = await loginAsAdmin();
+    const clientASession = await loginAsClient();
+
+    // Create Client B with second number to verify strict isolation during deletion
+    const createBRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/clients',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: {
+        companyName: 'ООО «Бета Сохранная»',
+        contactName: 'Ольга Бета',
+        tariffId: tariff.id,
+        email: 'beta-keep@test.local',
+        password: 'BetaPassword123!',
+        numbers: ['79391125969'],
+        initialBalanceKopeks: 50000,
+      },
+    });
+    expect(createBRes.statusCode).toBe(201);
+    const clientBId = createBRes.json().id as number;
+    const clientBSession = await loginAsClient('beta-keep@test.local', 'BetaPassword123!');
+
+    // Admin impersonates Client A (creates impersonation session + admin_audit_logs entry)
+    const impRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/admin/clients/${clientA.id}/impersonate`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(impRes.statusCode).toBe(200);
+    const impCookie = extractCookie(impRes.headers['set-cookie'], 'fn_client_sid');
+
+    // Manual topup for Client A
+    const topupRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/billing/adjust',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: {
+        clientId: clientA.id,
+        txType: 'topup',
+        amountKopeks: 5000,
+        comment: 'Тестовое пополнение A',
+      },
+    });
+    expect(topupRes.statusCode).toBe(200);
+
+    // Client A sends single SMS + receives DLR webhook
+    const sendARes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientASession.cookie,
+        'x-csrf-token': clientASession.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '79991110001',
+        text: 'Одиночное SMS клиента A',
+      },
+    });
+    expect(sendARes.statusCode).toBe(200);
+    const msgAId = sendARes.json().message.id as string;
+    const [msgARow] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, msgAId));
+    expect(msgARow.providerMessageId).toBeTruthy();
+
+    // Client B also sends single SMS + receives DLR webhook
+    const sendBRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientBSession.cookie,
+        'x-csrf-token': clientBSession.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125969',
+        recipientNumber: '79992220002',
+        text: 'Одиночное SMS клиента B',
+      },
+    });
+    expect(sendBRes.statusCode).toBe(200);
+    const msgBId = sendBRes.json().message.id as string;
+    const [msgBRow] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, msgBId));
+    expect(msgBRow.providerMessageId).toBeTruthy();
+
+    const [settingsRow] = await db
+      .select()
+      .from(systemSettings)
+      .where(sql`${systemSettings.id} = 1`);
+
+    // Deliver DLR + Inbound webhooks for both Client A and Client B
+    for (const [pid, status] of [
+      [msgARow.providerMessageId!, 2],
+      [msgBRow.providerMessageId!, 2],
+    ] as const) {
+      const hook = await instance!.app.inject({
+        method: 'POST',
+        url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+        payload: { id: pid, jmx_id: pid, message_status: status },
+      });
+      expect(hook.statusCode).toBe(200);
+    }
+
+    const inAHook = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/inbound/${settingsRow.webhookSecret}`,
+      payload: {
+        sms_id: 'in-client-a-001',
+        from_number: '79995550001',
+        to_number: '79391125968',
+        message: 'Входящее для A',
+        pdu: 1,
+      },
+    });
+    expect(inAHook.statusCode).toBe(200);
+
+    const inBHook = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/inbound/${settingsRow.webhookSecret}`,
+      payload: {
+        sms_id: 'in-client-b-001',
+        from_number: '79995550002',
+        to_number: '79391125969',
+        message: 'Входящее для B',
+        pdu: 1,
+      },
+    });
+    expect(inBHook.statusCode).toBe(200);
+
+    // Client A launches a bulk campaign AND uploads another pending XLSX file
+    const makeXlsx = async (phone: string) => {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Sheet1');
+      ws.addRow(['phone', 'name']);
+      ws.addRow([phone, 'Тест']);
+      return Buffer.from(await wb.xlsx.writeBuffer());
+    };
+
+    const form1 = buildMultipartForm('campA.xlsx', await makeXlsx('79993330001'));
+    const parse1 = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/parse-xlsx',
+      headers: {
+        cookie: clientASession.cookie,
+        'x-csrf-token': clientASession.csrfToken,
+        'content-type': `multipart/form-data; boundary=${form1.boundary}`,
+      },
+      payload: form1.payload,
+    });
+    expect(parse1.statusCode).toBe(200);
+
+    const launchRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/launch',
+      headers: {
+        cookie: clientASession.cookie,
+        'x-csrf-token': clientASession.csrfToken,
+      },
+      payload: {
+        uploadId: parse1.json().uploadId,
+        name: 'Рассылка A',
+        senderNumber: '79391125968',
+        phoneColumn: 'phone',
+        templateText: 'Привет, {{name}}!',
+      },
+    });
+    expect(launchRes.statusCode).toBe(200);
+
+    // Leave one parsed XLSX upload sitting in memory for Client A
+    const form2 = buildMultipartForm('pendingA.xlsx', await makeXlsx('79993330002'));
+    const parse2 = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/parse-xlsx',
+      headers: {
+        cookie: clientASession.cookie,
+        'x-csrf-token': clientASession.csrfToken,
+        'content-type': `multipart/form-data; boundary=${form2.boundary}`,
+      },
+      payload: form2.payload,
+    });
+    expect(parse2.statusCode).toBe(200);
+
+    // Guard checks: client cannot delete, missing CSRF is rejected
+    const forbiddenClientDel = await instance!.app.inject({
+      method: 'DELETE',
+      url: `/api/admin/clients/${clientA.id}`,
+      headers: { cookie: clientASession.cookie },
+    });
+    expect(forbiddenClientDel.statusCode).toBe(401);
+
+    const noCsrfDel = await instance!.app.inject({
+      method: 'DELETE',
+      url: `/api/admin/clients/${clientA.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(noCsrfDel.statusCode).toBe(403);
+
+    // Check delete summary endpoint
+    const summaryRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/clients/${clientA.id}/delete-summary`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(summaryRes.statusCode).toBe(200);
+    const summary = summaryRes.json();
+    expect(summary).toMatchObject({
+      clientId: clientA.id,
+      companyName: 'ООО «Альфа Тест»',
+      usersCount: 1,
+      assignedNumbers: ['79391125968'],
+      campaignsCount: 1,
+      outgoingMessagesCount: 2,
+      incomingMessagesCount: 1,
+      activeSessionsCount: 2,
+    });
+    expect(summary.balanceTransactionsCount).toBeGreaterThanOrEqual(4);
+    expect(summary.procedureEventsCount).toBeGreaterThanOrEqual(5);
+
+    // Perform full deletion of Client A (passing admin + active impersonation cookies)
+    const deleteRes = await instance!.app.inject({
+      method: 'DELETE',
+      url: `/api/admin/clients/${clientA.id}`,
+      headers: {
+        cookie: `${adminAuth.cookie}; ${impCookie}`,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(deleteRes.statusCode).toBe(200);
+    const delBody = deleteRes.json();
+    expect(delBody.ok).toBe(true);
+    expect(delBody.deletedClientId).toBe(clientA.id);
+    expect(delBody.deleted.users).toBe(1);
+    expect(delBody.deleted.sessions).toBe(2);
+    expect(delBody.deleted.clientNumbers).toBe(1);
+    expect(delBody.deleted.campaigns).toBe(1);
+    expect(delBody.deleted.outgoingMessages).toBe(2);
+    expect(delBody.deleted.incomingMessages).toBe(1);
+    expect(delBody.deleted.balanceTransactions).toBeGreaterThanOrEqual(4);
+    expect(delBody.deleted.procedureEvents).toBeGreaterThanOrEqual(5);
+    expect(delBody.deleted.webhookLogs).toBe(2);
+    expect(delBody.deleted.auditLogs).toBe(1);
+    expect(delBody.deleted.uploads).toBe(1);
+
+    // Repeat delete returns 404
+    const deleteAgain = await instance!.app.inject({
+      method: 'DELETE',
+      url: `/api/admin/clients/${clientA.id}`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(deleteAgain.statusCode).toBe(404);
+
+    // Verify ZERO records remain for Client A across all tables
+    expect(await db.select().from(clients).where(eq(clients.id, clientA.id))).toHaveLength(0);
+    expect(await db.select().from(clientUsers).where(eq(clientUsers.clientId, clientA.id))).toHaveLength(0);
+    expect(await db.select().from(clientNumbers).where(eq(clientNumbers.clientId, clientA.id))).toHaveLength(0);
+    expect(await db.select().from(campaigns).where(eq(campaigns.clientId, clientA.id))).toHaveLength(0);
+    expect(await db.select().from(outgoingMessages).where(eq(outgoingMessages.clientId, clientA.id))).toHaveLength(0);
+    expect(await db.select().from(incomingMessages).where(eq(incomingMessages.clientId, clientA.id))).toHaveLength(0);
+    expect(await db.select().from(balanceTransactions).where(eq(balanceTransactions.clientId, clientA.id))).toHaveLength(0);
+    expect(await db.select().from(adminAuditLogs)).toHaveLength(0);
+
+    // Client A's regular session & impersonation session must be revoked; admin session must stay valid
+    const meA = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: clientASession.cookie },
+    });
+    expect(meA.statusCode).toBe(401);
+
+    const meImp = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: `${adminAuth.cookie}; ${impCookie}` },
+    });
+    expect(meImp.statusCode).toBe(401);
+
+    const meAdmin = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/auth/me',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(meAdmin.statusCode).toBe(200);
+
+    // Only Client B's session + Admin's session remain in sessions table
+    const remainingSessions = await db.select().from(sessions);
+    expect(remainingSessions).toHaveLength(2);
+
+    // Client A's number 79391125968 is freed in runexis_numbers and can be assigned to Client B
+    const numsAfter = await listAdminNumbers(db);
+    const freedNum = numsAfter.find((n) => n.phoneNumber === '79391125968');
+    expect(freedNum).toBeDefined();
+    expect(freedNum?.assignedClientId).toBeNull();
+
+    const reassignRes = await instance!.app.inject({
+      method: 'PUT',
+      url: `/api/admin/clients/${clientBId}/numbers`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: { numbers: ['79391125969', '79391125968'] },
+    });
+    expect(reassignRes.statusCode).toBe(200);
+
+    // Verify Client B's data is 100% intact (SMS, incoming, ledger, events, webhook logs)
+    expect(await db.select().from(clients).where(eq(clients.id, clientBId))).toHaveLength(1);
+    expect(await db.select().from(outgoingMessages).where(eq(outgoingMessages.clientId, clientBId))).toHaveLength(1);
+    expect(await db.select().from(incomingMessages).where(eq(incomingMessages.clientId, clientBId))).toHaveLength(1);
+    expect(await db.select().from(balanceTransactions).where(eq(balanceTransactions.clientId, clientBId))).toHaveLength(3); // topup + hold + capture
+    expect(await db.select().from(providerWebhookLogs)).toHaveLength(2); // Client B's DLR + inbound only
+    expect(await db.select().from(smsProcedureEvents)).toHaveLength(4); // Client B: queued + send_response + dlr_webhook + inbound_webhook
   });
 });

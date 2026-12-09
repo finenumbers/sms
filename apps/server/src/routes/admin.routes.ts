@@ -1,6 +1,8 @@
 import type {
   AdminBillingSummaryDto,
+  AdminClientDeleteSummaryDto,
   AdminClientDto,
+  AdminDeleteClientResponse,
   AdminImpersonateResponse,
   AdminLedgerTransactionDto,
   AdminTariffDto,
@@ -22,11 +24,12 @@ import {
   tariffs,
 } from '../db/schema.js';
 import type { ProviderRegistry } from '../integrations/runexis/factory.js';
-import { hashPassword } from '../lib/crypto.js';
+import { hashPassword, hashToken } from '../lib/crypto.js';
 import { badRequest, conflict, notFound, unauthorized } from '../lib/errors.js';
 import {
   ADMIN_SESSION_COOKIE,
   assertCsrf,
+  clearSessionCookie,
   CLIENT_SESSION_COOKIE,
   getAdminAuthContext,
   impersonateClient,
@@ -34,6 +37,10 @@ import {
   type AdminAuthContext,
 } from '../services/auth.service.js';
 import { manualBalanceOperation } from '../services/billing.service.js';
+import {
+  deleteClientCompletely,
+  getClientDeleteSummary,
+} from '../services/clients.service.js';
 import {
   listAdminNumbers,
   setClientNumbers,
@@ -425,6 +432,47 @@ export function registerAdminRoutes(
           clientId: res.clientId,
           companyName: res.companyName,
           expiresAt: res.expiresAt,
+        };
+      },
+    );
+
+    adminScope.get(
+      '/api/admin/clients/:id/delete-summary',
+      async (request): Promise<AdminClientDeleteSummaryDto> => {
+        const clientId = parseIdParam((request.params as { id: string }).id, 'ID клиента');
+        return getClientDeleteSummary(db, clientId);
+      },
+    );
+
+    adminScope.delete(
+      '/api/admin/clients/:id',
+      async (request, reply): Promise<AdminDeleteClientResponse> => {
+        const clientId = parseIdParam((request.params as { id: string }).id, 'ID клиента');
+        const adminAuth = request.adminAuth!;
+
+        const result = await deleteClientCompletely(db, clientId);
+
+        const rawClientCookie = request.cookies[CLIENT_SESSION_COOKIE];
+        if (rawClientCookie && result.deletedSessionIds.includes(hashToken(rawClientCookie))) {
+          clearSessionCookie(reply, CLIENT_SESSION_COOKIE);
+        }
+
+        request.log.info(
+          {
+            audit: 'client_deleted',
+            adminId: adminAuth.admin.id,
+            adminEmail: adminAuth.admin.email,
+            deletedClientId: result.deletedClientId,
+            deleted: result.deleted,
+          },
+          'Admin permanently deleted client and all associated data',
+        );
+
+        return {
+          ok: true,
+          deletedClientId: result.deletedClientId,
+          companyName: result.companyName,
+          deleted: result.deleted,
         };
       },
     );

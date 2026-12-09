@@ -296,6 +296,42 @@ export interface AdminImpersonateResponse {
   expiresAt: string;
 }
 
+export interface AdminClientDeleteSummaryDto {
+  clientId: number;
+  companyName: string;
+  contactName: string;
+  balanceKopeks: number;
+  heldKopeks: number;
+  usersCount: number;
+  assignedNumbers: string[];
+  campaignsCount: number;
+  outgoingMessagesCount: number;
+  incomingMessagesCount: number;
+  balanceTransactionsCount: number;
+  procedureEventsCount: number;
+  activeSessionsCount: number;
+}
+
+export interface AdminDeleteClientResponse {
+  ok: true;
+  deletedClientId: number;
+  companyName: string;
+  deleted: {
+    users: number;
+    sessions: number;
+    clientNumbers: number;
+    campaigns: number;
+    outgoingMessages: number;
+    incomingMessages: number;
+    balanceTransactions: number;
+    procedureEvents: number;
+    webhookLogs: number;
+    auditLogs: number;
+    queueJobs: number;
+    uploads: number;
+  };
+}
+
 export interface AdminBillingSummaryDto {
   totalBalanceKopeks: number;
   totalHeldKopeks: number;

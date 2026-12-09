@@ -2,7 +2,9 @@ import {
   formatKopeks,
   formatPhoneDisplay,
   rubToKopeks,
+  type AdminClientDeleteSummaryDto,
   type AdminClientDto,
+  type AdminDeleteClientResponse,
   type AdminImpersonateResponse,
   type AdminNumberDto,
   type AdminTariffDto,
@@ -187,6 +189,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
                 <button type="button" class="outline fn-btn-sm" data-action="numbers" data-id="${c.id}">Номера</button>
                 <button type="button" class="outline fn-btn-sm" data-action="edit" data-id="${c.id}">Изм.</button>
                 <button type="button" class="outline fn-btn-sm" data-action="password" data-id="${c.id}">Пароль</button>
+                <button type="button" class="fn-btn-danger fn-btn-sm" data-action="delete" data-id="${c.id}" title="Полностью удалить клиента и все связанные данные">Удалить</button>
               </div>
             </td>
           </tr>
@@ -205,6 +208,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         else if (action === 'numbers') openNumbersDialog(client);
         else if (action === 'topup') openTopupDialog(client);
         else if (action === 'password') openPasswordDialog(client);
+        else if (action === 'delete') void openDeleteDialog(client);
       });
     });
   };
@@ -634,6 +638,137 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
           err instanceof ApiError ? err.message : 'Не удалось открыть клиентский кабинет',
           'danger',
         );
+      }
+    });
+  };
+
+  const openDeleteDialog = async (client: AdminClientDto) => {
+    const title = `Удаление клиента: ${client.companyName}`;
+    openDialog(
+      'admin-dialog',
+      title,
+      `<div class="fn-loading-state">Подсчёт связанных данных клиента…</div>`,
+    );
+
+    let summary: AdminClientDeleteSummaryDto;
+    try {
+      summary = await apiRequest<AdminClientDeleteSummaryDto>(
+        `/api/admin/clients/${client.id}/delete-summary`,
+      );
+    } catch (err) {
+      if (!dialogEl?.open) return;
+      const msg = err instanceof ApiError ? err.message : 'Не удалось получить сводку по клиенту';
+      openDialog(
+        'admin-dialog',
+        title,
+        `
+          <div class="fn-form-stack">
+            <div class="fn-alert" data-variant="danger">${escapeHtml(msg)}</div>
+            <div class="fn-actions-row" style="justify-content:flex-end">
+              <button type="button" class="outline" data-close-dialog>Закрыть</button>
+            </div>
+          </div>
+        `,
+      );
+      showToast(msg, 'danger');
+      return;
+    }
+
+    if (!dialogEl?.open) return;
+
+    const assignedNumsText =
+      summary.assignedNumbers.length > 0
+        ? summary.assignedNumbers.map((n) => formatPhoneDisplay(n)).join(', ')
+        : 'нет';
+
+    const balanceWarning =
+      summary.balanceKopeks !== 0 || summary.heldKopeks > 0
+        ? `
+          <div class="fn-alert" data-variant="warning">
+            У клиента ненулевой баланс: <strong class="tabular">${escapeHtml(formatKopeks(summary.balanceKopeks))}</strong>${
+              summary.heldKopeks > 0
+                ? ` (в резерве: <strong class="tabular">${escapeHtml(formatKopeks(summary.heldKopeks))}</strong>)`
+                : ''
+            }. Все остатки и резервы будут безвозвратно удалены вместе с историей биллинга.
+          </div>
+        `
+        : '';
+
+    const expectedName = summary.companyName.trim();
+
+    const dialog = openDialog(
+      'admin-dialog',
+      title,
+      `
+        <form id="delete-client-form" class="fn-form-stack">
+          <div class="fn-alert" data-variant="danger">
+            <strong>Необратимое удаление!</strong> Клиент «${escapeHtml(summary.companyName)}» и <strong>все связанные с ним данные</strong> будут полностью удалены без возможности восстановления.
+          </div>
+
+          ${balanceWarning}
+
+          <div style="border:1px solid var(--fn-border);border-radius:8px;padding:10px 12px;background:#fafafa;font-size:13px">
+            <div style="font-weight:600;margin-bottom:6px">Будет полностью удалено:</div>
+            <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px">
+              <li>Исходящие SMS: <strong class="tabular">${summary.outgoingMessagesCount}</strong> · Входящие SMS: <strong class="tabular">${summary.incomingMessagesCount}</strong> · Рассылки: <strong class="tabular">${summary.campaignsCount}</strong></li>
+              <li>Биллинговые операции (Ledger): <strong class="tabular">${summary.balanceTransactionsCount}</strong></li>
+              <li>Журнал событий SMS и связанные логи: <strong class="tabular">${summary.procedureEventsCount}</strong></li>
+              <li>Пользователи кабинета: <strong class="tabular">${summary.usersCount}</strong> (активные сессии: <strong class="tabular">${summary.activeSessionsCount}</strong> — будут немедленно завершены)</li>
+              <li>Привязки номеров (<span class="tabular">${escapeHtml(assignedNumsText)}</span>) — номера вернутся в пул свободных</li>
+            </ul>
+          </div>
+
+          <label class="fn-field">
+            <span>Для подтверждения введите название компании: <strong>${escapeHtml(expectedName)}</strong></span>
+            <input type="text" id="delete-client-confirm-input" autocomplete="off" placeholder="${escapeHtml(expectedName)}" />
+          </label>
+
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="submit" class="fn-btn-danger" id="confirm-delete-client-btn" disabled>Удалить навсегда</button>
+          </div>
+        </form>
+      `,
+    );
+
+    const form = dialog?.querySelector<HTMLFormElement>('#delete-client-form');
+    const confirmInput = dialog?.querySelector<HTMLInputElement>('#delete-client-confirm-input');
+    const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-delete-client-btn');
+
+    confirmInput?.addEventListener('input', () => {
+      if (confirmBtn) {
+        confirmBtn.disabled = confirmInput.value.trim() !== expectedName;
+      }
+    });
+
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!confirmInput || confirmInput.value.trim() !== expectedName) {
+        return;
+      }
+      if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Удаление…';
+      }
+      try {
+        const res = await apiRequest<AdminDeleteClientResponse>(
+          `/api/admin/clients/${client.id}`,
+          { method: 'DELETE' },
+        );
+        closeDialog('admin-dialog');
+        showToast(
+          `Клиент «${res.companyName}» полностью удалён (SMS: ${res.deleted.outgoingMessages + res.deleted.incomingMessages}, операций: ${res.deleted.balanceTransactions})`,
+          'success',
+        );
+        lastClientsSig = '';
+        await fetchAll();
+        poller.reschedule();
+      } catch (err) {
+        if (confirmBtn) {
+          confirmBtn.disabled = confirmInput.value.trim() !== expectedName;
+          confirmBtn.textContent = 'Удалить навсегда';
+        }
+        showToast(err instanceof ApiError ? err.message : 'Ошибка удаления клиента', 'danger');
       }
     });
   };

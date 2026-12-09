@@ -1988,6 +1988,7 @@ export async function getAdminSmsTaskDetail(
       webhookMatchConditions.push(
         and(
           eq(providerWebhookLogs.hookType, 'delivery'),
+          sql`COALESCE(cardinality(${providerWebhookLogs.providerMessageIds}), 0) = 0`,
           gte(providerWebhookLogs.receivedAt, windowStart),
           lte(providerWebhookLogs.receivedAt, windowEnd),
           or(
@@ -2170,17 +2171,18 @@ export async function getAdminSmsTaskDetail(
   const webhookConditions: SQL[] = [
     sql`${providerWebhookLogs.providerMessageIds} @> ARRAY[${msg.providerMessageId}]::text[]`,
   ];
-  if (recvTail.length >= 7) {
+  if (recvTail.length >= 7 && msg.senderNumber.trim().length > 0) {
     webhookConditions.push(
       and(
         eq(providerWebhookLogs.hookType, 'inbound'),
+        sql`COALESCE(cardinality(${providerWebhookLogs.providerMessageIds}), 0) = 0`,
         gte(providerWebhookLogs.receivedAt, windowStart),
         lte(providerWebhookLogs.receivedAt, windowEnd),
         or(
           ilike(providerWebhookLogs.rawBody, `%${msg.receiverNumber}%`),
           ilike(providerWebhookLogs.rawBody, `%${recvTail}%`),
-          ilike(providerWebhookLogs.rawBody, `%${msg.senderNumber}%`),
         )!,
+        ilike(providerWebhookLogs.rawBody, `%${msg.senderNumber}%`),
       )!,
     );
   }

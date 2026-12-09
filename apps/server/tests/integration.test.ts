@@ -2961,4 +2961,193 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(procEvents.map((e) => e.eventType).sort()).toEqual(['inbound_webhook', 'stat_poll']);
     expect(procEvents.every((e) => e.extraFields === null)).toBe(true);
   });
+
+  it('20. Admin task details isolate relatedWebhooks strictly by providerMessageId without bleeding across same-number messages', async () => {
+    const { client } = await seedTestClientFixture(100000);
+    const adminAuth = await loginAsAdmin();
+    const now = new Date();
+
+    // Two incoming SMS on the same sender/receiver pair within 1 minute
+    const [in1] = await db
+      .insert(incomingMessages)
+      .values({
+        clientId: client.id,
+        providerMessageId: 'aaaa1111-f409-11f1-801d-00163e5a8c29',
+        senderNumber: '79994504444',
+        receiverNumber: '79391125968',
+        text: 'First incoming',
+        pdu: 1,
+        receivedAt: new Date(now.getTime() - 60_000),
+      })
+      .returning();
+
+    const [in2] = await db
+      .insert(incomingMessages)
+      .values({
+        clientId: client.id,
+        providerMessageId: 'bbbb2222-f409-11f1-801d-00163e5a8c29',
+        senderNumber: '79994504444',
+        receiverNumber: '79391125968',
+        text: 'Second incoming',
+        pdu: 1,
+        receivedAt: now,
+      })
+      .returning();
+
+    // Webhook logs: one failed for in1, one ok for in2, one ID-less for same pair, one ID-less for different sender
+    const [wh1, wh2, whOrphanSamePair, whOrphanOtherSender] = await db
+      .insert(providerWebhookLogs)
+      .values([
+        {
+          hookType: 'inbound',
+          method: 'POST',
+          path: '/api/hooks/inbound/secret',
+          rawBody: JSON.stringify({
+            src_number: '79994504444',
+            dst_number: '79391125968',
+            content: 'First incoming',
+            smsc_id: in1.providerMessageId,
+          }),
+          parsedPayload: { smsc_id: in1.providerMessageId },
+          providerMessageIds: [in1.providerMessageId],
+          processed: false,
+          processNote: 'Old parser failure',
+          receivedAt: new Date(now.getTime() - 55_000),
+        },
+        {
+          hookType: 'inbound',
+          method: 'POST',
+          path: '/api/hooks/inbound/secret',
+          rawBody: JSON.stringify({
+            src_number: '79994504444',
+            dst_number: '79391125968',
+            content: 'Second incoming',
+            smsc_id: in2.providerMessageId,
+          }),
+          parsedPayload: { smsc_id: in2.providerMessageId },
+          providerMessageIds: [in2.providerMessageId],
+          processed: true,
+          processNote: null,
+          receivedAt: now,
+        },
+        {
+          hookType: 'inbound',
+          method: 'POST',
+          path: '/api/hooks/inbound/secret',
+          rawBody: JSON.stringify({
+            from: '79994504444',
+            to: '79391125968',
+            unknown_field: 'orphan-no-id',
+          }),
+          parsedPayload: { unknown_field: 'orphan-no-id' },
+          providerMessageIds: [],
+          processed: false,
+          processNote: 'No ID',
+          receivedAt: now,
+        },
+        {
+          hookType: 'inbound',
+          method: 'POST',
+          path: '/api/hooks/inbound/secret',
+          rawBody: JSON.stringify({
+            from: '79990000000',
+            to: '79391125968',
+            unknown_field: 'other-sender-no-id',
+          }),
+          parsedPayload: { unknown_field: 'other-sender-no-id' },
+          providerMessageIds: [],
+          processed: false,
+          processNote: 'No ID other sender',
+          receivedAt: now,
+        },
+      ])
+      .returning();
+
+    const detailIn2 = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/incoming/${in2.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(detailIn2.statusCode).toBe(200);
+    const in2HookIds = (detailIn2.json().relatedWebhooks as Array<{ id: number }>).map((w) => w.id);
+    expect(in2HookIds).toContain(wh2.id);
+    expect(in2HookIds).toContain(whOrphanSamePair.id);
+    expect(in2HookIds).not.toContain(wh1.id);
+    expect(in2HookIds).not.toContain(whOrphanOtherSender.id);
+
+    // Same isolation check for outgoing DLR webhooks to the same recipient
+    const [out1, out2] = await db
+      .insert(outgoingMessages)
+      .values([
+        {
+          clientId: client.id,
+          senderNumber: '79391125968',
+          recipientNumber: '79994504444',
+          text: 'Out 1',
+          direction: 'ru',
+          estimatedPdu: 1,
+          actualPdu: 1,
+          pricePerPduKopeks: 500,
+          heldKopeks: 500,
+          chargedKopeks: 500,
+          providerMessageId: 'cccc1111-f409-11f1-a65b-000c296c1599',
+          status: 'delivered',
+          billingStatus: 'captured',
+          expiresAt: new Date(now.getTime() + 3600_000),
+        },
+        {
+          clientId: client.id,
+          senderNumber: '79391125968',
+          recipientNumber: '79994504444',
+          text: 'Out 2',
+          direction: 'ru',
+          estimatedPdu: 1,
+          actualPdu: 1,
+          pricePerPduKopeks: 500,
+          heldKopeks: 500,
+          chargedKopeks: 500,
+          providerMessageId: 'dddd2222-f409-11f1-a65b-000c296c1599',
+          status: 'delivered',
+          billingStatus: 'captured',
+          expiresAt: new Date(now.getTime() + 3600_000),
+        },
+      ])
+      .returning();
+
+    const [dlr1, dlr2] = await db
+      .insert(providerWebhookLogs)
+      .values([
+        {
+          hookType: 'delivery',
+          method: 'POST',
+          path: '/api/hooks/delivery/secret',
+          rawBody: JSON.stringify({ id: out1.providerMessageId, phone: '79994504444' }),
+          parsedPayload: { id: out1.providerMessageId },
+          providerMessageIds: [out1.providerMessageId!],
+          processed: true,
+          receivedAt: now,
+        },
+        {
+          hookType: 'delivery',
+          method: 'POST',
+          path: '/api/hooks/delivery/secret',
+          rawBody: JSON.stringify({ id: out2.providerMessageId, phone: '79994504444' }),
+          parsedPayload: { id: out2.providerMessageId },
+          providerMessageIds: [out2.providerMessageId!],
+          processed: true,
+          receivedAt: now,
+        },
+      ])
+      .returning();
+
+    const detailOut2 = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/outgoing/${out2.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(detailOut2.statusCode).toBe(200);
+    const out2HookIds = (detailOut2.json().relatedWebhooks as Array<{ id: number }>).map((w) => w.id);
+    expect(out2HookIds).toEqual([dlr2.id]);
+    expect(out2HookIds).not.toContain(dlr1.id);
+  });
 });

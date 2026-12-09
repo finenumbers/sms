@@ -1543,21 +1543,23 @@ export async function queryClientIncoming(
     .limit(limit)
     .offset(offset);
 
-  const receiverCarriers = await lookupPhoneCarriersBatch(
+  const senderCarriers = await lookupPhoneCarriersBatch(
     db,
-    rows.map((r) => r.receiverNumber),
+    rows.map((r) => r.senderNumber),
     { provider: filters.pstnProvider },
   );
 
   return {
     items: rows.map((r) => {
-      const info = receiverCarriers.get(r.receiverNumber);
+      const norm = normalizePhone(r.senderNumber);
+      const key = norm.valid && norm.normalized ? norm.normalized : r.senderNumber;
+      const info = senderCarriers.get(key);
       return {
         id: r.id,
         senderNumber: r.senderNumber,
+        senderOperator: info?.found ? info.operator : null,
+        senderGar: info?.found ? info.garTerritory : null,
         receiverNumber: r.receiverNumber,
-        receiverOperator: info?.found ? info.operator : null,
-        receiverGar: info?.found ? info.garTerritory : null,
         text: r.text,
         pdu: r.pdu,
         receivedAt: r.receivedAt.toISOString(),

@@ -14,6 +14,7 @@ import {
   openDialog,
   renderBillingBadge,
   renderCarrierCell,
+  renderDateTimeCell,
   renderStatusBadge,
   txTypeLabel,
 } from '../lib/dom';
@@ -271,11 +272,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           </div>
           ${
             found.recipientOperator || found.direction === 'intl'
-              ? `<div class="fn-field-hint"><strong>Оператор связи:</strong> ${escapeHtml(
-                  found.direction === 'intl'
-                    ? 'Международный'
-                    : found.recipientOperator || '—',
-                )}${found.recipientGar ? ` · <strong>ГАР:</strong> ${escapeHtml(found.recipientGar)}` : ''}</div>`
+              ? `<div><div class="fn-field-hint" style="margin-bottom:2px">Оператор связи</div>${renderCarrierCell(found.recipientOperator, found.recipientGar, { direction: found.direction })}</div>`
               : ''
           }
           <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
@@ -358,7 +355,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           const typeLabel = msg.campaignName ? `Рассылка: ${msg.campaignName}` : 'Одиночное SMS';
           return `
             <tr>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.createdAt))}</td>
+              <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
               <td class="fn-col-campaign">${escapeHtml(typeLabel)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
@@ -446,7 +443,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           const prefix = tx.amountKopeks > 0 && isPositive ? '+' : '';
           return `
             <tr>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(tx.createdAt))}</td>
+              <td class="tabular">${renderDateTimeCell(tx.createdAt)}</td>
               <td>${escapeHtml(txTypeLabel(tx.txType))}</td>
               <td class="${amountClass}">${prefix}${escapeHtml(formatKopeks(tx.amountKopeks))}</td>
               <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>

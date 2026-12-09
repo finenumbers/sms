@@ -2778,15 +2778,27 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(backfilledInDb.recipientOperator).toBe('ПАО "МегаФон"');
     expect(backfilledInDb.recipientGar).toBe('Город Москва');
 
-    // 7. Incoming SMS enriches receiverNumber ("На номер") in both client incoming and admin details
-    await db.insert(incomingMessages).values({
-      clientId: client.id,
-      providerMessageId: 'in-pstn-1',
-      senderNumber: '79991112233',
-      receiverNumber: '79391125968',
-      text: 'Входящее для проверки ГАР',
-      pdu: 1,
-    });
+    // 7. Incoming SMS enriches senderNumber ("Отправитель") in client incoming (and keeps admin details working)
+    await db.insert(incomingMessages).values([
+      {
+        clientId: client.id,
+        providerMessageId: 'in-pstn-1',
+        senderNumber: '79991112233',
+        receiverNumber: '79391125968',
+        text: 'Входящее для проверки ГАР',
+        pdu: 1,
+        receivedAt: new Date('2026-08-14T18:10:00Z'),
+      },
+      {
+        clientId: client.id,
+        providerMessageId: 'in-pstn-alpha',
+        senderNumber: 'Sberbank',
+        receiverNumber: '79391125968',
+        text: 'Входящее от буквенного отправителя',
+        pdu: 1,
+        receivedAt: new Date('2026-08-14T18:09:00Z'),
+      },
+    ]);
 
     const incRes = await instance!.app.inject({
       method: 'GET',
@@ -2794,8 +2806,13 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       headers: { cookie: clientAuth.cookie },
     });
     expect(incRes.statusCode).toBe(200);
-    expect(incRes.json().items[0].receiverOperator).toBe('ПАО "Ростелеком"');
-    expect(incRes.json().items[0].receiverGar).toBe('Московская область');
+    const incItems = incRes.json().items;
+    const incPhone = incItems.find((i: { senderNumber: string }) => i.senderNumber === '79991112233');
+    const incAlpha = incItems.find((i: { senderNumber: string }) => i.senderNumber === 'Sberbank');
+    expect(incPhone.senderOperator).toBe('ПАО "МегаФон"');
+    expect(incPhone.senderGar).toBe('Город Москва');
+    expect(incAlpha.senderOperator).toBeNull();
+    expect(incAlpha.senderGar).toBeNull();
 
     const adminDetRes = await instance!.app.inject({
       method: 'GET',

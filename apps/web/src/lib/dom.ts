@@ -17,6 +17,21 @@ export function formatDateTime(input: string | Date | null | undefined): string 
   return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} / ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+export function renderDateTimeCell(input: string | Date | null | undefined): string {
+  if (!input) return '<span class="fn-field-hint">—</span>';
+  const d = typeof input === 'string' ? new Date(input) : input;
+  if (Number.isNaN(d.getTime())) return '<span class="fn-field-hint">—</span>';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const datePart = `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
+  const timePart = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return `
+    <div class="fn-datetime-cell">
+      <div class="fn-datetime-date">${datePart}</div>
+      <div class="fn-datetime-time">${timePart}</div>
+    </div>
+  `;
+}
+
 export function renderStatusBadge(status: string): string {
   const map: Record<string, { label: string; variant: 'success' | 'danger' | 'warning' | 'neutral' }> = {
     queued: { label: 'В очереди', variant: 'warning' },

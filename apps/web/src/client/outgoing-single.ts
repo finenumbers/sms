@@ -18,6 +18,7 @@ import {
   openDialog,
   renderBillingBadge,
   renderCarrierCell,
+  renderDateTimeCell,
   renderStatusBadge,
   showToast,
 } from '../lib/dom';
@@ -95,8 +96,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
           </div>
 
           <div class="fn-calc-strip fn-carrier-strip" id="single-carrier-strip">
-            <span class="fn-calc-item">Оператор связи: <strong id="single-carrier-op">—</strong></span>
-            <span class="fn-calc-item">ГАР: <strong id="single-carrier-gar">—</strong></span>
+            <span class="fn-calc-item">Оператор связи: <strong id="single-carrier-op" class="fn-carrier-op-inline">—</strong></span>
+            <span class="fn-calc-item">ГАР: <span id="single-carrier-gar" class="fn-carrier-gar-inline">—</span></span>
           </div>
 
           <div id="single-balance-warning" class="fn-alert" data-variant="danger" hidden></div>
@@ -274,11 +275,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
           </div>
           ${
             found.recipientOperator || found.direction === 'intl'
-              ? `<div class="fn-field-hint"><strong>Оператор связи:</strong> ${escapeHtml(
-                  found.direction === 'intl'
-                    ? 'Международный'
-                    : found.recipientOperator || '—',
-                )}${found.recipientGar ? ` · <strong>ГАР:</strong> ${escapeHtml(found.recipientGar)}` : ''}</div>`
+              ? `<div><div class="fn-field-hint" style="margin-bottom:2px">Оператор связи</div>${renderCarrierCell(found.recipientOperator, found.recipientGar, { direction: found.direction })}</div>`
               : ''
           }
           <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
@@ -428,7 +425,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
               : '';
           return `
             <tr>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.createdAt))}</td>
+              <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>

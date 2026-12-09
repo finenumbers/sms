@@ -1,7 +1,18 @@
-import { formatPhoneDisplay, type ClientIncomingMessageDto, type PaginatedResponse } from '@finenumbers/shared';
+import {
+  formatPhoneDisplay,
+  normalizePhone,
+  type ClientIncomingMessageDto,
+  type PaginatedResponse,
+} from '@finenumbers/shared';
 import { apiRequest, buildQuery } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
-import { escapeHtml, formatDateTime, openDialog, renderCarrierCell } from '../lib/dom';
+import {
+  escapeHtml,
+  formatDateTime,
+  openDialog,
+  renderCarrierCell,
+  renderDateTimeCell,
+} from '../lib/dom';
 import type { ClientAppContext } from './main';
 
 export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): () => void {
@@ -50,10 +61,10 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
         <table class="fn-table">
           <thead>
             <tr>
-              <th>Дата и время</th>
-              <th>От кого</th>
-              <th>На номер</th>
+              <th>Время</th>
+              <th>Отправитель</th>
               <th>Оператор связи</th>
+              <th>Получатель</th>
               <th>Текст сообщения</th>
             </tr>
           </thead>
@@ -121,7 +132,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       const nextSignature = JSON.stringify({
         total: res.total,
         page: res.page,
-        items: res.items.map((m) => [m.id, m.receivedAt, m.receiverOperator, m.receiverGar]),
+        items: res.items.map((m) => [m.id, m.receivedAt, m.senderOperator, m.senderGar]),
       });
 
       if (nextSignature === lastSignature && lastSignature !== '') {
@@ -139,10 +150,12 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
         .map(
           (msg) => `
             <tr>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.receivedAt))}</td>
+              <td class="tabular">${renderDateTimeCell(msg.receivedAt)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
+              <td class="fn-col-carrier">${renderCarrierCell(msg.senderOperator, msg.senderGar, {
+                direction: normalizePhone(msg.senderNumber).direction,
+              })}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
-              <td class="fn-col-carrier">${renderCarrierCell(msg.receiverOperator, msg.receiverGar)}</td>
               <td>
                 <span class="fn-text-clickable" data-inc-id="${msg.id}" style="display:inline-block;white-space:pre-wrap;word-break:break-word">${escapeHtml(msg.text)}</span>
               </td>
@@ -156,18 +169,19 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
           const id = Number(el.dataset.incId);
           const found = latestItems.find((item) => item.id === id);
           if (!found) return;
+          const senderDir = normalizePhone(found.senderNumber).direction;
           openDialog(
             'client-dialog',
             `Входящее SMS от ${formatPhoneDisplay(found.senderNumber)}`,
             `
               <div class="fn-form-stack">
                 <div class="fn-actions-row">
-                  <span><strong>От:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
-                  <span><strong>На номер:</strong> ${escapeHtml(formatPhoneDisplay(found.receiverNumber))}</span>
+                  <span><strong>Отправитель:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
+                  <span><strong>Получатель:</strong> ${escapeHtml(formatPhoneDisplay(found.receiverNumber))}</span>
                 </div>
                 ${
-                  found.receiverOperator
-                    ? `<div class="fn-field-hint"><strong>Оператор связи:</strong> ${escapeHtml(found.receiverOperator)}${found.receiverGar ? ` · <strong>ГАР:</strong> ${escapeHtml(found.receiverGar)}` : ''}</div>`
+                  found.senderOperator || senderDir === 'intl'
+                    ? `<div><div class="fn-field-hint" style="margin-bottom:2px">Оператор связи</div>${renderCarrierCell(found.senderOperator, found.senderGar, { direction: senderDir })}</div>`
                     : ''
                 }
                 <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>

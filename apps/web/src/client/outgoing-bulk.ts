@@ -15,9 +15,9 @@ import { apiRequest, ApiError, buildQuery } from '../lib/api';
 import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refresh';
 import {
   escapeHtml,
-  formatDateTime,
   insertAtCursor,
   renderCarrierCell,
+  renderDateTimeCell,
   renderStatusBadge,
   showToast,
 } from '../lib/dom';
@@ -1023,7 +1023,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
           return `
             <tr>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(c.createdAt))}</td>
+              <td class="tabular">${renderDateTimeCell(c.createdAt)}</td>
               <td>
                 <div style="font-weight:500">${escapeHtml(c.name)}</div>
                 <div class="fn-field-hint">${escapeHtml(c.sourceFilename)}</div>

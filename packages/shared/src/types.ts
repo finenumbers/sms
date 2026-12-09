@@ -177,9 +177,9 @@ export interface ClientCampaignDto {
 export interface ClientIncomingMessageDto {
   id: number;
   senderNumber: string;
+  senderOperator: string | null;
+  senderGar: string | null;
   receiverNumber: string;
-  receiverOperator: string | null;
-  receiverGar: string | null;
   text: string;
   pdu: number;
   receivedAt: string;

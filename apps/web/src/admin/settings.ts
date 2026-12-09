@@ -5,11 +5,16 @@ import type {
   TestConnectionResponse,
 } from '@finenumbers/shared';
 import { apiRequest, ApiError } from '../lib/api';
-import { escapeHtml, formatDateTime, openDialog, showToast } from '../lib/dom';
+import { createAutoRefresh } from '../lib/auto-refresh';
+import { closeDialog, escapeHtml, formatDateTime, openDialog, showToast } from '../lib/dom';
 import type { AdminAppContext } from './main';
 
 export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext): () => void {
   let settings: SystemSettingsDto | null = null;
+  let hasActiveQueueJobs = false;
+  let lastQueueSig = '';
+  let lastLogsSig = '';
+  let latestLogs: ProviderWebhookLogDto[] = [];
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -267,10 +272,17 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     }
   };
 
-  const loadQueueHealth = async () => {
+  const loadQueueHealth = async (isBackground = false) => {
     try {
       const qh = await apiRequest<QueueHealthDto>('/api/admin/settings/queue-health');
       const queues = qh.queues ?? [];
+      hasActiveQueueJobs = queues.some((q) => q.created > 0 || q.active > 0);
+      const nextSig = JSON.stringify(queues);
+      if (nextSig === lastQueueSig && lastQueueSig !== '') {
+        return;
+      }
+      lastQueueSig = nextSig;
+
       if (queues.length === 0) {
         queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Нет активных очередей</td></tr>`;
         return;
@@ -288,17 +300,27 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
           `,
         )
         .join('');
-    } catch {
-      queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось получить состояние очередей</td></tr>`;
+    } catch (err) {
+      if (!isBackground && lastQueueSig === '') {
+        queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось получить состояние очередей</td></tr>`;
+      }
+      if (isBackground) throw err;
     }
   };
 
-  const loadWebhookLogs = async () => {
+  const loadWebhookLogs = async (isBackground = false) => {
     try {
       const res = await apiRequest<ProviderWebhookLogDto[] | { items: ProviderWebhookLogDto[] }>(
         '/api/admin/settings/webhook-logs',
       );
       const logs = Array.isArray(res) ? res : res.items ?? [];
+      latestLogs = logs;
+      const nextSig = JSON.stringify(logs.map((l) => [l.id, l.parsedOk, l.processingError]));
+      if (nextSig === lastLogsSig && lastLogsSig !== '') {
+        return;
+      }
+      lastLogsSig = nextSig;
+
       if (logs.length === 0) {
         logsTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Вебхуки ещё не поступали</td></tr>`;
         return;
@@ -328,7 +350,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
 
       logsTbody.querySelectorAll<HTMLButtonElement>('[data-view-hook]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const found = logs.find((l) => l.id === Number(btn.dataset.viewHook));
+          const found = latestLogs.find((l) => l.id === Number(btn.dataset.viewHook));
           if (!found) return;
           openDialog(
             'admin-dialog',
@@ -349,10 +371,22 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
           );
         });
       });
-    } catch {
-      logsTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось загрузить логи вебхуков</td></tr>`;
+    } catch (err) {
+      if (!isBackground && lastLogsSig === '') {
+        logsTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось загрузить логи вебхуков</td></tr>`;
+      }
+      if (isBackground) throw err;
     }
   };
+
+  const monitoringPoller = createAutoRefresh({
+    task: async (isBackground) => {
+      await Promise.all([loadQueueHealth(isBackground), loadWebhookLogs(isBackground)]);
+    },
+    fastIntervalMs: 4_000,
+    idleIntervalMs: 10_000,
+    isHot: () => hasActiveQueueJobs,
+  });
 
   // Save Card 1: Runexis access
   container.querySelector<HTMLFormElement>('#form-runexis-access')!.addEventListener('submit', async (e) => {
@@ -442,14 +476,57 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     }
   });
 
-  container.querySelector<HTMLButtonElement>('#apply-webhooks-btn')!.addEventListener('click', async () => {
-    try {
-      await apiRequest('/api/admin/settings/apply-webhooks', { method: 'POST' });
-      showToast('Вебхуки применены в Runexis', 'success');
-      await loadSettings();
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка применения вебхуков', 'danger');
+  container.querySelector<HTMLButtonElement>('#apply-webhooks-btn')!.addEventListener('click', () => {
+    if (!settings?.publicBaseUrl?.trim()) {
+      showToast('Сначала укажите и сохраните «Публичный URL сервиса»', 'warning');
+      return;
     }
+
+    const nextDlr = dlrUrlCode.textContent || '—';
+    const nextHook = inboundUrlCode.textContent || '—';
+    const curDlr = settings.runexisCurrentDlrUrl || 'не задан';
+    const curHook = settings.runexisCurrentHookUrl || 'не задан';
+
+    const dialog = openDialog(
+      'admin-dialog',
+      'Применить глобальные вебхуки в Runexis?',
+      `
+        <div class="fn-form-stack">
+          <div class="fn-alert" data-variant="warning">
+            Это действие <strong>перезапишет глобальные</strong> <code>dlr-url</code> и <code>hook-url</code> для всего аккаунта Runexis.
+            Если на этом аккаунте ещё работает старый сервис, он перестанет получать входящие SMS и отчёты о доставке.
+          </div>
+          <div class="fn-field">
+            <span>Текущие URL в Runexis</span>
+            <pre class="fn-pre-box">dlr-url:  ${escapeHtml(curDlr)}\nhook-url: ${escapeHtml(curHook)}</pre>
+          </div>
+          <div class="fn-field">
+            <span>Будут установлены глобально</span>
+            <pre class="fn-pre-box">dlr-url:  ${escapeHtml(nextDlr)}\nhook-url: ${escapeHtml(nextHook)}</pre>
+          </div>
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="button" class="fn-btn-yellow" id="confirm-apply-webhooks-btn">Применить глобально</button>
+          </div>
+        </div>
+      `,
+    );
+
+    const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-apply-webhooks-btn');
+    confirmBtn?.addEventListener('click', async () => {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = 'Применение…';
+      try {
+        await apiRequest('/api/admin/settings/apply-webhooks', { method: 'POST' });
+        closeDialog('admin-dialog');
+        showToast('Глобальные вебхуки применены в Runexis', 'success');
+        await loadSettings();
+      } catch (err) {
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = 'Применить глобально';
+        showToast(err instanceof ApiError ? err.message : 'Ошибка применения вебхуков', 'danger');
+      }
+    });
   });
 
   container.querySelector<HTMLButtonElement>('#regen-secret-btn')!.addEventListener('click', async () => {
@@ -476,6 +553,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
       );
       const count = res.smsEnabledCount ?? res.syncedCount ?? res.synced ?? 0;
       showToast(`Синхронизировано SMS-номеров: ${count}`, 'success');
+      void loadQueueHealth(true);
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации номеров', 'danger');
     }
@@ -485,6 +563,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     try {
       await apiRequest('/api/admin/settings/sync-statistics', { method: 'POST' });
       showToast('Статистика и входящие SMS синхронизированы', 'success');
+      void Promise.all([loadQueueHealth(true), loadWebhookLogs(true)]);
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации статистики', 'danger');
     }
@@ -498,22 +577,31 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
       );
       const count = res.expired ?? res.released ?? 0;
       showToast(`Проверка холдов завершена (возвращено: ${count})`, 'success');
+      void loadQueueHealth(true);
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : 'Ошибка проверки холдов', 'danger');
     }
   });
 
   container.querySelector<HTMLButtonElement>('#webhook-logs-refresh')!.addEventListener('click', () => {
-    void loadWebhookLogs();
+    lastLogsSig = '';
+    void loadWebhookLogs(false).then(() => monitoringPoller.reschedule());
   });
 
   reloadBtn.addEventListener('click', () => {
-    void Promise.all([loadSettings(), loadQueueHealth(), loadWebhookLogs()]);
+    lastQueueSig = '';
+    lastLogsSig = '';
+    void Promise.all([loadSettings(), loadQueueHealth(false), loadWebhookLogs(false)]).then(() =>
+      monitoringPoller.reschedule(),
+    );
   });
 
-  void Promise.all([loadSettings(), loadQueueHealth(), loadWebhookLogs()]);
+  void Promise.all([loadSettings(), loadQueueHealth(false), loadWebhookLogs(false)]).then(() =>
+    monitoringPoller.start(false),
+  );
 
   return () => {
+    monitoringPoller.stop();
     void settings;
   };
 }

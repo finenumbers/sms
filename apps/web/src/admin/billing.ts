@@ -7,6 +7,7 @@ import {
   type PaginatedResponse,
 } from '@finenumbers/shared';
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
+import { createAutoRefresh } from '../lib/auto-refresh';
 import { escapeHtml, formatDateTime, showToast, txTypeLabel } from '../lib/dom';
 import type { AdminAppContext } from './main';
 
@@ -14,6 +15,10 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   let clients: AdminClientDto[] = [];
   let page = 1;
   const limit = 25;
+  let totalHeldKopeks = 0;
+  let lastSummarySig = '';
+  let lastTxSig = '';
+  let txReqSeq = 0;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -124,9 +129,15 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   const prevBtn = container.querySelector<HTMLButtonElement>('#al-prev')!;
   const nextBtn = container.querySelector<HTMLButtonElement>('#al-next')!;
 
-  const loadSummary = async () => {
+  const loadSummary = async (isBackground = false): Promise<boolean> => {
     try {
       const s = await apiRequest<AdminBillingSummaryDto>('/api/admin/billing/summary');
+      totalHeldKopeks = s.totalHeldKopeks;
+      const nextSig = JSON.stringify(s);
+      if (nextSig === lastSummarySig && lastSummarySig !== '') {
+        return false;
+      }
+      lastSummarySig = nextSig;
       const set = (id: string, val: number) => {
         const el = container.querySelector<HTMLElement>(`#${id}`);
         if (el) el.textContent = formatKopeks(val);
@@ -137,8 +148,11 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
       set('bs-today', s.capturedTodayKopeks);
       set('bs-month', s.capturedMonthKopeks);
       set('bs-topups', s.topupsMonthKopeks);
+      return true;
     } catch (err) {
       console.error(err);
+      if (isBackground) throw err;
+      return false;
     }
   };
 
@@ -146,6 +160,8 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
     try {
       const res = await apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>('/api/admin/clients');
       clients = Array.isArray(res) ? res : res.items ?? [];
+      const prevClientVal = clientSelect.value;
+      const prevFilterVal = filterClientSelect.value;
       const opts = clients
         .map(
           (c) =>
@@ -154,12 +170,15 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
         .join('');
       clientSelect.innerHTML = `<option value="">Выберите клиента…</option>${opts}`;
       filterClientSelect.innerHTML = `<option value="">Все клиенты</option>${opts}`;
+      if (prevClientVal) clientSelect.value = prevClientVal;
+      if (prevFilterVal) filterClientSelect.value = prevFilterVal;
     } catch (err) {
       console.error(err);
     }
   };
 
-  const loadTransactions = async () => {
+  const loadTransactions = async (isBackground = false): Promise<boolean> => {
+    const seq = ++txReqSeq;
     try {
       const res = await apiRequest<PaginatedResponse<AdminLedgerTransactionDto>>(
         `/api/admin/billing/transactions${buildQuery({
@@ -168,10 +187,23 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
           limit,
         })}`,
       );
+      if (seq !== txReqSeq) return false;
+
+      const nextSig = JSON.stringify({
+        total: res.total,
+        page: res.page,
+        items: res.items.map((tx) => [tx.id, tx.balanceAfterKopeks, tx.heldAfterKopeks]),
+      });
+
+      if (nextSig === lastTxSig && lastTxSig !== '') {
+        return false;
+      }
+      lastTxSig = nextSig;
+
       if (res.items.length === 0) {
         tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Финансовых операций пока нет</td></tr>`;
         pagination.hidden = true;
-        return;
+        return true;
       }
 
       tbody.innerHTML = res.items
@@ -206,11 +238,31 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
       pageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
       prevBtn.disabled = res.page <= 1;
       nextBtn.disabled = res.page >= totalPages;
+      return true;
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить журнал</td></tr>`;
+      if (!isBackground && lastTxSig === '') {
+        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить журнал</td></tr>`;
+      }
       console.error(err);
+      if (isBackground) throw err;
+      return false;
     }
   };
+
+  const poller = createAutoRefresh({
+    task: async (isBackground) => {
+      const [summaryChanged, txChanged] = await Promise.all([
+        loadSummary(isBackground),
+        loadTransactions(isBackground),
+      ]);
+      if (isBackground && (summaryChanged || txChanged)) {
+        void loadClients();
+      }
+    },
+    fastIntervalMs: 5_000,
+    idleIntervalMs: 12_000,
+    isHot: () => totalHeldKopeks > 0,
+  });
 
   adjustForm.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -247,7 +299,10 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
       });
       showToast('Финансовая операция проведена', 'success');
       adjustForm.reset();
-      await Promise.all([loadSummary(), loadClients(), loadTransactions()]);
+      lastSummarySig = '';
+      lastTxSig = '';
+      await Promise.all([loadSummary(false), loadClients(), loadTransactions(false)]);
+      poller.reschedule();
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : 'Ошибка проведения операции', 'danger');
     } finally {
@@ -257,23 +312,34 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
 
   filterClientSelect.addEventListener('change', () => {
     page = 1;
-    void loadTransactions();
+    lastTxSig = '';
+    void loadTransactions(false).then(() => poller.reschedule());
   });
   refreshBtn.addEventListener('click', () => {
-    void Promise.all([loadSummary(), loadClients(), loadTransactions()]);
+    lastSummarySig = '';
+    lastTxSig = '';
+    void Promise.all([loadSummary(false), loadClients(), loadTransactions(false)]).then(() =>
+      poller.reschedule(),
+    );
   });
   prevBtn.addEventListener('click', () => {
     if (page > 1) {
       page -= 1;
-      void loadTransactions();
+      lastTxSig = '';
+      void loadTransactions(false).then(() => poller.reschedule());
     }
   });
   nextBtn.addEventListener('click', () => {
     page += 1;
-    void loadTransactions();
+    lastTxSig = '';
+    void loadTransactions(false).then(() => poller.reschedule());
   });
 
-  void Promise.all([loadSummary(), loadClients(), loadTransactions()]);
+  void Promise.all([loadSummary(false), loadClients(), loadTransactions(false)]).then(() =>
+    poller.start(false),
+  );
 
-  return () => {};
+  return () => {
+    poller.stop();
+  };
 }

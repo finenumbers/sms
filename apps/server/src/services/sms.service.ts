@@ -68,6 +68,18 @@ export function clearUploadStore(): void {
   uploadStore.clear();
 }
 
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+}
+
 export async function recordProcedureEvent(
   db: Database,
   params: {
@@ -103,7 +115,7 @@ export async function recordProcedureEvent(
     if (
       latest &&
       latest.statusSummary === params.statusSummary &&
-      JSON.stringify(latest.rawPayload ?? null) === JSON.stringify(params.rawPayload ?? null)
+      stableStringify(latest.rawPayload ?? null) === stableStringify(params.rawPayload ?? null)
     ) {
       return;
     }
@@ -823,22 +835,34 @@ export async function processDlrEvent(
   db: Database,
   event: {
     providerMessageId: string;
+    fallbackProviderMessageId?: string;
     delivered: boolean | null;
     sent: boolean | null;
+    messageStatus?: string;
     pdu?: number;
     statusRaw?: string;
     errorRaw?: string;
+    deliveredAt?: Date;
+    submittedAt?: Date;
     source?: 'webhook' | 'poll_statistic';
     rawPayload?: unknown;
     rawText?: string | null;
     extraFields?: Record<string, unknown> | null;
   },
 ): Promise<{ matched: boolean; action: 'captured' | 'released' | 'ignored' }> {
-  const rows = await db
+  let rows = await db
     .select()
     .from(outgoingMessages)
     .where(eq(outgoingMessages.providerMessageId, event.providerMessageId))
     .limit(1);
+
+  if (rows.length === 0 && event.fallbackProviderMessageId) {
+    rows = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.providerMessageId, event.fallbackProviderMessageId))
+      .limit(1);
+  }
 
   const msg = rows[0];
   if (!msg) {
@@ -853,21 +877,26 @@ export async function processDlrEvent(
   ];
   if (event.statusRaw) summaryParts.push(`status=${event.statusRaw}`);
   if (event.pdu) summaryParts.push(`pdu=${event.pdu}`);
+  if (event.deliveredAt) summaryParts.push(`donedate=${event.deliveredAt.toISOString()}`);
   if (event.errorRaw) summaryParts.push(`error=${event.errorRaw}`);
 
   await recordProcedureEvent(db, {
     direction: 'outgoing',
     outgoingMessageId: msg.id,
-    providerMessageId: event.providerMessageId,
+    providerMessageId: msg.providerMessageId ?? event.providerMessageId,
     eventType,
     source: eventSource,
     statusSummary: summaryParts.join(', '),
     rawPayload: event.rawPayload ?? {
       providerMessageId: event.providerMessageId,
+      fallbackProviderMessageId: event.fallbackProviderMessageId ?? null,
       sent: event.sent,
       delivered: event.delivered,
+      messageStatus: event.messageStatus ?? null,
       statusRaw: event.statusRaw ?? null,
       pdu: event.pdu ?? null,
+      deliveredAt: event.deliveredAt?.toISOString() ?? null,
+      submittedAt: event.submittedAt?.toISOString() ?? null,
       errorRaw: event.errorRaw ?? null,
     },
     rawText: event.rawText ?? null,
@@ -880,6 +909,7 @@ export async function processDlrEvent(
       clientId: msg.clientId,
       outgoingMessageId: msg.id,
       actualPdu: event.pdu,
+      deliveredAt: event.deliveredAt,
     });
     return { matched: true, action: res.applied ? 'captured' : 'ignored' };
   }

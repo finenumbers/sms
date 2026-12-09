@@ -10,6 +10,7 @@ import {
   type SendSingleSmsResponse,
 } from '@finenumbers/shared';
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
+import { createAutoRefresh } from '../lib/auto-refresh';
 import {
   escapeHtml,
   formatDateTime,
@@ -159,6 +160,45 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   }
 
   let isSubmitting = false;
+  let latestItems: ClientOutgoingMessageDto[] = [];
+  let lastSignature = '';
+  let requestSeq = 0;
+  let openDialogMsgId: string | null = null;
+
+  const dialogEl = document.getElementById('client-dialog') as HTMLDialogElement | null;
+  const onDialogClose = () => {
+    openDialogMsgId = null;
+  };
+  dialogEl?.addEventListener('close', onDialogClose);
+
+  const renderMessageModal = (found: ClientOutgoingMessageDto) => {
+    openDialog(
+      'client-dialog',
+      `SMS на номер ${formatPhoneDisplay(found.recipientNumber)}`,
+      `
+        <div class="fn-form-stack">
+          <div class="fn-actions-row">
+            <span><strong>От:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
+            <span><strong>Кому:</strong> ${escapeHtml(formatPhoneDisplay(found.recipientNumber))}</span>
+            ${renderStatusBadge(found.status)}
+          </div>
+          <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
+          <div class="fn-field-hint">
+            Создано: ${escapeHtml(formatDateTime(found.createdAt))}
+            ${found.deliveredAt ? ` · Доставлено: ${escapeHtml(formatDateTime(found.deliveredAt))}` : ''}
+          </div>
+          <div class="fn-field-hint">
+            Сегментов: ${found.actualPdu ?? found.estimatedPdu} PDU · ${renderBillingBadge(found.billingStatus, found.heldKopeks, found.chargedKopeks)}
+          </div>
+          ${
+            found.errorMessage
+              ? `<div class="fn-alert" data-variant="danger">${escapeHtml(found.errorMessage)}</div>`
+              : ''
+          }
+        </div>
+      `,
+    );
+  };
 
   const recalculate = () => {
     const text = textArea.value;
@@ -240,11 +280,35 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   const onBalanceEvent = () => recalculate();
   window.addEventListener('fn:balance-updated', onBalanceEvent);
 
-  const loadRecent = async () => {
+  const loadRecent = async (isBackground = false) => {
+    const seq = ++requestSeq;
     try {
       const res = await apiRequest<PaginatedResponse<ClientOutgoingMessageDto>>(
         `/api/client/outgoing${buildQuery({ page: 1, limit: 15 })}`,
       );
+      if (seq !== requestSeq) return;
+
+      latestItems = res.items;
+      const nextSignature = JSON.stringify(
+        res.items.map((m) => [
+          m.id,
+          m.status,
+          m.billingStatus,
+          m.actualPdu,
+          m.estimatedPdu,
+          m.heldKopeks,
+          m.chargedKopeks,
+          m.errorMessage,
+          m.deliveredAt,
+        ]),
+      );
+
+      if (nextSignature === lastSignature && lastSignature !== '') {
+        return;
+      }
+      const hadPrevious = lastSignature !== '';
+      lastSignature = nextSignature;
+
       if (res.items.length === 0) {
         recentTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Исходящих SMS пока нет</td></tr>`;
         return;
@@ -278,34 +342,29 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
 
       recentTbody.querySelectorAll<HTMLElement>('[data-msg-id]').forEach((el) => {
         el.addEventListener('click', () => {
-          const found = res.items.find((item) => item.id === el.dataset.msgId);
+          const found = latestItems.find((item) => item.id === el.dataset.msgId);
           if (!found) return;
-          openDialog(
-            'client-dialog',
-            `SMS на номер ${formatPhoneDisplay(found.recipientNumber)}`,
-            `
-              <div class="fn-form-stack">
-                <div class="fn-actions-row">
-                  <span><strong>От:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
-                  <span><strong>Кому:</strong> ${escapeHtml(formatPhoneDisplay(found.recipientNumber))}</span>
-                  ${renderStatusBadge(found.status)}
-                </div>
-                <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
-                <div class="fn-field-hint">
-                  Создано: ${escapeHtml(formatDateTime(found.createdAt))} · Сегментов: ${found.actualPdu ?? found.estimatedPdu} PDU · ${renderBillingBadge(found.billingStatus, found.heldKopeks, found.chargedKopeks)}
-                </div>
-                ${
-                  found.errorMessage
-                    ? `<div class="fn-alert" data-variant="danger">${escapeHtml(found.errorMessage)}</div>`
-                    : ''
-                }
-              </div>
-            `,
-          );
+          openDialogMsgId = found.id;
+          renderMessageModal(found);
         });
       });
+
+      if (openDialogMsgId && dialogEl?.open) {
+        const updatedOpen = latestItems.find((item) => item.id === openDialogMsgId);
+        if (updatedOpen) {
+          renderMessageModal(updatedOpen);
+        }
+      }
+
+      if (isBackground && hadPrevious) {
+        void ctx.refreshBalance();
+      }
     } catch (err) {
+      if (!isBackground && lastSignature === '') {
+        recentTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить исходящие SMS</td></tr>`;
+      }
       console.error(err);
+      if (isBackground) throw err;
     }
   };
 
@@ -340,7 +399,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
       textArea.value = '';
       recipientInput.value = '';
       showToast('SMS принято в отправку', 'success');
-      await loadRecent();
+      await loadRecent(false);
+      poller.reschedule();
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Не удалось отправить SMS';
       showToast(msg, 'danger');
@@ -352,23 +412,32 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     }
   });
 
+  const poller = createAutoRefresh({
+    task: (isBackground) => loadRecent(isBackground),
+    fastIntervalMs: 4_000,
+    idleIntervalMs: 12_000,
+    watchVisibilityEl: container,
+    isHot: () =>
+      latestItems.some(
+        (m) =>
+          m.billingStatus === 'held' ||
+          m.status === 'queued' ||
+          m.status === 'sending' ||
+          m.status === 'sent',
+      ),
+  });
+
   refreshBtn.addEventListener('click', () => {
-    void loadRecent();
+    void loadRecent(false).then(() => poller.reschedule());
     void ctx.refreshBalance();
   });
 
   recalculate();
-  void loadRecent();
-
-  const timer = window.setInterval(() => {
-    if (!container.hidden && document.visibilityState === 'visible') {
-      void loadRecent();
-      void ctx.refreshBalance();
-    }
-  }, 5_000);
+  void loadRecent(false).then(() => poller.start(false));
 
   return () => {
-    window.clearInterval(timer);
+    poller.stop();
+    dialogEl?.removeEventListener('close', onDialogClose);
     window.removeEventListener('fn:balance-updated', onBalanceEvent);
   };
 }

@@ -58,6 +58,7 @@ export async function apiRequest<T>(url: string, options: ApiRequestOptions = {}
     headers,
     body,
     credentials: 'same-origin',
+    cache: method === 'GET' ? 'no-store' : 'default',
   });
 
   if (response.status === 401 && options.redirectOn401 !== false) {

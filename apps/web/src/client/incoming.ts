@@ -1,5 +1,6 @@
 import { formatPhoneDisplay, type ClientIncomingMessageDto, type PaginatedResponse } from '@finenumbers/shared';
 import { apiRequest, buildQuery } from '../lib/api';
+import { createAutoRefresh } from '../lib/auto-refresh';
 import { escapeHtml, formatDateTime, openDialog } from '../lib/dom';
 import type { ClientAppContext } from './main';
 
@@ -83,19 +84,49 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
   const prevBtn = container.querySelector<HTMLButtonElement>('#inc-prev')!;
   const nextBtn = container.querySelector<HTMLButtonElement>('#inc-next')!;
 
-  const loadData = async () => {
+  let appliedFilters = {
+    from: '',
+    to: '',
+    receiver: '',
+    search: '',
+  };
+  let latestItems: ClientIncomingMessageDto[] = [];
+  let lastSignature = '';
+  let requestSeq = 0;
+
+  const syncFiltersFromInputs = () => {
+    appliedFilters = {
+      from: fromInput.value,
+      to: toInput.value,
+      receiver: receiverSelect.value,
+      search: searchInput.value.trim(),
+    };
+  };
+
+  const loadData = async (isBackground = false) => {
+    const seq = ++requestSeq;
     try {
       const qs = buildQuery({
-        from: fromInput.value,
-        to: toInput.value,
-        receiver: receiverSelect.value,
-        search: searchInput.value.trim(),
+        ...appliedFilters,
         page,
         limit,
       });
       const res = await apiRequest<PaginatedResponse<ClientIncomingMessageDto>>(
         `/api/client/incoming${qs}`,
       );
+      if (seq !== requestSeq) return;
+
+      latestItems = res.items;
+      const nextSignature = JSON.stringify({
+        total: res.total,
+        page: res.page,
+        items: res.items.map((m) => [m.id, m.receivedAt]),
+      });
+
+      if (nextSignature === lastSignature && lastSignature !== '') {
+        return;
+      }
+      lastSignature = nextSignature;
 
       if (res.items.length === 0) {
         tbody.innerHTML = `<tr><td colspan="4" class="fn-empty-state">Входящих SMS за выбранный период нет</td></tr>`;
@@ -121,7 +152,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       tbody.querySelectorAll<HTMLElement>('[data-inc-id]').forEach((el) => {
         el.addEventListener('click', () => {
           const id = Number(el.dataset.incId);
-          const found = res.items.find((item) => item.id === id);
+          const found = latestItems.find((item) => item.id === id);
           if (!found) return;
           openDialog(
             'client-dialog',
@@ -146,42 +177,53 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       prevBtn.disabled = res.page <= 1;
       nextBtn.disabled = res.page >= totalPages;
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="4" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
+      if (!isBackground && lastSignature === '') {
+        tbody.innerHTML = `<tr><td colspan="4" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
+      }
       console.error(err);
+      if (isBackground) throw err;
     }
   };
 
+  const poller = createAutoRefresh({
+    task: (isBackground) => loadData(isBackground),
+    fastIntervalMs: 10_000,
+    idleIntervalMs: 10_000,
+  });
+
   applyBtn.addEventListener('click', () => {
+    syncFiltersFromInputs();
     page = 1;
-    void loadData();
+    lastSignature = '';
+    void loadData(false).then(() => poller.reschedule());
   });
   searchInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
+      syncFiltersFromInputs();
       page = 1;
-      void loadData();
+      lastSignature = '';
+      void loadData(false).then(() => poller.reschedule());
     }
   });
-  refreshBtn.addEventListener('click', () => void loadData());
+  refreshBtn.addEventListener('click', () => {
+    void loadData(false).then(() => poller.reschedule());
+  });
   prevBtn.addEventListener('click', () => {
     if (page > 1) {
       page -= 1;
-      void loadData();
+      lastSignature = '';
+      void loadData(false).then(() => poller.reschedule());
     }
   });
   nextBtn.addEventListener('click', () => {
     page += 1;
-    void loadData();
+    lastSignature = '';
+    void loadData(false).then(() => poller.reschedule());
   });
 
-  void loadData();
-
-  const timer = window.setInterval(() => {
-    if (document.visibilityState === 'visible') {
-      void loadData();
-    }
-  }, 10_000);
+  void loadData(false).then(() => poller.start(false));
 
   return () => {
-    window.clearInterval(timer);
+    poller.stop();
   };
 }

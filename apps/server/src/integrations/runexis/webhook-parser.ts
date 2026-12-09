@@ -2,11 +2,16 @@ import crypto from 'node:crypto';
 
 export interface ParsedDlrEvent {
   providerMessageId: string;
+  /** Secondary/legacy Runexis ID (jmx_id) used as fallback if id and jmx_id ever diverge */
+  fallbackProviderMessageId?: string;
   delivered: boolean | null;
   sent: boolean | null;
+  messageStatus?: string;
   statusRaw?: string;
   errorRaw?: string;
   pdu?: number;
+  deliveredAt?: Date;
+  submittedAt?: Date;
   rawItem?: Record<string, unknown>;
 }
 
@@ -33,15 +38,24 @@ export const DOCUMENTED_STAT_KEYS = new Set([
   'delivered',
 ]);
 export const DOCUMENTED_DLR_KEYS = new Set([
+  'id',
+  'jmx_id',
   'sms_id',
   'smsId',
   'message_id',
   'messageId',
-  'id',
+  'message_status',
   'delivered',
   'is_delivered',
   'sent',
   'is_sent',
+  'donedate',
+  'subdate',
+  'sub',
+  'dlvrd',
+  'err',
+  'id_smsc',
+  'level',
   'status',
   'state',
   'dlr_status',
@@ -50,6 +64,7 @@ export const DOCUMENTED_DLR_KEYS = new Set([
   'error_message',
   'reason',
   'description',
+  'substatus',
   'pdu',
 ]);
 export const DOCUMENTED_INBOUND_KEYS = new Set([
@@ -152,24 +167,74 @@ function pickBool(obj: Record<string, unknown>, keys: string[]): boolean | null 
   return null;
 }
 
+function parseProviderDate(raw: string | null): Date | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  // ISO with timezone (e.g. 2026-08-14T18:01:41+03:00 or ...Z) parses directly;
+  // bare "YYYY-MM-DD HH:mm:ss" from Runexis statistic is UTC.
+  const hasExplicitTz = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed);
+  const normalized = hasExplicitTz
+    ? trimmed
+    : trimmed.includes('T')
+      ? `${trimmed}Z`
+      : `${trimmed.replace(' ', 'T')}Z`;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
 export function parseDlrWebhook(body: unknown): ParsedDlrEvent[] {
   const items = extractItems(body);
   const events: ParsedDlrEvent[] = [];
 
   for (const item of items) {
-    const providerMessageId = pickString(item, ['sms_id', 'smsId', 'message_id', 'messageId', 'id']);
+    // Per Runexis support: match primarily on `id` (or sms_id/message_id); keep `jmx_id` as fallback
+    const providerMessageId = pickString(item, [
+      'id',
+      'sms_id',
+      'smsId',
+      'message_id',
+      'messageId',
+      'jmx_id',
+    ]);
     if (!providerMessageId) continue;
 
+    const jmxId = pickString(item, ['jmx_id']);
+    const fallbackProviderMessageId =
+      jmxId && jmxId !== providerMessageId ? jmxId : undefined;
+
+    // Priority 1: explicit `delivered` boolean (recommended by Runexis for forward-compatibility)
     let delivered = pickBool(item, ['delivered', 'is_delivered']);
     let sent = pickBool(item, ['sent', 'is_sent']);
-    const statusRaw = pickString(item, ['status', 'state', 'dlr_status', 'delivery_status']) ?? undefined;
+    if (delivered === true && sent === null) {
+      sent = true;
+    }
+
+    // Priority 2: Runexis final DLR `message_status`
+    // Per Runexis support: 0, 2 => delivered; any other value (1, 3, ...) => failed delivery.
+    const messageStatus = pickString(item, ['message_status']) ?? undefined;
+    if (delivered === null && messageStatus !== undefined) {
+      if (messageStatus === '0' || messageStatus === '2') {
+        delivered = true;
+        if (sent === null) sent = true;
+      } else {
+        delivered = false;
+        if (sent === null) sent = true;
+      }
+    }
+
+    // Priority 3: generic textual status fallback
+    const statusRaw =
+      pickString(item, ['status', 'state', 'dlr_status', 'delivery_status']) ?? undefined;
 
     if (delivered === null && statusRaw) {
       const s = statusRaw.toLowerCase();
       if (['delivered', 'delivrd', 'ok', 'success'].includes(s)) {
         delivered = true;
         if (sent === null) sent = true;
-      } else if (['failed', 'undeliv', 'undelivered', 'rejected', 'error', 'expired', 'deleted'].includes(s)) {
+      } else if (
+        ['failed', 'undeliv', 'undelivered', 'rejected', 'error', 'expired', 'deleted'].includes(s)
+      ) {
         delivered = false;
         if (sent === null) sent = false;
       } else if (['sent', 'accepted', 'enroute', 'buffered'].includes(s)) {
@@ -177,16 +242,32 @@ export function parseDlrWebhook(body: unknown): ParsedDlrEvent[] {
       }
     }
 
-    const errorRaw = pickString(item, ['error', 'error_message', 'reason', 'description']) ?? undefined;
+    const explicitError =
+      pickString(item, ['err', 'substatus', 'error', 'error_message', 'reason', 'description']) ??
+      undefined;
+    const errorRaw =
+      explicitError ??
+      (delivered === false && messageStatus !== undefined
+        ? `DLR failed (message_status=${messageStatus})`
+        : undefined);
+
+    // IMPORTANT: Never read Runexis legacy `sub` or `dlvrd` into `pdu` (support confirmed they are
+    // currently unfilled / carry legacy values like sub=23). Only accept explicit `pdu` if sent.
     const pduVal = Number(item.pdu);
+    const doneDate = parseProviderDate(pickString(item, ['donedate', 'done_date', 'delivered_at']));
+    const subDate = parseProviderDate(pickString(item, ['subdate', 'sub_date']));
 
     events.push({
       providerMessageId,
+      fallbackProviderMessageId,
       delivered,
       sent,
-      statusRaw,
+      messageStatus,
+      statusRaw: statusRaw ?? (messageStatus !== undefined ? `message_status=${messageStatus}` : undefined),
       errorRaw,
       pdu: Number.isFinite(pduVal) && pduVal >= 1 ? Math.floor(pduVal) : undefined,
+      deliveredAt: delivered === true ? doneDate : undefined,
+      submittedAt: subDate,
       rawItem: item,
     });
   }

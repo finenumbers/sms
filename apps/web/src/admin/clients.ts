@@ -8,6 +8,7 @@ import {
   type AdminTariffDto,
 } from '@finenumbers/shared';
 import { apiRequest, ApiError } from '../lib/api';
+import { createAutoRefresh } from '../lib/auto-refresh';
 import { closeDialog, escapeHtml, openDialog, showToast } from '../lib/dom';
 import type { AdminAppContext } from './main';
 
@@ -16,6 +17,10 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   let tariffs: AdminTariffDto[] = [];
   let numbers: AdminNumberDto[] = [];
   let isLoading = true;
+  let lastClientsSig = '';
+  let clientsReqSeq = 0;
+
+  const dialogEl = document.getElementById('admin-dialog') as HTMLDialogElement | null;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -54,7 +59,50 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   const refreshBtn = container.querySelector<HTMLButtonElement>('#clients-refresh')!;
   const createBtn = container.querySelector<HTMLButtonElement>('#clients-create-btn')!;
 
+  const computeClientsSig = (list: AdminClientDto[]): string =>
+    JSON.stringify(
+      list.map((c) => [
+        c.id,
+        c.companyName,
+        c.contactName,
+        c.tariffId,
+        c.tariffName,
+        c.priceRuKopeks,
+        c.balanceKopeks,
+        c.heldKopeks,
+        c.availableKopeks,
+        c.isActive,
+        c.numbers,
+        c.users.map((u) => [u.id, u.email, u.fullName, u.isActive]),
+      ]),
+    );
+
+  const fetchClientsOnly = async (isBackground = true) => {
+    const seq = ++clientsReqSeq;
+    try {
+      const clientsRes = await apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>(
+        '/api/admin/clients',
+      );
+      if (seq !== clientsReqSeq) return;
+      const nextClients = Array.isArray(clientsRes) ? clientsRes : clientsRes.items ?? [];
+      const nextSig = computeClientsSig(nextClients);
+      clients = nextClients;
+      if (nextSig === lastClientsSig && lastClientsSig !== '') {
+        return;
+      }
+      lastClientsSig = nextSig;
+      renderTable();
+    } catch (err) {
+      if (!isBackground && lastClientsSig === '') {
+        tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить клиентов</td></tr>`;
+      }
+      console.error(err);
+      if (isBackground) throw err;
+    }
+  };
+
   const fetchAll = async () => {
+    const seq = ++clientsReqSeq;
     isLoading = true;
     try {
       const [clientsRes, tariffsRes, numbersRes] = await Promise.all([
@@ -62,14 +110,18 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         apiRequest<AdminTariffDto[] | { items: AdminTariffDto[] }>('/api/admin/tariffs'),
         apiRequest<AdminNumberDto[] | { items: AdminNumberDto[] }>('/api/admin/numbers'),
       ]);
+      if (seq !== clientsReqSeq) return;
       clients = Array.isArray(clientsRes) ? clientsRes : clientsRes.items ?? [];
       tariffs = Array.isArray(tariffsRes) ? tariffsRes : tariffsRes.items ?? [];
       numbers = Array.isArray(numbersRes) ? numbersRes : numbersRes.items ?? [];
       isLoading = false;
+      lastClientsSig = computeClientsSig(clients);
       renderTable();
     } catch (err) {
       isLoading = false;
-      tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить клиентов</td></tr>`;
+      if (lastClientsSig === '') {
+        tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить клиентов</td></tr>`;
+      }
       console.error(err);
     }
   };
@@ -586,10 +638,28 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     });
   };
 
-  refreshBtn.addEventListener('click', () => void fetchAll());
+  const poller = createAutoRefresh({
+    task: (isBackground) => fetchClientsOnly(isBackground),
+    fastIntervalMs: 5_000,
+    idleIntervalMs: 15_000,
+    isHot: () => clients.some((c) => c.heldKopeks > 0),
+    isActive: () => !dialogEl?.open,
+  });
+
+  const onDialogClose = () => {
+    poller.reschedule();
+  };
+  dialogEl?.addEventListener('close', onDialogClose);
+
+  refreshBtn.addEventListener('click', () => {
+    void fetchAll().then(() => poller.reschedule());
+  });
   createBtn.addEventListener('click', openCreateDialog);
 
-  void fetchAll();
+  void fetchAll().then(() => poller.start(false));
 
-  return () => {};
+  return () => {
+    poller.stop();
+    dialogEl?.removeEventListener('close', onDialogClose);
+  };
 }

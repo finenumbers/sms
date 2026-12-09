@@ -10,6 +10,7 @@ import {
   type ParsedXlsxResponse,
 } from '@finenumbers/shared';
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
+import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refresh';
 import {
   escapeHtml,
   formatDateTime,
@@ -43,7 +44,10 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
   let parsedFile: ParsedXlsxResponse | null = null;
   let activeCampaignId: number | null = null;
-  let pollTimer: number | null = null;
+  let activeCampaignPoller: AutoRefreshController | null = null;
+  let latestCampaigns: ClientCampaignDto[] = [];
+  let lastCampaignsSig = '';
+  let campaignsReqSeq = 0;
   let isLaunching = false;
 
   const senderOptionsHtml = hasNoNumbers
@@ -587,35 +591,67 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
   const pollActiveCampaign = async () => {
     if (!activeCampaignId) return;
-    try {
-      const camp = await apiRequest<ClientCampaignDto>(`/api/client/campaigns/${activeCampaignId}`);
-      renderProgress(camp);
-      void ctx.refreshBalance();
-      if (camp.status !== 'processing') {
-        if (pollTimer !== null) {
-          window.clearInterval(pollTimer);
-          pollTimer = null;
-        }
-        void loadCampaigns();
-      }
-    } catch {
-      // Ignore transient poll errors
+    const camp = await apiRequest<ClientCampaignDto>(`/api/client/campaigns/${activeCampaignId}`);
+    renderProgress(camp);
+    void ctx.refreshBalance();
+    if (camp.status !== 'processing') {
+      activeCampaignPoller?.stop();
+      activeCampaignPoller = null;
+      activeCampaignId = null;
+      void loadCampaigns(true);
     }
   };
 
-  const loadCampaigns = async () => {
+  const loadCampaigns = async (isBackground = false) => {
+    const seq = ++campaignsReqSeq;
     try {
       const res = await apiRequest<PaginatedResponse<ClientCampaignDto>>(
         `/api/client/campaigns${buildQuery({ page: 1, limit: 10 })}`,
       );
+      if (seq !== campaignsReqSeq) return;
+
+      latestCampaigns = res.items;
+      const nextSig = JSON.stringify(
+        res.items.map((c) => [
+          c.id,
+          c.status,
+          c.queuedCount ?? 0,
+          c.sentCount ?? 0,
+          c.deliveredCount ?? 0,
+          c.failedCount ?? 0,
+          c.expiredCount ?? 0,
+          c.completedAt,
+        ]),
+      );
+
+      if (nextSig === lastCampaignsSig && lastCampaignsSig !== '') {
+        return;
+      }
+      const hadPrevious = lastCampaignsSig !== '';
+      lastCampaignsSig = nextSig;
+
       if (res.items.length === 0) {
         campaignsTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Групповых рассылок пока нет</td></tr>`;
         return;
       }
 
       campaignsTbody.innerHTML = res.items
-        .map(
-          (c) => `
+        .map((c) => {
+          const delivered = c.deliveredCount ?? 0;
+          const sent = c.sentCount ?? 0;
+          const queued = c.queuedCount ?? 0;
+          const failed = (c.failedCount ?? 0) + (c.expiredCount ?? 0);
+          const progressParts: string[] = [];
+          if (delivered > 0) progressParts.push(`дост. ${delivered}`);
+          if (sent > 0) progressParts.push(`отпр. ${sent}`);
+          if (queued > 0) progressParts.push(`очер. ${queued}`);
+          if (failed > 0) progressParts.push(`ош. ${failed}`);
+          const progressHint =
+            progressParts.length > 0
+              ? `<div class="fn-field-hint">${escapeHtml(progressParts.join(' · '))}</div>`
+              : '';
+
+          return `
             <tr>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(c.createdAt))}</td>
               <td>
@@ -625,21 +661,41 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(c.senderNumber))}</td>
               <td>${renderStatusBadge(c.status)}</td>
               <td class="tabular">
-                ${c.validRows} из ${c.totalRows}
-                ${c.skippedRows > 0 ? `<span class="fn-field-hint">(проп. ${c.skippedRows})</span>` : ''}
+                <div>
+                  ${c.validRows} из ${c.totalRows}
+                  ${c.skippedRows > 0 ? `<span class="fn-field-hint">(проп. ${c.skippedRows})</span>` : ''}
+                </div>
+                ${progressHint}
               </td>
               <td class="tabular">
                 <div>${c.totalPduEstimated} PDU</div>
                 <div style="font-weight:600">${escapeHtml(formatKopeks(c.estimatedCostKopeks))}</div>
               </td>
             </tr>
-          `,
-        )
+          `;
+        })
         .join('');
+
+      if (isBackground && hadPrevious) {
+        void ctx.refreshBalance();
+      }
     } catch (err) {
+      if (!isBackground && lastCampaignsSig === '') {
+        campaignsTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить рассылки</td></tr>`;
+      }
       console.error(err);
+      if (isBackground) throw err;
     }
   };
+
+  const campaignsPoller = createAutoRefresh({
+    task: (isBackground) => loadCampaigns(isBackground),
+    fastIntervalMs: 4_000,
+    idleIntervalMs: 15_000,
+    watchVisibilityEl: container,
+    isHot: () =>
+      activeCampaignId !== null || latestCampaigns.some((c) => c.status === 'processing'),
+  });
 
   launchBtn.addEventListener('click', async () => {
     if (!parsedFile || launchBtn.disabled) return;
@@ -666,12 +722,17 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       showToast(`Рассылка «${camp.name}» запущена (${camp.validRows} получателей)`, 'success');
 
       void ctx.refreshBalance();
-      void loadCampaigns();
+      void loadCampaigns(false).then(() => campaignsPoller.reschedule());
 
-      if (pollTimer !== null) window.clearInterval(pollTimer);
-      pollTimer = window.setInterval(() => {
-        void pollActiveCampaign();
-      }, 3_000);
+      activeCampaignPoller?.stop();
+      activeCampaignPoller = createAutoRefresh({
+        task: () => pollActiveCampaign(),
+        fastIntervalMs: 3_000,
+        idleIntervalMs: 3_000,
+        watchVisibilityEl: container,
+        isHot: () => true,
+      });
+      activeCampaignPoller.start(false);
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Не удалось запустить рассылку';
       showToast(msg, 'danger');
@@ -683,15 +744,19 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     }
   });
 
-  campaignsRefresh.addEventListener('click', () => void loadCampaigns());
+  campaignsRefresh.addEventListener('click', () => {
+    void loadCampaigns(false).then(() => campaignsPoller.reschedule());
+    void ctx.refreshBalance();
+  });
 
   const onBalanceEvent = () => recalculateAllRows();
   window.addEventListener('fn:balance-updated', onBalanceEvent);
 
-  void loadCampaigns();
+  void loadCampaigns(false).then(() => campaignsPoller.start(false));
 
   return () => {
-    if (pollTimer !== null) window.clearInterval(pollTimer);
+    activeCampaignPoller?.stop();
+    campaignsPoller.stop();
     window.removeEventListener('fn:balance-updated', onBalanceEvent);
   };
 }

@@ -7,6 +7,7 @@ import {
   type PaginatedResponse,
 } from '@finenumbers/shared';
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
+import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refresh';
 import {
   escapeHtml,
   formatDateTime,
@@ -470,12 +471,49 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
   const nextBtn = container.querySelector<HTMLButtonElement>('#adm-det-next')!;
 
   const dialogEl = document.getElementById('admin-dialog') as HTMLDialogElement | null;
+  let modalPoller: AutoRefreshController | null = null;
+  let lastTableSig = '';
+  let tableReqSeq = 0;
+  let appliedFilters = {
+    direction: 'all',
+    clientId: '',
+    status: '',
+    from: '',
+    to: '',
+    search: '',
+  };
+
+  const syncFiltersFromInputs = () => {
+    appliedFilters = {
+      direction: dirSelect.value,
+      clientId: clientSelect.value,
+      status: statusSelect.value,
+      from: fromInput.value,
+      to: toInput.value,
+      search: searchInput.value.trim(),
+    };
+  };
+
+  const isPendingTask = (t: { kind: string; status: string; billingStatus: string | null }) =>
+    t.kind === 'outgoing' &&
+    (t.billingStatus === 'held' ||
+      t.status === 'queued' ||
+      t.status === 'sending' ||
+      t.status === 'sent');
+
+  const stopModalPoller = () => {
+    modalPoller?.stop();
+    modalPoller = null;
+  };
+
   const onDialogClose = () => {
+    stopModalPoller();
     dialogEl?.classList.remove('fn-dialog--wide');
   };
   dialogEl?.addEventListener('close', onDialogClose);
 
   const openTaskDetail = async (task: AdminSmsTaskDto) => {
+    stopModalPoller();
     const titlePrefix = task.kind === 'outgoing' ? 'Отправка SMS' : 'Получение SMS';
     const title = `${titlePrefix}: ${formatPhoneDisplay(task.senderNumber)} → ${formatPhoneDisplay(task.recipientNumber)}`;
 
@@ -486,11 +524,67 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       `<div class="fn-loading-state">Загрузка подробных данных процедуры…</div>`,
     );
 
+    const detailUrl = `/api/admin/details/${encodeURIComponent(task.kind)}/${encodeURIComponent(task.id)}`;
+    let lastDetailSig = '';
+
+    const loadDetail = async (isBackground: boolean): Promise<AdminSmsTaskDetailDto | null> => {
+      const detail = await apiRequest<AdminSmsTaskDetailDto>(detailUrl);
+      if (!dialogEl?.open) {
+        stopModalPoller();
+        return null;
+      }
+
+      const nextSig = JSON.stringify({
+        status: detail.status,
+        billingStatus: detail.billingStatus,
+        heldKopeks: detail.heldKopeks,
+        chargedKopeks: detail.chargedKopeks,
+        actualPdu: detail.actualPdu,
+        providerMessageId: detail.providerMessageId,
+        providerSent: detail.providerSent,
+        providerDelivered: detail.providerDelivered,
+        providerErrorRaw: detail.providerErrorRaw,
+        deliveredAt: detail.deliveredAt,
+        updatedAt: detail.updatedAt,
+        events: detail.procedureEvents.map((e) => e.id),
+        webhooks: detail.relatedWebhooks.map((w) => [w.id, w.parsedOk]),
+        ledger: detail.ledgerTransactions.map((l) => l.id),
+        jobs: detail.queueJobs.map((j) => [j.id, j.state, j.retryCount, j.completedOn]),
+      });
+
+      if (nextSig !== lastDetailSig) {
+        const bodyEl = dialogEl.querySelector<HTMLElement>('.fn-dialog-body');
+        const prevScrollTop = bodyEl?.scrollTop ?? 0;
+        lastDetailSig = nextSig;
+        openDialog('admin-dialog', title, renderTaskDetailHtml(detail));
+        if (isBackground && bodyEl) {
+          bodyEl.scrollTop = prevScrollTop;
+        }
+        if (isBackground) {
+          void loadTasks(true);
+        }
+      }
+
+      if (!isPendingTask(detail)) {
+        stopModalPoller();
+      }
+      return detail;
+    };
+
     try {
-      const detail = await apiRequest<AdminSmsTaskDetailDto>(
-        `/api/admin/details/${encodeURIComponent(task.kind)}/${encodeURIComponent(task.id)}`,
-      );
-      openDialog('admin-dialog', title, renderTaskDetailHtml(detail));
+      const initialDetail = await loadDetail(false);
+      if (dialogEl?.open && initialDetail && isPendingTask(initialDetail)) {
+        modalPoller = createAutoRefresh({
+          task: async (isBackground) => {
+            await loadDetail(isBackground);
+          },
+          fastIntervalMs: 4_000,
+          idleIntervalMs: 4_000,
+          isActive: () => Boolean(dialogEl?.open),
+          isHot: () => true,
+        });
+        modalPoller.start(false);
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Не удалось загрузить детализацию задачи';
       openDialog(
@@ -508,29 +602,56 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
         '/api/admin/clients',
       );
       const list = Array.isArray(res) ? res : res.items ?? [];
+      const prevVal = clientSelect.value;
       clientSelect.innerHTML = `<option value="">Все клиенты</option>${list
         .map((c) => `<option value="${c.id}">${escapeHtml(c.companyName)}</option>`)
         .join('')}`;
+      if (prevVal) clientSelect.value = prevVal;
     } catch {
       // Non-fatal
     }
   };
 
-  const loadTasks = async () => {
+  const loadTasks = async (isBackground = false) => {
+    const seq = ++tableReqSeq;
     try {
       const qs = buildQuery({
-        direction: dirSelect.value !== 'all' ? dirSelect.value : undefined,
-        clientId: clientSelect.value || undefined,
-        status: statusSelect.value || undefined,
-        from: fromInput.value || undefined,
-        to: toInput.value || undefined,
-        search: searchInput.value.trim() || undefined,
+        direction: appliedFilters.direction !== 'all' ? appliedFilters.direction : undefined,
+        clientId: appliedFilters.clientId || undefined,
+        status: appliedFilters.status || undefined,
+        from: appliedFilters.from || undefined,
+        to: appliedFilters.to || undefined,
+        search: appliedFilters.search || undefined,
         page,
         limit,
       });
 
       const res = await apiRequest<PaginatedResponse<AdminSmsTaskDto>>(`/api/admin/details${qs}`);
+      if (seq !== tableReqSeq) return;
+
       currentItems = res.items;
+      const nextSig = JSON.stringify({
+        total: res.total,
+        page: res.page,
+        items: res.items.map((t) => [
+          t.kind,
+          t.id,
+          t.status,
+          t.billingStatus,
+          t.pdu,
+          t.heldKopeks,
+          t.chargedKopeks,
+          t.providerMessageId,
+          t.providerErrorRaw,
+          t.eventsCount,
+          t.hasUndocumentedData,
+        ]),
+      });
+
+      if (nextSig === lastTableSig && lastTableSig !== '') {
+        return;
+      }
+      lastTableSig = nextSig;
 
       if (res.items.length === 0) {
         tbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Задач отправки и получения SMS не найдено</td></tr>`;
@@ -604,19 +725,33 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       prevBtn.disabled = res.page <= 1;
       nextBtn.disabled = res.page >= totalPages;
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Не удалось загрузить детализацию SMS</td></tr>`;
+      if (!isBackground && lastTableSig === '') {
+        tbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Не удалось загрузить детализацию SMS</td></tr>`;
+      }
       console.error(err);
+      if (isBackground) throw err;
     }
   };
 
+  const tablePoller = createAutoRefresh({
+    task: (isBackground) => loadTasks(isBackground),
+    fastIntervalMs: 4_000,
+    idleIntervalMs: 12_000,
+    isHot: () => currentItems.some((t) => isPendingTask(t)),
+  });
+
   applyBtn.addEventListener('click', () => {
+    syncFiltersFromInputs();
     page = 1;
-    void loadTasks();
+    lastTableSig = '';
+    void loadTasks(false).then(() => tablePoller.reschedule());
   });
   searchInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
+      syncFiltersFromInputs();
       page = 1;
-      void loadTasks();
+      lastTableSig = '';
+      void loadTasks(false).then(() => tablePoller.reschedule());
     }
   });
   resetBtn.addEventListener('click', () => {
@@ -626,32 +761,34 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     fromInput.value = '';
     toInput.value = '';
     searchInput.value = '';
+    syncFiltersFromInputs();
     page = 1;
-    void loadTasks();
+    lastTableSig = '';
+    void loadTasks(false).then(() => tablePoller.reschedule());
   });
-  refreshBtn.addEventListener('click', () => void loadTasks());
+  refreshBtn.addEventListener('click', () => {
+    lastTableSig = '';
+    void loadTasks(false).then(() => tablePoller.reschedule());
+  });
   prevBtn.addEventListener('click', () => {
     if (page > 1) {
       page -= 1;
-      void loadTasks();
+      lastTableSig = '';
+      void loadTasks(false).then(() => tablePoller.reschedule());
     }
   });
   nextBtn.addEventListener('click', () => {
     page += 1;
-    void loadTasks();
+    lastTableSig = '';
+    void loadTasks(false).then(() => tablePoller.reschedule());
   });
 
   void loadClients();
-  void loadTasks();
-
-  const timer = window.setInterval(() => {
-    if (document.visibilityState === 'visible') {
-      void loadTasks();
-    }
-  }, 15_000);
+  void loadTasks(false).then(() => tablePoller.start(false));
 
   return () => {
-    window.clearInterval(timer);
+    tablePoller.stop();
+    stopModalPoller();
     dialogEl?.removeEventListener('close', onDialogClose);
     dialogEl?.classList.remove('fn-dialog--wide');
   };

@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LiveRunexisClient } from '../src/integrations/runexis/live-client.js';
 import {
+  DOCUMENTED_DLR_KEYS,
+  extractUndocumentedFields,
   parseDlrWebhook,
   parseInboundWebhook,
 } from '../src/integrations/runexis/webhook-parser.js';
@@ -78,6 +80,71 @@ describe('Webhook parser & White-label sanitizer', () => {
         errorRaw: 'Subscriber absent',
       }),
     ]);
+  });
+
+  it('parses exact Runexis live DLR payloads (message_status 0/2 vs 1/3, donedate +03:00, ignores sub=23, jmx_id fallback)', () => {
+    const liveSuccessPayload = {
+      message_status: 2,
+      donedate: '2026-08-14T18:01:41+03:00',
+      sub: 23,
+      err: '',
+      id_smsc: 'sms',
+      dlvrd: '',
+      subdate: '2026-08-14T18:01:41+03:00',
+      id: '0ca3c3ed-97f1-11f1-a65b-000c296c1599',
+      jmx_id: '0ca3c3ed-97f1-11f1-a65b-000c296c1599',
+      level: '2',
+    };
+
+    const [ok2] = parseDlrWebhook(liveSuccessPayload);
+    expect(ok2).toMatchObject({
+      providerMessageId: '0ca3c3ed-97f1-11f1-a65b-000c296c1599',
+      delivered: true,
+      sent: true,
+      messageStatus: '2',
+      errorRaw: undefined,
+      pdu: undefined,
+    });
+    expect(ok2.deliveredAt?.toISOString()).toBe('2026-08-14T15:01:41.000Z');
+    expect(ok2.submittedAt?.toISOString()).toBe('2026-08-14T15:01:41.000Z');
+    expect(extractUndocumentedFields(ok2.rawItem, DOCUMENTED_DLR_KEYS)).toBeNull();
+
+    const [ok0] = parseDlrWebhook({ ...liveSuccessPayload, message_status: 0 });
+    expect(ok0.delivered).toBe(true);
+
+    const [fail1] = parseDlrWebhook({ ...liveSuccessPayload, message_status: 1 });
+    expect(fail1.delivered).toBe(false);
+    expect(fail1.errorRaw).toBe('DLR failed (message_status=1)');
+    expect(fail1.deliveredAt).toBeUndefined();
+
+    const [fail3] = parseDlrWebhook({ ...liveSuccessPayload, message_status: 3 });
+    expect(fail3.delivered).toBe(false);
+    expect(fail3.errorRaw).toBe('DLR failed (message_status=3)');
+
+    const [failWithSubstatus] = parseDlrWebhook({
+      ...liveSuccessPayload,
+      message_status: 3,
+      err: 'UNDELIV_SUBSCRIBER_BARRED',
+    });
+    expect(failWithSubstatus.delivered).toBe(false);
+    expect(failWithSubstatus.errorRaw).toBe('UNDELIV_SUBSCRIBER_BARRED');
+
+    // Future explicit boolean `delivered` takes precedence over `message_status`
+    const [futureBool] = parseDlrWebhook({
+      ...liveSuccessPayload,
+      message_status: 3,
+      delivered: true,
+    });
+    expect(futureBool.delivered).toBe(true);
+
+    // Divergent id vs jmx_id captures fallback
+    const [divergent] = parseDlrWebhook({
+      ...liveSuccessPayload,
+      id: 'carrier-ext-999',
+      jmx_id: '0ca3c3ed-97f1-11f1-a65b-000c296c1599',
+    });
+    expect(divergent.providerMessageId).toBe('carrier-ext-999');
+    expect(divergent.fallbackProviderMessageId).toBe('0ca3c3ed-97f1-11f1-a65b-000c296c1599');
   });
 
   it('parses diverse inbound SMS webhook formats', () => {

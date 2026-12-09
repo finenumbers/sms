@@ -45,6 +45,7 @@ import {
   dispatchOutgoingMessage,
   expireStaleHolds,
   sendSingleSms,
+  syncStatisticsFromProvider,
 } from '../src/services/sms.service.js';
 
 const DATABASE_URL =
@@ -1433,5 +1434,178 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       carrier_tag: 'BEELINE-MO',
     });
     expect(inDetail.relatedWebhooks).toHaveLength(1);
+  });
+
+  it('handles real Runexis DLR format (message_status 2/3, donedate, jmx_id fallback, idempotency) and dedupes stat_poll jsonb events', async () => {
+    await seedTestClientFixture(10000);
+    const clientAuth = await loginAsClient();
+    const adminAuth = await loginAsAdmin();
+
+    const [settingsRow] = await db
+      .select()
+      .from(systemSettings)
+      .where(sql`${systemSettings.id} = 1`);
+
+    const sendOne = async (recipient: string, text: string) => {
+      const res = await instance!.app.inject({
+        method: 'POST',
+        url: '/api/client/outgoing/single',
+        headers: {
+          cookie: clientAuth.cookie,
+          'x-csrf-token': clientAuth.csrfToken,
+        },
+        payload: {
+          senderNumber: '79391125968',
+          recipientNumber: recipient,
+          text,
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      const id = res.json().message.id as string;
+      const [row] = await db
+        .select()
+        .from(outgoingMessages)
+        .where(eq(outgoingMessages.id, id));
+      return { id, providerId: row.providerMessageId! };
+    };
+
+    // 1. Live Runexis success DLR (message_status=2, sub=23 legacy, donedate +03:00)
+    const sms1 = await sendOne('79991000001', 'Тест DLR успех');
+    const dlrOk = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      payload: {
+        message_status: 2,
+        donedate: '2026-08-14T18:01:41+03:00',
+        sub: 23,
+        err: '',
+        id_smsc: 'sms',
+        dlvrd: '',
+        subdate: '2026-08-14T18:01:41+03:00',
+        id: sms1.providerId,
+        jmx_id: sms1.providerId,
+        level: '2',
+      },
+    });
+    expect(dlrOk.statusCode).toBe(200);
+    expect(dlrOk.json()).toMatchObject({ ok: true, received: 1, processed: 1 });
+
+    // Duplicate & conflicting retry must be idempotent and never corrupt balance/status
+    const dlrDup = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      payload: {
+        message_status: 3,
+        donedate: '2026-08-14T18:02:41+03:00',
+        sub: 23,
+        err: '',
+        id_smsc: 'sms',
+        dlvrd: '',
+        subdate: '2026-08-14T18:01:41+03:00',
+        id: sms1.providerId,
+        jmx_id: sms1.providerId,
+        level: '2',
+      },
+    });
+    expect(dlrDup.statusCode).toBe(200);
+
+    const [msg1After] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, sms1.id));
+    expect(msg1After.status).toBe('delivered');
+    expect(msg1After.billingStatus).toBe('captured');
+    expect(msg1After.actualPdu).toBe(1); // Must NOT be overwritten by sub=23
+    expect(Number(msg1After.chargedKopeks)).toBe(350);
+    expect(msg1After.deliveredAt?.toISOString()).toBe('2026-08-14T15:01:41.000Z');
+
+    // Verify admin detail reports zero undocumented fields for standard Runexis DLR
+    const det1Res = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/outgoing/${sms1.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(det1Res.statusCode).toBe(200);
+    const det1 = det1Res.json();
+    const dlrEvents1 = det1.procedureEvents.filter(
+      (e: { eventType: string }) => e.eventType === 'dlr_webhook',
+    );
+    expect(dlrEvents1).toHaveLength(2);
+    expect(dlrEvents1[0].extraFields).toBeNull();
+
+    // 2. Live Runexis failure DLR (message_status=3) -> immediate Release + failed status
+    const sms2 = await sendOne('79991000002', 'Тест DLR неуспех');
+    const dlrFail = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      payload: {
+        message_status: 3,
+        donedate: '2026-08-14T18:05:00+03:00',
+        sub: 1,
+        err: '',
+        id_smsc: 'sms',
+        dlvrd: '',
+        subdate: '2026-08-14T18:04:55+03:00',
+        id: sms2.providerId,
+        jmx_id: sms2.providerId,
+        level: '2',
+      },
+    });
+    expect(dlrFail.statusCode).toBe(200);
+
+    const [msg2After] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, sms2.id));
+    expect(msg2After.status).toBe('failed');
+    expect(msg2After.billingStatus).toBe('released');
+    expect(Number(msg2After.chargedKopeks)).toBe(0);
+    expect(msg2After.providerErrorRaw).toBe('DLR failed (message_status=3)');
+    expect(msg2After.clientErrorMessage).toBe('Сообщение не доставлено оператором связи');
+
+    // 3. Fallback matching by jmx_id when id differs
+    const sms3 = await sendOne('79991000003', 'Тест jmx_id fallback');
+    const dlrFallback = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      payload: {
+        message_status: 0,
+        donedate: '2026-08-14T18:06:00+03:00',
+        id: 'carrier-new-id-999',
+        jmx_id: sms3.providerId,
+      },
+    });
+    expect(dlrFallback.statusCode).toBe(200);
+    const [msg3After] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, sms3.id));
+    expect(msg3After.status).toBe('delivered');
+    expect(msg3After.billingStatus).toBe('captured');
+
+    // 4. Repeated stat_poll with identical payload in Postgres jsonb must NOT create duplicate events
+    const sms4 = await sendOne('79991000004', 'Тест dedupe stat_poll');
+    await syncStatisticsFromProvider(db, registry);
+    await syncStatisticsFromProvider(db, registry);
+    await syncStatisticsFromProvider(db, registry);
+
+    const det4Res = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/outgoing/${sms4.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(det4Res.statusCode).toBe(200);
+    const statEvents = det4Res
+      .json()
+      .procedureEvents.filter((e: { eventType: string }) => e.eventType === 'stat_poll');
+    expect(statEvents).toHaveLength(1);
+
+    // Final client balance check: 10000 - 350 (sms1) - 350 (sms3) = 9300, held = 350 (sms4)
+    const [clientAfter] = await db
+      .select()
+      .from(clients)
+      .where(eq(clients.id, clientAuth.client.id));
+    expect(Number(clientAfter.balanceKopeks)).toBe(9300);
+    expect(Number(clientAfter.heldKopeks)).toBe(350);
   });
 });

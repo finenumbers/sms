@@ -6,6 +6,7 @@ import {
   type ClientMeResponse,
 } from '@finenumbers/shared';
 import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
+import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refresh';
 import { formatDateTime, showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
 import { mountOutgoingSingle } from './outgoing-single';
 import { mountOutgoingBulk } from './outgoing-bulk';
@@ -22,11 +23,12 @@ type ClientSection = 'outgoing' | 'incoming' | 'details';
 
 let currentMe: ClientMeResponse | null = null;
 let currentCleanup: (() => void) | null = null;
-let balancePollTimer: number | null = null;
+let balanceAutoRefresh: AutoRefreshController | null = null;
 
 setAuthRedirectPath('/login');
 
 function updateBalanceUI(balance: ClientBalanceResponse): void {
+  const prevHeld = currentMe?.client.heldKopeks ?? 0;
   if (currentMe) {
     currentMe.client.balanceKopeks = balance.balanceKopeks;
     currentMe.client.heldKopeks = balance.heldKopeks;
@@ -50,6 +52,10 @@ function updateBalanceUI(balance: ClientBalanceResponse): void {
       heldEl.hidden = true;
       heldEl.textContent = '';
     }
+  }
+
+  if ((prevHeld === 0) !== (balance.heldKopeks === 0)) {
+    balanceAutoRefresh?.reschedule();
   }
 
   window.dispatchEvent(new CustomEvent('fn:balance-updated', { detail: balance }));
@@ -216,21 +222,19 @@ async function bootstrap(): Promise<void> {
     logoutBtn?.addEventListener('click', () => void handleLogout());
     impExitBtn?.addEventListener('click', () => void handleLogout());
 
-    if (isImpersonating) {
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          void refreshBalance();
-        }
-      });
-    }
-
     window.addEventListener('hashchange', renderRoute);
     renderRoute();
 
-    if (balancePollTimer !== null) window.clearInterval(balancePollTimer);
-    balancePollTimer = window.setInterval(() => {
-      void refreshBalance();
-    }, 10_000);
+    balanceAutoRefresh?.stop();
+    balanceAutoRefresh = createAutoRefresh({
+      task: async () => {
+        await refreshBalance();
+      },
+      fastIntervalMs: 5_000,
+      idleIntervalMs: 15_000,
+      isHot: () => (currentMe?.client.heldKopeks ?? 0) > 0,
+    });
+    balanceAutoRefresh.start(false);
   } catch (err) {
     const root = document.getElementById('client-root');
     if (root) {

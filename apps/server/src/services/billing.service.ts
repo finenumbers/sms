@@ -230,6 +230,7 @@ export async function captureHold(
     clientId?: number;
     outgoingMessageId: string;
     actualPdu?: number;
+    deliveredAt?: Date;
   },
 ): Promise<{ applied: boolean; chargedKopeks: number; campaignId: number | null }> {
   const result = await db.transaction(async (tx) => {
@@ -281,6 +282,11 @@ export async function captureHold(
       })
       .where(eq(clients.id, msgClientId));
 
+    const effectiveDeliveredAt =
+      params.deliveredAt && !Number.isNaN(params.deliveredAt.getTime())
+        ? params.deliveredAt
+        : new Date();
+
     await tx
       .update(outgoingMessages)
       .set({
@@ -290,7 +296,7 @@ export async function captureHold(
         actualPdu: params.actualPdu ?? msg.actual_pdu ?? undefined,
         providerSent: true,
         providerDelivered: true,
-        deliveredAt: new Date(),
+        deliveredAt: effectiveDeliveredAt,
         updatedAt: new Date(),
       })
       .where(eq(outgoingMessages.id, msg.id));

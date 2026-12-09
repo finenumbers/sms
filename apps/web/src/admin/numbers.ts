@@ -1,10 +1,13 @@
 import { formatPhoneDisplay, type AdminNumberDto } from '@finenumbers/shared';
-import { apiRequest, ApiError, buildQuery } from '../lib/api';
+import { apiRequest, ApiError } from '../lib/api';
+import { createAutoRefresh } from '../lib/auto-refresh';
 import { escapeHtml, formatDateTime, showToast } from '../lib/dom';
 import type { AdminAppContext } from './main';
 
 export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext): () => void {
   let numbers: AdminNumberDto[] = [];
+  let lastNumbersSig = '';
+  let requestSeq = 0;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -60,16 +63,41 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
   const refreshBtn = container.querySelector<HTMLButtonElement>('#num-refresh-btn')!;
   const tbody = container.querySelector<HTMLElement>('#admin-numbers-tbody')!;
 
-  const fetchNumbers = async () => {
+  const fetchNumbers = async (isBackground = false) => {
+    const seq = ++requestSeq;
     try {
       const res = await apiRequest<AdminNumberDto[] | { items: AdminNumberDto[] }>(
-        `/api/admin/numbers${buildQuery({ search: searchInput.value.trim() })}`,
+        '/api/admin/numbers',
       );
-      numbers = Array.isArray(res) ? res : res.items ?? [];
+      if (seq !== requestSeq) return;
+      const nextNumbers = Array.isArray(res) ? res : res.items ?? [];
+      const nextSig = JSON.stringify(
+        nextNumbers.map((n) => [
+          n.phoneNumber,
+          n.regionName,
+          n.cityName,
+          n.blockStatus,
+          n.smsIn,
+          n.smsDomOut,
+          n.smsIntOut,
+          n.smsInMass,
+          n.assignedClientId,
+          n.assignedClientName,
+          n.lastSyncedAt,
+        ]),
+      );
+      numbers = nextNumbers;
+      if (nextSig === lastNumbersSig && lastNumbersSig !== '') {
+        return;
+      }
+      lastNumbersSig = nextSig;
       renderTable();
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить номера</td></tr>`;
+      if (!isBackground && lastNumbersSig === '') {
+        tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить номера</td></tr>`;
+      }
       console.error(err);
+      if (isBackground) throw err;
     }
   };
 
@@ -143,7 +171,8 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       });
       const count = res.smsEnabledCount ?? res.syncedCount ?? res.synced ?? res.count ?? 0;
       showToast(`Синхронизировано SMS-номеров: ${count}`, 'success');
-      await fetchNumbers();
+      await fetchNumbers(false);
+      poller.reschedule();
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации номеров', 'danger');
     } finally {
@@ -152,11 +181,21 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
     }
   });
 
+  const poller = createAutoRefresh({
+    task: (isBackground) => fetchNumbers(isBackground),
+    fastIntervalMs: 30_000,
+    idleIntervalMs: 30_000,
+  });
+
   filterSelect.addEventListener('change', renderTable);
   searchInput.addEventListener('input', renderTable);
-  refreshBtn.addEventListener('click', () => void fetchNumbers());
+  refreshBtn.addEventListener('click', () => {
+    void fetchNumbers(false).then(() => poller.reschedule());
+  });
 
-  void fetchNumbers();
+  void fetchNumbers(false).then(() => poller.start(false));
 
-  return () => {};
+  return () => {
+    poller.stop();
+  };
 }

@@ -2333,11 +2333,18 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     const { client } = await seedTestClientFixture(50000);
     const adminAuth = await loginAsAdmin();
 
-    // With ZERO open held outgoing messages, syncStatisticsFromProvider only polls incoming=true
+    // Sync never passes `incoming` filter (Runexis rejects it) and narrows `from` window on subsequent ticks
     fakeProvider.statCalls.length = 0;
     await syncStatisticsFromProvider(db, registry);
-    expect(fakeProvider.statCalls.length).toBe(1);
-    expect(fakeProvider.statCalls[0]?.incoming).toBe(true);
+    expect(fakeProvider.statCalls).toHaveLength(1);
+    expect(fakeProvider.statCalls[0]?.incoming).toBeUndefined();
+
+    // Second sync (after lastStatsSyncAt is set, with zero open held) narrows `from` to ~10 minutes ago
+    fakeProvider.statCalls.length = 0;
+    await syncStatisticsFromProvider(db, registry);
+    expect(fakeProvider.statCalls).toHaveLength(1);
+    const narrowedFromMs = Date.parse(fakeProvider.statCalls[0]!.from.replace(' ', 'T') + 'Z');
+    expect(Date.now() - narrowedFromMs).toBeLessThan(15 * 60 * 1000);
 
     // Send 2 SMS: finalize msg1 via webhook, keep msg2 open held
     const s1 = await sendSingleSms(db, {
@@ -2414,7 +2421,8 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     fakeProvider.statCalls.length = 0;
     const syncRes = await syncStatisticsFromProvider(db, registry);
     expect(syncRes.captured).toBe(1);
-    expect(fakeProvider.statCalls.some((c) => c.incoming === false)).toBe(true);
+    expect(fakeProvider.statCalls).toHaveLength(1);
+    expect(fakeProvider.statCalls[0]?.incoming).toBeUndefined();
 
     // Msg1 was already finalized so zero extra procedure events were written for it
     const eventsAfterMsg1 = await db

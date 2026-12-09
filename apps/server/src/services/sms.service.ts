@@ -1121,70 +1121,49 @@ export async function syncStatisticsFromProvider(
   let released = 0;
   let inboundStored = 0;
 
-  // 1. Poll incoming SMS within narrowed window (lastStatsSyncAt - 10 min, fallback to lookbackHours)
+  // Narrow polling window without passing `incoming` query param (Runexis returns 400/500 on `incoming` filter):
+  // - Base window for inbound SMS: lastStatsSyncAt - 10 min (fallback to lookbackHours)
+  // - If open held outgoing messages exist: expand only as far back as earliestHeld - 5 min
   const inboundFromMs = settings.lastStatsSyncAt
     ? Math.max(minLookbackDate.getTime(), settings.lastStatsSyncAt.getTime() - 10 * 60 * 1000)
     : minLookbackDate.getTime();
-  const inboundFromStr = formatStatDateUtc(new Date(inboundFromMs));
+  const effectiveFromMs =
+    openHeldProviderIds.size > 0
+      ? Math.min(inboundFromMs, Math.max(minLookbackDate.getTime(), earliestHeldMs - 5 * 60 * 1000))
+      : inboundFromMs;
+  const fromStr = formatStatDateUtc(new Date(effectiveFromMs));
 
   for (let page = 1; page <= 20; page += 1) {
     const res = await provider.getSmsStatistic({
-      from: inboundFromStr,
+      from: fromStr,
       to: toStr,
-      incoming: true,
       page,
       limit: 50,
     });
 
     for (const item of res.data) {
-      if (!item.incoming) continue;
       checked += 1;
       const rawStat = item.rawItem ?? item;
       const extraFields = extractUndocumentedFields(item.rawItem, DOCUMENTED_STAT_KEYS);
-      const parsedDate = new Date(item.date.replace(' ', 'T') + 'Z');
-      const inboundRes = await recordIncomingSms(db, {
-        providerMessageId: item.smsId,
-        senderNumber: item.senderNumber,
-        receiverNumber: item.receiverNumber,
-        text: item.message,
-        pdu: item.pdu,
-        receivedAt: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
-        source: 'poll_statistic',
-        rawPayload: rawStat,
-        extraFields,
-      });
-      if (inboundRes.stored) inboundStored += 1;
-    }
 
-    if (res.data.length < 50 || page * 50 >= res.meta.total) {
-      break;
-    }
-  }
-
-  // 2. Poll outgoing SMS ONLY if there are open held messages awaiting delivery confirmation
-  if (openHeldProviderIds.size > 0) {
-    const outgoingFromMs = Math.max(minLookbackDate.getTime(), earliestHeldMs - 5 * 60 * 1000);
-    const outgoingFromStr = formatStatDateUtc(new Date(outgoingFromMs));
-
-    for (let page = 1; page <= 20; page += 1) {
-      const res = await provider.getSmsStatistic({
-        from: outgoingFromStr,
-        to: toStr,
-        incoming: false,
-        page,
-        limit: 50,
-      });
-
-      for (const item of res.data) {
-        if (item.incoming) continue;
-        checked += 1;
-
+      if (item.incoming) {
+        const parsedDate = new Date(item.date.replace(' ', 'T') + 'Z');
+        const inboundRes = await recordIncomingSms(db, {
+          providerMessageId: item.smsId,
+          senderNumber: item.senderNumber,
+          receiverNumber: item.receiverNumber,
+          text: item.message,
+          pdu: item.pdu,
+          receivedAt: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
+          source: 'poll_statistic',
+          rawPayload: rawStat,
+          extraFields,
+        });
+        if (inboundRes.stored) inboundStored += 1;
+      } else {
         if (!openHeldProviderIds.has(item.smsId)) {
           continue;
         }
-
-        const rawStat = item.rawItem ?? item;
-        const extraFields = extractUndocumentedFields(item.rawItem, DOCUMENTED_STAT_KEYS);
 
         if (item.delivered) {
           const dlrRes = await processDlrEvent(db, {
@@ -1228,10 +1207,10 @@ export async function syncStatisticsFromProvider(
           });
         }
       }
+    }
 
-      if (openHeldProviderIds.size === 0 || res.data.length < 50 || page * 50 >= res.meta.total) {
-        break;
-      }
+    if (res.data.length < 50 || page * 50 >= res.meta.total) {
+      break;
     }
   }
 

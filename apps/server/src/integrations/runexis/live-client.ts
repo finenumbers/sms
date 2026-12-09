@@ -388,9 +388,8 @@ export class LiveRunexisClient implements SmsProviderClient {
         params.append('receiver_numbers[]', r);
       }
     }
-    if (typeof query.incoming === 'boolean') {
-      params.set('incoming', query.incoming ? 'true' : 'false');
-    }
+    // Note: Runexis DIDAPI rejects incoming=true/false with HTTP 400 and returns HTTP 500 for incoming=1/0,
+    // so we intentionally omit `incoming` from the query string and filter by `item.incoming` client-side.
     params.set('page', String(query.page ?? 1));
     params.set('limit', String(Math.min(50, Math.max(1, query.limit ?? 50))));
 

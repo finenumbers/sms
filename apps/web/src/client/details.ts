@@ -1,7 +1,9 @@
 import {
   formatKopeks,
   formatPhoneDisplay,
+  normalizePhone,
   type ClientCampaignDto,
+  type ClientIncomingMessageDto,
   type ClientLedgerTransactionDto,
   type ClientOutgoingMessageDto,
   type PaginatedResponse,
@@ -22,29 +24,40 @@ import type { ClientAppContext } from './main';
 
 export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () => void {
   const numbers = ctx.me.numbers;
-  let smsPage = 1;
+  let outgoingPage = 1;
+  let incomingPage = 1;
   let ledgerPage = 1;
   const limit = 25;
+
+  const numberOptionsHtml = numbers
+    .map(
+      (n) =>
+        `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</option>`,
+    )
+    .join('');
 
   container.innerHTML = `
     <div class="fn-page-header">
       <div>
         <h1 class="fn-page-title">Детализация</h1>
-        <p class="fn-page-subtitle">История всех отправленных SMS и выписка движения средств по балансу</p>
+        <p class="fn-page-subtitle">История исходящих и входящих SMS, а также выписка движения средств по балансу</p>
       </div>
     </div>
 
     <ot-tabs id="details-tabs">
       <div role="tablist" aria-label="Разделы детализации">
-        <button role="tab" type="button" id="tab-history" aria-selected="true" aria-controls="panel-history">
-          История SMS
+        <button role="tab" type="button" id="tab-outgoing" aria-selected="true" aria-controls="panel-outgoing">
+          Исходящие SMS
+        </button>
+        <button role="tab" type="button" id="tab-incoming" aria-selected="false" aria-controls="panel-incoming">
+          Входящие SMS
         </button>
         <button role="tab" type="button" id="tab-ledger" aria-selected="false" aria-controls="panel-ledger">
           Движение средств
         </button>
       </div>
 
-      <div role="tabpanel" id="panel-history" aria-labelledby="tab-history">
+      <div role="tabpanel" id="panel-outgoing" aria-labelledby="tab-outgoing">
         <article class="card">
           <div class="fn-filter-bar">
             <label class="fn-field">
@@ -59,12 +72,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
               <span>Отправитель</span>
               <select id="det-sender">
                 <option value="">Все номера</option>
-                ${numbers
-                  .map(
-                    (n) =>
-                      `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</option>`,
-                  )
-                  .join('')}
+                ${numberOptionsHtml}
               </select>
             </label>
             <label class="fn-field">
@@ -106,22 +114,20 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           </div>
 
           <div class="fn-table-wrap">
-            <table class="fn-table fn-table--compact">
+            <table class="fn-table">
               <thead>
                 <tr>
                   <th>Время</th>
-                  <th>Тип / Рассылка</th>
                   <th>Отправитель</th>
                   <th>Получатель</th>
                   <th>Оператор связи</th>
-                  <th>Текст</th>
-                  <th>PDU</th>
                   <th>Статус</th>
-                  <th>Финансы</th>
+                  <th>PDU / Сумма</th>
+                  <th>Текст</th>
                 </tr>
               </thead>
               <tbody id="det-sms-tbody">
-                <tr><td colspan="9" class="fn-loading-state">Загрузка истории SMS…</td></tr>
+                <tr><td colspan="7" class="fn-loading-state">Загрузка исходящих SMS…</td></tr>
               </tbody>
             </table>
           </div>
@@ -131,6 +137,72 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
             <div class="fn-actions-row">
               <button type="button" class="outline fn-btn-sm" id="det-sms-prev">← Назад</button>
               <button type="button" class="outline fn-btn-sm" id="det-sms-next">Вперёд →</button>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div role="tabpanel" id="panel-incoming" aria-labelledby="tab-incoming" hidden>
+        <article class="card">
+          <div class="fn-filter-bar">
+            <label class="fn-field">
+              <span>С даты</span>
+              <input type="date" id="det-inc-from" />
+            </label>
+            <label class="fn-field">
+              <span>По дату</span>
+              <input type="date" id="det-inc-to" />
+            </label>
+            <label class="fn-field">
+              <span>На номер</span>
+              <select id="det-inc-receiver">
+                <option value="">Все номера</option>
+                ${numberOptionsHtml}
+              </select>
+            </label>
+            <label class="fn-field" style="flex:1 1 240px;max-width:380px">
+              <span>Поиск (отправитель или текст)</span>
+              <input type="search" id="det-inc-search" placeholder="Номер или фрагмент текста…" />
+            </label>
+          </div>
+
+          <div class="fn-actions-row" style="margin-bottom:14px;justify-content:space-between">
+            <div class="fn-actions-row">
+              <button type="button" class="fn-btn-dark fn-btn-sm" id="det-inc-apply">Применить фильтры</button>
+              <button type="button" class="outline fn-btn-sm" id="det-inc-reset">Сбросить</button>
+            </div>
+            <div class="fn-actions-row">
+              <a href="/api/client/details/incoming/export?format=xlsx" class="fn-btn fn-btn-yellow fn-btn-sm" id="det-inc-export-xlsx">
+                Экспорт XLSX
+              </a>
+              <a href="/api/client/details/incoming/export?format=csv" class="fn-btn fn-btn-outline fn-btn-sm" id="det-inc-export-csv">
+                Экспорт CSV
+              </a>
+            </div>
+          </div>
+
+          <div class="fn-table-wrap">
+            <table class="fn-table">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Отправитель</th>
+                  <th>Оператор связи</th>
+                  <th>Получатель</th>
+                  <th>Текст сообщения</th>
+                </tr>
+              </thead>
+              <tbody id="det-inc-tbody">
+                <tr><td colspan="5" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="fn-pagination" id="det-inc-pagination" hidden>
+            <span id="det-inc-page-info"></span>
+            <div class="fn-actions-row">
+              <button type="button" class="outline fn-btn-sm" id="det-inc-prev">← Назад</button>
+              <button type="button" class="outline fn-btn-sm" id="det-inc-next">Вперёд →</button>
             </div>
           </div>
         </article>
@@ -176,30 +248,41 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     </ot-tabs>
   `;
 
-  const tabHistory = container.querySelector<HTMLButtonElement>('#tab-history')!;
+  const tabOutgoing = container.querySelector<HTMLButtonElement>('#tab-outgoing')!;
+  const tabIncoming = container.querySelector<HTMLButtonElement>('#tab-incoming')!;
   const tabLedger = container.querySelector<HTMLButtonElement>('#tab-ledger')!;
-  const panelHistory = container.querySelector<HTMLElement>('#panel-history')!;
+  const panelOutgoing = container.querySelector<HTMLElement>('#panel-outgoing')!;
+  const panelIncoming = container.querySelector<HTMLElement>('#panel-incoming')!;
   const panelLedger = container.querySelector<HTMLElement>('#panel-ledger')!;
 
-  const selectTab = (which: 'history' | 'ledger') => {
-    const isHistory = which === 'history';
-    tabHistory.setAttribute('aria-selected', String(isHistory));
-    tabLedger.setAttribute('aria-selected', String(!isHistory));
-    panelHistory.hidden = !isHistory;
-    panelLedger.hidden = isHistory;
-    if (!isHistory && lastLedgerSig === '') {
+  const selectTab = (which: 'outgoing' | 'incoming' | 'ledger') => {
+    tabOutgoing.setAttribute('aria-selected', String(which === 'outgoing'));
+    tabIncoming.setAttribute('aria-selected', String(which === 'incoming'));
+    tabLedger.setAttribute('aria-selected', String(which === 'ledger'));
+    panelOutgoing.hidden = which !== 'outgoing';
+    panelIncoming.hidden = which !== 'incoming';
+    panelLedger.hidden = which !== 'ledger';
+    if (which === 'incoming' && lastIncomingSig === '') {
+      void incomingPoller.triggerNow(false);
+    }
+    if (which === 'ledger' && lastLedgerSig === '') {
       void ledgerPoller.triggerNow(false);
     }
   };
-  tabHistory.addEventListener('click', () => selectTab('history'));
+  tabOutgoing.addEventListener('click', () => selectTab('outgoing'));
+  tabIncoming.addEventListener('click', () => selectTab('incoming'));
   tabLedger.addEventListener('click', () => selectTab('ledger'));
   container.querySelector('#details-tabs')?.addEventListener('ot-tab-change', (e) => {
     const detail = (e as CustomEvent<{ index?: number }>).detail;
-    if (detail?.index === 1 && lastLedgerSig === '') {
+    if (detail?.index === 1 && lastIncomingSig === '') {
+      void incomingPoller.triggerNow(false);
+    }
+    if (detail?.index === 2 && lastLedgerSig === '') {
       void ledgerPoller.triggerNow(false);
     }
   });
 
+  // Outgoing elements
   const fromInput = container.querySelector<HTMLInputElement>('#det-from')!;
   const toInput = container.querySelector<HTMLInputElement>('#det-to')!;
   const senderSelect = container.querySelector<HTMLSelectElement>('#det-sender')!;
@@ -217,6 +300,23 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   const smsPrev = container.querySelector<HTMLButtonElement>('#det-sms-prev')!;
   const smsNext = container.querySelector<HTMLButtonElement>('#det-sms-next')!;
 
+  // Incoming elements
+  const incFromInput = container.querySelector<HTMLInputElement>('#det-inc-from')!;
+  const incToInput = container.querySelector<HTMLInputElement>('#det-inc-to')!;
+  const incReceiverSelect = container.querySelector<HTMLSelectElement>('#det-inc-receiver')!;
+  const incSearchInput = container.querySelector<HTMLInputElement>('#det-inc-search')!;
+  const incApplyBtn = container.querySelector<HTMLButtonElement>('#det-inc-apply')!;
+  const incResetBtn = container.querySelector<HTMLButtonElement>('#det-inc-reset')!;
+  const incExportXlsxLink = container.querySelector<HTMLAnchorElement>('#det-inc-export-xlsx')!;
+  const incExportCsvLink = container.querySelector<HTMLAnchorElement>('#det-inc-export-csv')!;
+
+  const incTbody = container.querySelector<HTMLElement>('#det-inc-tbody')!;
+  const incPagination = container.querySelector<HTMLElement>('#det-inc-pagination')!;
+  const incPageInfo = container.querySelector<HTMLElement>('#det-inc-page-info')!;
+  const incPrev = container.querySelector<HTMLButtonElement>('#det-inc-prev')!;
+  const incNext = container.querySelector<HTMLButtonElement>('#det-inc-next')!;
+
+  // Ledger elements
   const ledgerTbody = container.querySelector<HTMLElement>('#det-ledger-tbody')!;
   const ledgerRefresh = container.querySelector<HTMLButtonElement>('#ledger-refresh')!;
   const ledgerPagination = container.querySelector<HTMLElement>('#det-ledger-pagination')!;
@@ -224,7 +324,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   const ledgerPrev = container.querySelector<HTMLButtonElement>('#det-ledger-prev')!;
   const ledgerNext = container.querySelector<HTMLButtonElement>('#det-ledger-next')!;
 
-  let appliedSmsFilters = {
+  let appliedOutgoingFilters = {
     from: '',
     to: '',
     sender: '',
@@ -232,20 +332,31 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     status: '',
     campaignId: '',
   };
-  let latestSmsItems: ClientOutgoingMessageDto[] = [];
-  let lastSmsSig = '';
-  let smsReqSeq = 0;
+  let latestOutgoingItems: ClientOutgoingMessageDto[] = [];
+  let lastOutgoingSig = '';
+  let outgoingReqSeq = 0;
+
+  let appliedIncomingFilters = {
+    from: '',
+    to: '',
+    receiver: '',
+    search: '',
+  };
+  let latestIncomingItems: ClientIncomingMessageDto[] = [];
+  let lastIncomingSig = '';
+  let incomingReqSeq = 0;
+
   let lastLedgerSig = '';
   let ledgerReqSeq = 0;
-  let openDialogMsgId: string | null = null;
+  let openDialogOutgoingId: string | null = null;
 
   const dialogEl = document.getElementById('client-dialog') as HTMLDialogElement | null;
   const onDialogClose = () => {
-    openDialogMsgId = null;
+    openDialogOutgoingId = null;
   };
   dialogEl?.addEventListener('close', onDialogClose);
 
-  const readSmsFiltersFromInputs = () => ({
+  const readOutgoingFiltersFromInputs = () => ({
     from: fromInput.value,
     to: toInput.value,
     sender: senderSelect.value,
@@ -254,12 +365,25 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     campaignId: campaignSelect.value,
   });
 
-  const updateExportLinks = () => {
-    exportXlsxLink.href = `/api/client/details/export${buildQuery({ ...appliedSmsFilters, format: 'xlsx' })}`;
-    exportCsvLink.href = `/api/client/details/export${buildQuery({ ...appliedSmsFilters, format: 'csv' })}`;
+  const readIncomingFiltersFromInputs = () => ({
+    from: incFromInput.value,
+    to: incToInput.value,
+    receiver: incReceiverSelect.value,
+    search: incSearchInput.value.trim(),
+  });
+
+  const updateOutgoingExportLinks = () => {
+    exportXlsxLink.href = `/api/client/details/export${buildQuery({ ...appliedOutgoingFilters, format: 'xlsx' })}`;
+    exportCsvLink.href = `/api/client/details/export${buildQuery({ ...appliedOutgoingFilters, format: 'csv' })}`;
   };
 
-  const renderMessageModal = (found: ClientOutgoingMessageDto) => {
+  const updateIncomingExportLinks = () => {
+    incExportXlsxLink.href = `/api/client/details/incoming/export${buildQuery({ ...appliedIncomingFilters, format: 'xlsx' })}`;
+    incExportCsvLink.href = `/api/client/details/incoming/export${buildQuery({ ...appliedIncomingFilters, format: 'csv' })}`;
+  };
+
+  const renderOutgoingModal = (found: ClientOutgoingMessageDto) => {
+    const typeLabel = found.campaignName ? `Рассылка: ${found.campaignName}` : 'Одиночное SMS';
     openDialog(
       'client-dialog',
       `SMS на номер ${formatPhoneDisplay(found.recipientNumber)}`,
@@ -270,6 +394,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
             <span><strong>Кому:</strong> ${escapeHtml(formatPhoneDisplay(found.recipientNumber))}</span>
             ${renderStatusBadge(found.status)}
           </div>
+          <div class="fn-field-hint"><strong>Тип:</strong> ${escapeHtml(typeLabel)}</div>
           ${
             found.recipientOperator || found.direction === 'intl'
               ? `<div><div class="fn-field-hint" style="margin-bottom:2px">Оператор связи</div>${renderCarrierCell(found.recipientOperator, found.recipientGar, { direction: found.direction })}</div>`
@@ -293,6 +418,30 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     );
   };
 
+  const renderIncomingModal = (found: ClientIncomingMessageDto) => {
+    openDialogOutgoingId = null;
+    const senderDir = normalizePhone(found.senderNumber).direction;
+    openDialog(
+      'client-dialog',
+      `Входящее SMS от ${formatPhoneDisplay(found.senderNumber)}`,
+      `
+        <div class="fn-form-stack">
+          <div class="fn-actions-row">
+            <span><strong>Отправитель:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
+            <span><strong>Получатель:</strong> ${escapeHtml(formatPhoneDisplay(found.receiverNumber))}</span>
+          </div>
+          ${
+            found.senderOperator || senderDir === 'intl'
+              ? `<div><div class="fn-field-hint" style="margin-bottom:2px">Оператор связи</div>${renderCarrierCell(found.senderOperator, found.senderGar, { direction: senderDir })}</div>`
+              : ''
+          }
+          <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
+          <div class="fn-field-hint">Получено: ${escapeHtml(formatDateTime(found.receivedAt))}</div>
+        </div>
+      `,
+    );
+  };
+
   const loadCampaignOptions = async () => {
     try {
       const res = await apiRequest<PaginatedResponse<ClientCampaignDto>>(
@@ -309,16 +458,16 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     }
   };
 
-  const loadSmsHistory = async (isBackground = false) => {
-    const seq = ++smsReqSeq;
-    updateExportLinks();
+  const loadOutgoingHistory = async (isBackground = false) => {
+    const seq = ++outgoingReqSeq;
+    updateOutgoingExportLinks();
     try {
       const res = await apiRequest<PaginatedResponse<ClientOutgoingMessageDto>>(
-        `/api/client/outgoing${buildQuery({ ...appliedSmsFilters, page: smsPage, limit })}`,
+        `/api/client/outgoing${buildQuery({ ...appliedOutgoingFilters, page: outgoingPage, limit })}`,
       );
-      if (seq !== smsReqSeq) return;
+      if (seq !== outgoingReqSeq) return;
 
-      latestSmsItems = res.items;
+      latestOutgoingItems = res.items;
       const nextSig = JSON.stringify({
         total: res.total,
         page: res.page,
@@ -337,14 +486,14 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
         ]),
       });
 
-      if (nextSig === lastSmsSig && lastSmsSig !== '') {
+      if (nextSig === lastOutgoingSig && lastOutgoingSig !== '') {
         return;
       }
-      const hadPrevious = lastSmsSig !== '';
-      lastSmsSig = nextSig;
+      const hadPrevious = lastOutgoingSig !== '';
+      lastOutgoingSig = nextSig;
 
       if (res.items.length === 0) {
-        smsTbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Сообщения не найдены</td></tr>`;
+        smsTbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Исходящих SMS не найдено</td></tr>`;
         smsPagination.hidden = true;
         return;
       }
@@ -352,20 +501,29 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
       smsTbody.innerHTML = res.items
         .map((msg) => {
           const pdu = msg.actualPdu ?? msg.estimatedPdu;
-          const typeLabel = msg.campaignName ? `Рассылка: ${msg.campaignName}` : 'Одиночное SMS';
+          const billingHtml = renderBillingBadge(
+            msg.billingStatus,
+            msg.heldKopeks,
+            msg.chargedKopeks,
+          );
+          const errHint =
+            msg.status === 'failed' && msg.errorMessage
+              ? `<div class="fn-field-hint" style="color:var(--fn-danger)">${escapeHtml(msg.errorMessage)}</div>`
+              : '';
           return `
             <tr>
               <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
-              <td class="fn-col-campaign">${escapeHtml(typeLabel)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
+              <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
+              <td>${renderStatusBadge(msg.status)}${errHint}</td>
+              <td class="tabular fn-col-finance">
+                <div>${pdu} PDU</div>
+                <div>${billingHtml}</div>
+              </td>
               <td>
                 <div class="fn-text-preview fn-text-clickable" data-det-msg="${escapeHtml(msg.id)}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
               </td>
-              <td class="tabular">${pdu}</td>
-              <td>${renderStatusBadge(msg.status)}</td>
-              <td class="tabular fn-col-finance">${renderBillingBadge(msg.billingStatus, msg.heldKopeks, msg.chargedKopeks)}</td>
             </tr>
           `;
         })
@@ -373,22 +531,22 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
 
       smsTbody.querySelectorAll<HTMLElement>('[data-det-msg]').forEach((el) => {
         el.addEventListener('click', () => {
-          const found = latestSmsItems.find((i) => i.id === el.dataset.detMsg);
+          const found = latestOutgoingItems.find((i) => i.id === el.dataset.detMsg);
           if (!found) return;
-          openDialogMsgId = found.id;
-          renderMessageModal(found);
+          openDialogOutgoingId = found.id;
+          renderOutgoingModal(found);
         });
       });
 
-      if (openDialogMsgId && dialogEl?.open) {
-        const updatedOpen = latestSmsItems.find((i) => i.id === openDialogMsgId);
+      if (openDialogOutgoingId && dialogEl?.open) {
+        const updatedOpen = latestOutgoingItems.find((i) => i.id === openDialogOutgoingId);
         if (updatedOpen) {
-          renderMessageModal(updatedOpen);
+          renderOutgoingModal(updatedOpen);
         }
       }
 
       const totalPages = Math.max(1, Math.ceil(res.total / res.limit));
-      smsPagination.hidden = res.total <= res.limit && smsPage === 1;
+      smsPagination.hidden = res.total <= res.limit && outgoingPage === 1;
       smsPageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
       smsPrev.disabled = res.page <= 1;
       smsNext.disabled = res.page >= totalPages;
@@ -397,8 +555,76 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
         void ctx.refreshBalance();
       }
     } catch (err) {
-      if (!isBackground && lastSmsSig === '') {
-        smsTbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Ошибка загрузки истории SMS</td></tr>`;
+      if (!isBackground && lastOutgoingSig === '') {
+        smsTbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Ошибка загрузки исходящих SMS</td></tr>`;
+      }
+      console.error(err);
+      if (isBackground) throw err;
+    }
+  };
+
+  const loadIncomingHistory = async (isBackground = false) => {
+    const seq = ++incomingReqSeq;
+    updateIncomingExportLinks();
+    try {
+      const res = await apiRequest<PaginatedResponse<ClientIncomingMessageDto>>(
+        `/api/client/incoming${buildQuery({ ...appliedIncomingFilters, page: incomingPage, limit })}`,
+      );
+      if (seq !== incomingReqSeq) return;
+
+      latestIncomingItems = res.items;
+      const nextSig = JSON.stringify({
+        total: res.total,
+        page: res.page,
+        items: res.items.map((m) => [m.id, m.receivedAt, m.senderOperator, m.senderGar]),
+      });
+
+      if (nextSig === lastIncomingSig && lastIncomingSig !== '') {
+        return;
+      }
+      lastIncomingSig = nextSig;
+
+      if (res.items.length === 0) {
+        incTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Входящих SMS за выбранный период нет</td></tr>`;
+        incPagination.hidden = true;
+        return;
+      }
+
+      incTbody.innerHTML = res.items
+        .map(
+          (msg) => `
+            <tr>
+              <td class="tabular">${renderDateTimeCell(msg.receivedAt)}</td>
+              <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
+              <td class="fn-col-carrier">${renderCarrierCell(msg.senderOperator, msg.senderGar, {
+                direction: normalizePhone(msg.senderNumber).direction,
+              })}</td>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
+              <td>
+                <span class="fn-text-clickable" data-det-inc-id="${msg.id}" style="display:inline-block;white-space:pre-wrap;word-break:break-word">${escapeHtml(msg.text)}</span>
+              </td>
+            </tr>
+          `,
+        )
+        .join('');
+
+      incTbody.querySelectorAll<HTMLElement>('[data-det-inc-id]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const id = Number(el.dataset.detIncId);
+          const found = latestIncomingItems.find((item) => item.id === id);
+          if (!found) return;
+          renderIncomingModal(found);
+        });
+      });
+
+      const totalPages = Math.max(1, Math.ceil(res.total / res.limit));
+      incPagination.hidden = res.total <= res.limit && incomingPage === 1;
+      incPageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
+      incPrev.disabled = res.page <= 1;
+      incNext.disabled = res.page >= totalPages;
+    } catch (err) {
+      if (!isBackground && lastIncomingSig === '') {
+        incTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Ошибка загрузки входящих SMS</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;
@@ -433,8 +659,10 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
 
       ledgerTbody.innerHTML = res.items
         .map((tx) => {
-          const isPositive = tx.txType === 'topup' || (tx.txType === 'adjustment' && tx.amountKopeks > 0);
-          const isCapture = tx.txType === 'capture' || (tx.txType === 'adjustment' && tx.amountKopeks < 0);
+          const isPositive =
+            tx.txType === 'topup' || (tx.txType === 'adjustment' && tx.amountKopeks > 0);
+          const isCapture =
+            tx.txType === 'capture' || (tx.txType === 'adjustment' && tx.amountKopeks < 0);
           const amountClass = isPositive
             ? 'fn-money-pos'
             : isCapture
@@ -472,19 +700,26 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     }
   };
 
-  const smsPoller = createAutoRefresh({
-    task: (isBackground) => loadSmsHistory(isBackground),
+  const outgoingPoller = createAutoRefresh({
+    task: (isBackground) => loadOutgoingHistory(isBackground),
     fastIntervalMs: 4_000,
     idleIntervalMs: 12_000,
-    watchVisibilityEl: panelHistory,
+    watchVisibilityEl: panelOutgoing,
     isHot: () =>
-      latestSmsItems.some(
+      latestOutgoingItems.some(
         (m) =>
           m.billingStatus === 'held' ||
           m.status === 'queued' ||
           m.status === 'sending' ||
           m.status === 'sent',
       ),
+  });
+
+  const incomingPoller = createAutoRefresh({
+    task: (isBackground) => loadIncomingHistory(isBackground),
+    fastIntervalMs: 10_000,
+    idleIntervalMs: 10_000,
+    watchVisibilityEl: panelIncoming,
   });
 
   const ledgerPoller = createAutoRefresh({
@@ -495,18 +730,19 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     isHot: () => ctx.me.client.heldKopeks > 0,
   });
 
+  // Outgoing events
   applyBtn.addEventListener('click', () => {
-    appliedSmsFilters = readSmsFiltersFromInputs();
-    smsPage = 1;
-    lastSmsSig = '';
-    void loadSmsHistory(false).then(() => smsPoller.reschedule());
+    appliedOutgoingFilters = readOutgoingFiltersFromInputs();
+    outgoingPage = 1;
+    lastOutgoingSig = '';
+    void loadOutgoingHistory(false).then(() => outgoingPoller.reschedule());
   });
   recipientInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
-      appliedSmsFilters = readSmsFiltersFromInputs();
-      smsPage = 1;
-      lastSmsSig = '';
-      void loadSmsHistory(false).then(() => smsPoller.reschedule());
+      appliedOutgoingFilters = readOutgoingFiltersFromInputs();
+      outgoingPage = 1;
+      lastOutgoingSig = '';
+      void loadOutgoingHistory(false).then(() => outgoingPoller.reschedule());
     }
   });
   resetBtn.addEventListener('click', () => {
@@ -516,24 +752,63 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     recipientInput.value = '';
     statusSelect.value = '';
     campaignSelect.value = '';
-    appliedSmsFilters = readSmsFiltersFromInputs();
-    smsPage = 1;
-    lastSmsSig = '';
-    void loadSmsHistory(false).then(() => smsPoller.reschedule());
+    appliedOutgoingFilters = readOutgoingFiltersFromInputs();
+    outgoingPage = 1;
+    lastOutgoingSig = '';
+    void loadOutgoingHistory(false).then(() => outgoingPoller.reschedule());
   });
   smsPrev.addEventListener('click', () => {
-    if (smsPage > 1) {
-      smsPage -= 1;
-      lastSmsSig = '';
-      void loadSmsHistory(false).then(() => smsPoller.reschedule());
+    if (outgoingPage > 1) {
+      outgoingPage -= 1;
+      lastOutgoingSig = '';
+      void loadOutgoingHistory(false).then(() => outgoingPoller.reschedule());
     }
   });
   smsNext.addEventListener('click', () => {
-    smsPage += 1;
-    lastSmsSig = '';
-    void loadSmsHistory(false).then(() => smsPoller.reschedule());
+    outgoingPage += 1;
+    lastOutgoingSig = '';
+    void loadOutgoingHistory(false).then(() => outgoingPoller.reschedule());
   });
 
+  // Incoming events
+  incApplyBtn.addEventListener('click', () => {
+    appliedIncomingFilters = readIncomingFiltersFromInputs();
+    incomingPage = 1;
+    lastIncomingSig = '';
+    void loadIncomingHistory(false).then(() => incomingPoller.reschedule());
+  });
+  incSearchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      appliedIncomingFilters = readIncomingFiltersFromInputs();
+      incomingPage = 1;
+      lastIncomingSig = '';
+      void loadIncomingHistory(false).then(() => incomingPoller.reschedule());
+    }
+  });
+  incResetBtn.addEventListener('click', () => {
+    incFromInput.value = '';
+    incToInput.value = '';
+    incReceiverSelect.value = '';
+    incSearchInput.value = '';
+    appliedIncomingFilters = readIncomingFiltersFromInputs();
+    incomingPage = 1;
+    lastIncomingSig = '';
+    void loadIncomingHistory(false).then(() => incomingPoller.reschedule());
+  });
+  incPrev.addEventListener('click', () => {
+    if (incomingPage > 1) {
+      incomingPage -= 1;
+      lastIncomingSig = '';
+      void loadIncomingHistory(false).then(() => incomingPoller.reschedule());
+    }
+  });
+  incNext.addEventListener('click', () => {
+    incomingPage += 1;
+    lastIncomingSig = '';
+    void loadIncomingHistory(false).then(() => incomingPoller.reschedule());
+  });
+
+  // Ledger events
   ledgerRefresh.addEventListener('click', () => {
     void loadLedger(false).then(() => ledgerPoller.reschedule());
     void ctx.refreshBalance();
@@ -552,11 +827,13 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   });
 
   void loadCampaignOptions();
-  void loadSmsHistory(false).then(() => smsPoller.start(false));
+  void loadOutgoingHistory(false).then(() => outgoingPoller.start(false));
+  incomingPoller.start(false);
   ledgerPoller.start(false);
 
   return () => {
-    smsPoller.stop();
+    outgoingPoller.stop();
+    incomingPoller.stop();
     ledgerPoller.stop();
     dialogEl?.removeEventListener('close', onDialogClose);
   };

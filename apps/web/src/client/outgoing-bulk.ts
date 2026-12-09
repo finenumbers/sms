@@ -445,7 +445,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         return `
           <tr>
             <td class="tabular">${row.seqNum}</td>
-            <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(row.phone))}</td>
+            <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(row.phone))}</td>
             <td class="fn-col-carrier" data-preview-carrier-phone="${escapeHtml(row.phone)}">${carrierHtml}</td>
             <td style="white-space:pre-wrap;word-break:break-word">${textHtml}</td>
             <td class="tabular">${pduHtml}</td>

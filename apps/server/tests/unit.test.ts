@@ -22,6 +22,8 @@ import { sanitizeClientError } from '../src/lib/errors.js';
 import { SlidingWindowRateLimiter } from '../src/lib/rate-limit.js';
 import {
   escapeCsvField,
+  exportIncomingDetailsCsv,
+  exportIncomingDetailsXlsx,
   exportOutgoingDetailsCsv,
   exportOutgoingDetailsXlsx,
   formatDateRu,
@@ -583,5 +585,28 @@ describe('PSTN client & phone carrier helpers', () => {
 
     const xlsxBuf = await exportOutgoingDetailsXlsx(rows);
     expect(xlsxBuf.length).toBeGreaterThan(100);
+
+    const incomingRows = [
+      {
+        receivedAt: '2026-06-15T12:00:00.000Z',
+        senderNumber: '79991112233',
+        senderOperator: 'ПАО "МегаФон"',
+        senderGar: 'Город Москва',
+        receiverNumber: '79391125968',
+        text: '=CMD("calc")',
+      },
+    ];
+    const incCsv = exportIncomingDetailsCsv(incomingRows);
+    expect(incCsv.startsWith('\uFEFF')).toBe(true);
+    expect(incCsv).toContain(
+      'Дата и время;Отправитель;Оператор связи;Территория ГАР;Получатель;Текст сообщения',
+    );
+    expect(incCsv).toContain('15.06.2026 15:00:00');
+    expect(incCsv).toContain("'+7 (999) 111-22-33");
+    expect(incCsv).toContain('"ПАО ""МегаФон""";Город Москва');
+    expect(incCsv).toContain('"\'=CMD(""calc"")"');
+
+    const incXlsxBuf = await exportIncomingDetailsXlsx(incomingRows);
+    expect(incXlsxBuf.length).toBeGreaterThan(100);
   });
 });

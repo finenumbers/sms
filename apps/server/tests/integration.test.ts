@@ -2837,7 +2837,7 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(adminOutDetail.json().recipientOperator).toBe('ООО "Скартел"');
     expect(adminOutDetail.json().recipientGar).toBe('Пермский край');
 
-    // 8. Export CSV includes Operator & GAR columns
+    // 8. Export CSV includes Operator & GAR columns (outgoing & incoming)
     const csvRes = await instance!.app.inject({
       method: 'GET',
       url: '/api/client/details/export?format=csv',
@@ -2846,6 +2846,30 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(csvRes.statusCode).toBe(200);
     expect(csvRes.body).toContain('Получатель;Оператор связи;Территория ГАР;Текст');
     expect(csvRes.body).toContain('"ООО ""Скартел""";Пермский край');
+
+    const incCsvRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/details/incoming/export?format=csv',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(incCsvRes.statusCode).toBe(200);
+    expect(incCsvRes.body).toContain(
+      'Дата и время;Отправитель;Оператор связи;Территория ГАР;Получатель;Текст сообщения',
+    );
+    expect(incCsvRes.body).toContain('"ПАО ""МегаФон""";Город Москва');
+    expect(incCsvRes.body).toContain('Sberbank;;;');
+    expect(incCsvRes.body.toLowerCase()).not.toContain('runexis');
+
+    const incXlsxRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/details/incoming/export?format=xlsx',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(incXlsxRes.statusCode).toBe(200);
+    expect(incXlsxRes.headers['content-type']).toContain(
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    expect(incXlsxRes.rawPayload.length).toBeGreaterThan(100);
   });
 
   it('18. PSTN outage degrades gracefully without blocking SMS sending or poisoning negative cache', async () => {

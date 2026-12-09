@@ -964,6 +964,11 @@ table.fn-table--compact .fn-text-preview {
   white-space: nowrap;
 }
 
+.fn-phone-primary {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .fn-datetime-cell {
   display: flex;
   flex-direction: column;

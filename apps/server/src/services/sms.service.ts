@@ -1490,11 +1490,14 @@ export async function queryClientIncoming(
     search?: string;
     page?: number;
     limit?: number;
+    maxLimit?: number;
     pstnProvider?: PstnLookupProvider;
+    maxLivePstnLookups?: number;
   },
 ): Promise<PaginatedResponse<ClientIncomingMessageDto>> {
   const page = Math.max(1, filters.page ?? 1);
-  const limit = Math.min(200, Math.max(1, filters.limit ?? 30));
+  const maxLimit = Math.max(1, filters.maxLimit ?? 200);
+  const limit = Math.min(maxLimit, Math.max(1, filters.limit ?? 30));
   const offset = (page - 1) * limit;
 
   const conditions = [eq(incomingMessages.clientId, clientId)];
@@ -1546,7 +1549,10 @@ export async function queryClientIncoming(
   const senderCarriers = await lookupPhoneCarriersBatch(
     db,
     rows.map((r) => r.senderNumber),
-    { provider: filters.pstnProvider },
+    {
+      provider: filters.pstnProvider,
+      maxLiveLookups: filters.maxLivePstnLookups,
+    },
   );
 
   return {

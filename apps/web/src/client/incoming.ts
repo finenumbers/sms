@@ -151,7 +151,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
           (msg) => `
             <tr>
               <td class="tabular">${renderDateTimeCell(msg.receivedAt)}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
+              <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.senderOperator, msg.senderGar, {
                 direction: normalizePhone(msg.senderNumber).direction,
               })}</td>

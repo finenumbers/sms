@@ -17,6 +17,15 @@ export interface ExportOutgoingRow {
   errorMessage: string | null;
 }
 
+export interface ExportIncomingRow {
+  receivedAt: string;
+  senderNumber: string;
+  senderOperator?: string | null;
+  senderGar?: string | null;
+  receiverNumber: string;
+  text: string;
+}
+
 const STATUS_LABELS: Record<string, string> = {
   queued: 'В очереди',
   sending: 'Отправляется',
@@ -175,6 +184,67 @@ export function exportOutgoingDetailsCsv(rows: ExportOutgoingRow[]): string {
         BILLING_LABELS[r.billingStatus] ?? r.billingStatus,
         formatRubPlain(amountKopeks),
         r.errorMessage ?? '',
+      ]
+        .map(escapeCsvField)
+        .join(';'),
+    );
+  }
+
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+export async function exportIncomingDetailsXlsx(rows: ExportIncomingRow[]): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Finenumbers SMS';
+  const ws = wb.addWorksheet('Входящие SMS');
+
+  ws.columns = [
+    { header: 'Дата и время', key: 'receivedAt', width: 20 },
+    { header: 'Отправитель', key: 'sender', width: 20 },
+    { header: 'Оператор связи', key: 'senderOperator', width: 28 },
+    { header: 'Территория ГАР', key: 'senderGar', width: 28 },
+    { header: 'Получатель', key: 'receiver', width: 20 },
+    { header: 'Текст сообщения', key: 'text', width: 48 },
+  ];
+
+  ws.getRow(1).font = { bold: true };
+
+  for (const r of rows) {
+    ws.addRow({
+      receivedAt: formatDateRu(r.receivedAt),
+      sender: formatPhoneDisplay(r.senderNumber),
+      senderOperator: r.senderOperator ?? '',
+      senderGar: r.senderGar ?? '',
+      receiver: formatPhoneDisplay(r.receiverNumber),
+      text: r.text,
+    });
+  }
+
+  const raw = await wb.xlsx.writeBuffer();
+  return Buffer.from(raw);
+}
+
+export function exportIncomingDetailsCsv(rows: ExportIncomingRow[]): string {
+  const header = [
+    'Дата и время',
+    'Отправитель',
+    'Оператор связи',
+    'Территория ГАР',
+    'Получатель',
+    'Текст сообщения',
+  ];
+
+  const lines = [header.map(escapeCsvField).join(';')];
+
+  for (const r of rows) {
+    lines.push(
+      [
+        formatDateRu(r.receivedAt),
+        formatPhoneDisplay(r.senderNumber),
+        r.senderOperator ?? '',
+        r.senderGar ?? '',
+        formatPhoneDisplay(r.receiverNumber),
+        r.text,
       ]
         .map(escapeCsvField)
         .join(';'),

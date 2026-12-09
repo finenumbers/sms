@@ -20,6 +20,8 @@ import {
   type ClientAuthContext,
 } from '../services/auth.service.js';
 import {
+  exportIncomingDetailsCsv,
+  exportIncomingDetailsXlsx,
   exportOutgoingDetailsCsv,
   exportOutgoingDetailsXlsx,
   generateCampaignTemplateXlsx,
@@ -353,6 +355,59 @@ export function registerClientRoutes(
           'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         )
         .header('Content-Disposition', `attachment; filename="sms-details-${dateTag}.xlsx"`)
+        .send(xlsx);
+    });
+
+    clientScope.get('/api/client/details/incoming/export', async (request, reply) => {
+      const ctx = request.clientAuth!;
+      const q = request.query as Record<string, string | undefined>;
+      const format = (q.format ?? 'xlsx').toLowerCase();
+
+      const data = await queryClientIncoming(db, ctx.client.id, {
+        from: q.from,
+        to: q.to,
+        receiver: q.receiver,
+        search: q.search,
+        page: 1,
+        limit: 10000,
+        maxLimit: 10000,
+        pstnProvider,
+        maxLivePstnLookups: 30,
+      });
+
+      const exportRows = data.items.map((item) => ({
+        receivedAt: item.receivedAt,
+        senderNumber: item.senderNumber,
+        senderOperator: item.senderOperator,
+        senderGar: item.senderGar,
+        receiverNumber: item.receiverNumber,
+        text: item.text,
+      }));
+
+      const dateTag = new Date().toISOString().slice(0, 10);
+
+      if (format === 'csv') {
+        const csv = exportIncomingDetailsCsv(exportRows);
+        reply
+          .header('Content-Type', 'text/csv; charset=utf-8')
+          .header(
+            'Content-Disposition',
+            `attachment; filename="sms-incoming-details-${dateTag}.csv"`,
+          )
+          .send(csv);
+        return;
+      }
+
+      const xlsx = await exportIncomingDetailsXlsx(exportRows);
+      reply
+        .header(
+          'Content-Type',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        .header(
+          'Content-Disposition',
+          `attachment; filename="sms-incoming-details-${dateTag}.xlsx"`,
+        )
         .send(xlsx);
     });
   });

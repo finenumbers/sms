@@ -427,7 +427,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
             <tr>
               <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
+              <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
               <td>${renderStatusBadge(msg.status)}${errHint}</td>
               <td class="tabular">

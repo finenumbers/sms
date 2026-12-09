@@ -860,6 +860,30 @@ ot-tabs [role='tabpanel'][hidden] {
   overflow-x: auto;
 }
 
+.fn-preview-table-wrap {
+  max-height: 520px;
+  overflow-y: auto;
+  border: 1px solid var(--fn-border);
+  border-radius: 8px;
+}
+
+.fn-preview-table-wrap table.fn-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #fafafa;
+  box-shadow: inset 0 -1px 0 var(--fn-border);
+}
+
+.fn-preview-footer {
+  padding: 10px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--fn-muted);
+  border-top: 1px solid #f4f4f5;
+  background: #fafafa;
+}
+
 table.fn-table {
   width: 100%;
   border-collapse: collapse;

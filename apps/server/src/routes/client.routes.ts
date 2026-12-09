@@ -57,7 +57,7 @@ const launchCampaignSchema = z.object({
 });
 
 const batchPhoneInfoSchema = z.object({
-  phones: z.array(z.string().trim().min(1).max(32)).min(1).max(50),
+  phones: z.array(z.string().trim().min(1).max(32)).min(1).max(100),
 });
 
 function parsePositiveInt(val: unknown, fallback: number): number {
@@ -107,7 +107,7 @@ export function registerClientRoutes(
       async (request): Promise<{ items: Record<string, PhoneCarrierInfoDto> }> => {
         const parsed = batchPhoneInfoSchema.safeParse(request.body);
         if (!parsed.success) {
-          throw badRequest('Передайте от 1 до 50 номеров для определения оператора');
+          throw badRequest('Передайте от 1 до 100 номеров для определения оператора');
         }
         const map = await lookupPhoneCarriersBatch(db, parsed.data.phones, {
           provider: pstnProvider,

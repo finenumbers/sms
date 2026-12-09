@@ -31,14 +31,17 @@ interface TemplateSkippedRowInfo {
 }
 
 interface PreviewRowInfo {
+  seqNum: number;
   rowNum: number;
   phone: string;
   direction: PhoneDirection;
-  text: string;
-  encoding: string;
-  pdu: number;
-  costKopeks: number;
+  text: string | null;
+  encoding: string | null;
+  pdu: number | null;
+  costKopeks: number | null;
 }
+
+const PREVIEW_BATCH_SIZE = 100;
 
 export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext): () => void {
   const { me } = ctx;
@@ -55,11 +58,20 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   let isLaunching = false;
 
   const previewCarrierCache = new Map<string, PhoneCarrierInfoDto>();
+  let allPreviews: PreviewRowInfo[] = [];
+  let renderedPreviewCount = 0;
+  let previewGeneration = 0;
+  let previewCarrierQueue: string[] = [];
+  const previewCarrierQueuedSet = new Set<string>();
+  let previewCarrierInFlight = false;
   let previewLookupTimer: number | null = null;
   let previewLookupAbort: AbortController | null = null;
-  let previewLookupSeq = 0;
 
-  const cancelPreviewCarrierLookup = () => {
+  const resetPreviewCarrierLookup = () => {
+    previewGeneration += 1;
+    previewCarrierQueue = [];
+    previewCarrierQueuedSet.clear();
+    previewCarrierInFlight = false;
     if (previewLookupTimer !== null) {
       window.clearTimeout(previewLookupTimer);
       previewLookupTimer = null;
@@ -80,51 +92,87 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       });
   };
 
-  const schedulePreviewCarrierLookup = (phones: string[]) => {
-    const missing = Array.from(new Set(phones.filter((p) => !previewCarrierCache.has(p))));
-    if (missing.length === 0) {
+  const drainPreviewCarrierQueue = async (gen: number) => {
+    if (previewCarrierInFlight || gen !== previewGeneration) return;
+    if (previewCarrierQueue.length === 0) return;
+
+    const batch = previewCarrierQueue.splice(0, PREVIEW_BATCH_SIZE);
+    for (const phone of batch) {
+      previewCarrierQueuedSet.delete(phone);
+    }
+
+    previewCarrierInFlight = true;
+    const controller = new AbortController();
+    previewLookupAbort = controller;
+
+    try {
+      const res = await apiRequest<{ items: Record<string, PhoneCarrierInfoDto> }>(
+        '/api/client/phone-info/batch',
+        {
+          method: 'POST',
+          body: { phones: batch },
+          signal: controller.signal,
+        },
+      );
+      if (gen !== previewGeneration) return;
+      for (const phone of batch) {
+        const info: PhoneCarrierInfoDto = res.items?.[phone] ?? {
+          phone,
+          direction: 'ru',
+          operator: null,
+          garTerritory: null,
+          found: false,
+        };
+        previewCarrierCache.set(phone, info);
+        applyPreviewCarrierCell(phone, info);
+      }
+    } catch (err) {
+      if (controller.signal.aborted || gen !== previewGeneration) return;
+      console.error(err);
+      for (const phone of batch) {
+        applyPreviewCarrierCell(phone, null);
+      }
+    } finally {
+      if (previewLookupAbort === controller) {
+        previewLookupAbort = null;
+      }
+      if (gen === previewGeneration) {
+        previewCarrierInFlight = false;
+        if (previewCarrierQueue.length > 0) {
+          void drainPreviewCarrierQueue(gen);
+        }
+      }
+    }
+  };
+
+  const enqueuePreviewCarrierLookup = (phones: string[], debounceMs = 150) => {
+    let added = 0;
+    for (const phone of phones) {
+      if (!previewCarrierCache.has(phone) && !previewCarrierQueuedSet.has(phone)) {
+        previewCarrierQueuedSet.add(phone);
+        previewCarrierQueue.push(phone);
+        added += 1;
+      }
+    }
+    if (added === 0 || previewCarrierInFlight) return;
+
+    const gen = previewGeneration;
+    if (debounceMs <= 0) {
+      if (previewLookupTimer !== null) {
+        window.clearTimeout(previewLookupTimer);
+        previewLookupTimer = null;
+      }
+      void drainPreviewCarrierQueue(gen);
       return;
     }
 
-    cancelPreviewCarrierLookup();
-    const seq = ++previewLookupSeq;
-    previewLookupTimer = window.setTimeout(async () => {
+    if (previewLookupTimer !== null) {
+      window.clearTimeout(previewLookupTimer);
+    }
+    previewLookupTimer = window.setTimeout(() => {
       previewLookupTimer = null;
-      const controller = new AbortController();
-      previewLookupAbort = controller;
-      try {
-        const res = await apiRequest<{ items: Record<string, PhoneCarrierInfoDto> }>(
-          '/api/client/phone-info/batch',
-          {
-            method: 'POST',
-            body: { phones: missing },
-            signal: controller.signal,
-          },
-        );
-        if (seq !== previewLookupSeq) return;
-        for (const phone of missing) {
-          const info: PhoneCarrierInfoDto = res.items?.[phone] ?? {
-            phone,
-            direction: 'ru',
-            operator: null,
-            garTerritory: null,
-            found: false,
-          };
-          previewCarrierCache.set(phone, info);
-          applyPreviewCarrierCell(phone, info);
-        }
-      } catch (err) {
-        if (controller.signal.aborted || seq !== previewLookupSeq) return;
-        console.error(err);
-        for (const phone of missing) {
-          applyPreviewCarrierCell(phone, null);
-        }
-      } finally {
-        if (previewLookupAbort === controller) {
-          previewLookupAbort = null;
-        }
-      }
-    }, 200);
+      void drainPreviewCarrierQueue(gen);
+    }, debounceMs);
   };
 
   const senderOptionsHtml = hasNoNumbers
@@ -241,13 +289,14 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
           <div id="bulk-preview-section" hidden>
             <div class="fn-card-header" style="margin-bottom:8px">
-              <h3 class="fn-card-title">Предпросмотр первых 5 сообщений</h3>
+              <h3 class="fn-card-title">Предпросмотр сообщений</h3>
+              <span class="fn-field-hint tabular" id="bulk-preview-counter"></span>
             </div>
-            <div class="fn-table-wrap">
+            <div class="fn-table-wrap fn-preview-table-wrap" id="bulk-preview-table-wrap">
               <table class="fn-table">
                 <thead>
                   <tr>
-                    <th>Строка</th>
+                    <th>Номер</th>
                     <th>Получатель</th>
                     <th>Оператор связи</th>
                     <th>Итоговый текст SMS</th>
@@ -257,6 +306,8 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
                 </thead>
                 <tbody id="bulk-preview-tbody"></tbody>
               </table>
+              <div id="bulk-preview-footer" class="fn-preview-footer" hidden></div>
+              <div id="bulk-preview-sentinel" style="height:1px" aria-hidden="true"></div>
             </div>
           </div>
 
@@ -347,7 +398,11 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const skippedContent = container.querySelector<HTMLElement>('#bulk-skipped-content')!;
 
   const previewSection = container.querySelector<HTMLElement>('#bulk-preview-section')!;
+  const previewCounter = container.querySelector<HTMLElement>('#bulk-preview-counter')!;
+  const previewTableWrap = container.querySelector<HTMLElement>('#bulk-preview-table-wrap')!;
   const previewTbody = container.querySelector<HTMLElement>('#bulk-preview-tbody')!;
+  const previewFooter = container.querySelector<HTMLElement>('#bulk-preview-footer')!;
+  const previewSentinel = container.querySelector<HTMLElement>('#bulk-preview-sentinel')!;
   const balanceError = container.querySelector<HTMLElement>('#bulk-balance-error')!;
   const launchBtn = container.querySelector<HTMLButtonElement>('#bulk-launch-btn')!;
   const resetBtn = container.querySelector<HTMLButtonElement>('#bulk-reset-btn')!;
@@ -365,6 +420,100 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   if (hasSingleNumber) {
     senderSelect.value = numbers[0].phoneNumber;
   }
+
+  const renderPreviewBatchHtml = (batch: PreviewRowInfo[], pendingPhones: string[]): string =>
+    batch
+      .map((row) => {
+        const cached = previewCarrierCache.get(row.phone);
+        let carrierHtml: string;
+        if (cached) {
+          carrierHtml = renderCarrierCell(cached.operator, cached.garTerritory, {
+            direction: 'ru',
+          });
+        } else {
+          pendingPhones.push(row.phone);
+          carrierHtml = renderCarrierCell(null, null, { loading: true });
+        }
+        const textHtml =
+          row.text !== null
+            ? escapeHtml(row.text)
+            : '<span class="fn-field-hint">Введите шаблон текста…</span>';
+        const pduHtml =
+          row.encoding && row.pdu !== null ? `${escapeHtml(row.encoding)} · ${row.pdu} PDU` : '—';
+        const costHtml =
+          row.costKopeks !== null ? escapeHtml(formatKopeks(row.costKopeks)) : '—';
+        return `
+          <tr>
+            <td class="tabular">${row.seqNum}</td>
+            <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(row.phone))}</td>
+            <td class="fn-col-carrier" data-preview-carrier-phone="${escapeHtml(row.phone)}">${carrierHtml}</td>
+            <td style="white-space:pre-wrap;word-break:break-word">${textHtml}</td>
+            <td class="tabular">${pduHtml}</td>
+            <td class="tabular" style="font-weight:600">${costHtml}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+  const updatePreviewFooterAndCounter = () => {
+    const total = allPreviews.length;
+    previewCounter.textContent =
+      total > PREVIEW_BATCH_SIZE
+        ? `Показано ${renderedPreviewCount.toLocaleString('ru-RU')} из ${total.toLocaleString('ru-RU')}`
+        : `Всего номеров: ${total.toLocaleString('ru-RU')}`;
+
+    const remaining = total - renderedPreviewCount;
+    if (remaining > 0) {
+      const nextStep = Math.min(PREVIEW_BATCH_SIZE, remaining);
+      previewFooter.hidden = false;
+      previewFooter.textContent = `Прокрутите вниз для подгрузки следующих ${nextStep} номеров (осталось ${remaining.toLocaleString('ru-RU')})`;
+    } else if (total > PREVIEW_BATCH_SIZE) {
+      previewFooter.hidden = false;
+      previewFooter.textContent = `Загружены все ${total.toLocaleString('ru-RU')} номеров`;
+    } else {
+      previewFooter.hidden = true;
+      previewFooter.textContent = '';
+    }
+  };
+
+  const appendNextPreviewBatch = (debounceMs = 0) => {
+    if (renderedPreviewCount >= allPreviews.length) return;
+    const batch = allPreviews.slice(renderedPreviewCount, renderedPreviewCount + PREVIEW_BATCH_SIZE);
+    if (batch.length === 0) return;
+
+    const pendingPhones: string[] = [];
+    previewTbody.insertAdjacentHTML('beforeend', renderPreviewBatchHtml(batch, pendingPhones));
+    renderedPreviewCount += batch.length;
+    updatePreviewFooterAndCounter();
+
+    if (pendingPhones.length > 0) {
+      enqueuePreviewCarrierLookup(pendingPhones, debounceMs);
+    }
+  };
+
+  const previewObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        appendNextPreviewBatch(0);
+      }
+    },
+    {
+      root: previewTableWrap,
+      rootMargin: '240px 0px',
+    },
+  );
+  previewObserver.observe(previewSentinel);
+
+  const onPreviewScroll = () => {
+    if (renderedPreviewCount >= allPreviews.length) return;
+    if (
+      previewTableWrap.scrollTop + previewTableWrap.clientHeight >=
+      previewTableWrap.scrollHeight - 240
+    ) {
+      appendNextPreviewBatch(0);
+    }
+  };
+  previewTableWrap.addEventListener('scroll', onPreviewScroll, { passive: true });
 
   const renderVariableChips = () => {
     if (!parsedFile) return;
@@ -516,48 +665,62 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       duplicatesBox.hidden = true;
     }
 
-    // 3. Evaluate template, PDU, cost, and preview on cleaned unique DEF rows (only when not blocked)
-    if (!phoneAnalysis.hasBlockingIssues && !senderBlockedMsg && hasTemplate) {
-      for (const cleaned of phoneAnalysis.uniqueValidRows) {
-        const rendered = renderTemplate(templateText, cleaned.row);
-        if (rendered.missingVars.length > 0) {
-          templateSkipped.push({
-            rowNum: cleaned.rowNum,
-            phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
-            reason: 'missing_var',
-            detail: `Пустые переменные: ${rendered.missingVars.map((v) => `{{${v}}}`).join(', ')}`,
-          });
-          continue;
-        }
-
-        const analysis = analyzeSmsText(rendered.text);
-        if (analysis.pduCount < 1) {
-          templateSkipped.push({
-            rowNum: cleaned.rowNum,
-            phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
-            reason: 'empty_text',
-            detail: 'Пустой итоговый текст SMS',
-          });
-          continue;
-        }
-
-        if (analysis.pduCount > maxSmsPdu) {
-          templateSkipped.push({
-            rowNum: cleaned.rowNum,
-            phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
-            reason: 'pdu_limit_exceeded',
-            detail: `Превышен лимит сегментов (${analysis.pduCount} PDU, максимум ${maxSmsPdu})`,
-          });
-          continue;
-        }
-
-        const rowCost = calculateSmsCostKopeks(analysis.pduCount, tariff.priceRuKopeks);
-        validCount += 1;
-        totalPdu += analysis.pduCount;
-        totalCostKopeks += rowCost;
-
-        if (previews.length < 5) {
+    // 3. Evaluate template, PDU, cost, and full preview list on cleaned unique DEF rows (only when not blocked)
+    if (!phoneAnalysis.hasBlockingIssues && !senderBlockedMsg) {
+      if (!hasTemplate) {
+        phoneAnalysis.uniqueValidRows.forEach((cleaned, idx) => {
           previews.push({
+            seqNum: idx + 1,
+            rowNum: cleaned.rowNum,
+            phone: cleaned.normalizedPhone,
+            direction: 'ru',
+            text: null,
+            encoding: null,
+            pdu: null,
+            costKopeks: null,
+          });
+        });
+      } else {
+        for (const cleaned of phoneAnalysis.uniqueValidRows) {
+          const rendered = renderTemplate(templateText, cleaned.row);
+          if (rendered.missingVars.length > 0) {
+            templateSkipped.push({
+              rowNum: cleaned.rowNum,
+              phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
+              reason: 'missing_var',
+              detail: `Пустые переменные: ${rendered.missingVars.map((v) => `{{${v}}}`).join(', ')}`,
+            });
+            continue;
+          }
+
+          const analysis = analyzeSmsText(rendered.text);
+          if (analysis.pduCount < 1) {
+            templateSkipped.push({
+              rowNum: cleaned.rowNum,
+              phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
+              reason: 'empty_text',
+              detail: 'Пустой итоговый текст SMS',
+            });
+            continue;
+          }
+
+          if (analysis.pduCount > maxSmsPdu) {
+            templateSkipped.push({
+              rowNum: cleaned.rowNum,
+              phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
+              reason: 'pdu_limit_exceeded',
+              detail: `Превышен лимит сегментов (${analysis.pduCount} PDU, максимум ${maxSmsPdu})`,
+            });
+            continue;
+          }
+
+          const rowCost = calculateSmsCostKopeks(analysis.pduCount, tariff.priceRuKopeks);
+          validCount += 1;
+          totalPdu += analysis.pduCount;
+          totalCostKopeks += rowCost;
+
+          previews.push({
+            seqNum: previews.length + 1,
             rowNum: cleaned.rowNum,
             phone: cleaned.normalizedPhone,
             direction: 'ru',
@@ -616,42 +779,20 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       skippedBox.hidden = true;
     }
 
-    // 5. 5-row preview table
-    if (!phoneAnalysis.hasBlockingIssues && previews.length > 0) {
+    // 5. Full preview table with infinite scroll (100 rows per batch)
+    resetPreviewCarrierLookup();
+    allPreviews = !phoneAnalysis.hasBlockingIssues ? previews : [];
+    renderedPreviewCount = 0;
+    previewTbody.innerHTML = '';
+    previewTableWrap.scrollTop = 0;
+
+    if (allPreviews.length > 0) {
       previewSection.hidden = false;
-      const pendingPhones: string[] = [];
-      previewTbody.innerHTML = previews
-        .map((row) => {
-          const cached = previewCarrierCache.get(row.phone);
-          let carrierHtml: string;
-          if (cached) {
-            carrierHtml = renderCarrierCell(cached.operator, cached.garTerritory, {
-              direction: 'ru',
-            });
-          } else {
-            pendingPhones.push(row.phone);
-            carrierHtml = renderCarrierCell(null, null, { loading: true });
-          }
-          return `
-            <tr>
-              <td class="tabular">${row.rowNum}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(row.phone))}</td>
-              <td class="fn-col-carrier" data-preview-carrier-phone="${escapeHtml(row.phone)}">${carrierHtml}</td>
-              <td style="white-space:pre-wrap;word-break:break-word">${escapeHtml(row.text)}</td>
-              <td class="tabular">${escapeHtml(row.encoding)} · ${row.pdu} PDU</td>
-              <td class="tabular" style="font-weight:600">${escapeHtml(formatKopeks(row.costKopeks))}</td>
-            </tr>
-          `;
-        })
-        .join('');
-      if (pendingPhones.length > 0) {
-        schedulePreviewCarrierLookup(pendingPhones);
-      } else {
-        cancelPreviewCarrierLookup();
-      }
+      appendNextPreviewBatch(150);
     } else {
       previewSection.hidden = true;
-      cancelPreviewCarrierLookup();
+      previewCounter.textContent = '';
+      previewFooter.hidden = true;
     }
 
     // 6. Blocking reason / balance check right above the launch button
@@ -996,7 +1137,9 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   return () => {
     activeCampaignPoller?.stop();
     campaignsPoller.stop();
-    cancelPreviewCarrierLookup();
+    previewObserver.disconnect();
+    previewTableWrap.removeEventListener('scroll', onPreviewScroll);
+    resetPreviewCarrierLookup();
     window.removeEventListener('fn:balance-updated', onBalanceEvent);
   };
 }

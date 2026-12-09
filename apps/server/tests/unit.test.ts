@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LiveRunexisClient } from '../src/integrations/runexis/live-client.js';
+import { getInsecureProductionConfigWarnings, loadConfig } from '../src/config.js';
+import { LiveRunexisClient, RunexisApiError } from '../src/integrations/runexis/live-client.js';
 import {
   DOCUMENTED_DLR_KEYS,
   extractUndocumentedFields,
@@ -16,7 +17,14 @@ import {
   verifyPassword,
 } from '../src/lib/crypto.js';
 import { sanitizeClientError } from '../src/lib/errors.js';
+import { SlidingWindowRateLimiter } from '../src/lib/rate-limit.js';
+import {
+  escapeCsvField,
+  exportOutgoingDetailsCsv,
+  formatDateRu,
+} from '../src/services/export.service.js';
 import { canSendSms } from '../src/services/numbers.service.js';
+import { isTransientSendError } from '../src/services/sms.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -303,5 +311,106 @@ describe('Numbers SMS capability predicate', () => {
     expect(canSendSms({ smsDomOut: false, smsIntOut: true })).toBe(true);
     expect(canSendSms({ smsDomOut: true, smsIntOut: true })).toBe(true);
     expect(canSendSms({ smsDomOut: false, smsIntOut: false })).toBe(false);
+  });
+});
+
+describe('CSV export formula injection & Europe/Moscow timezone', () => {
+  it('neutralizes CSV formula prefixes and preserves safe quoting', () => {
+    expect(escapeCsvField('=SUM(A1:A2)')).toBe("'=SUM(A1:A2)");
+    expect(escapeCsvField('+7 (999) 111-22-33')).toBe("'+7 (999) 111-22-33");
+    expect(escapeCsvField('-2+3')).toBe("'-2+3");
+    expect(escapeCsvField('@cmd|calc')).toBe("'@cmd|calc");
+    expect(escapeCsvField('=1+1;2')).toBe('"\'=1+1;2"');
+    expect(escapeCsvField('Обычный текст')).toBe('Обычный текст');
+  });
+
+  it('formats dates explicitly in Europe/Moscow timezone (UTC+3)', () => {
+    expect(formatDateRu('2026-06-15T12:34:56.000Z')).toBe('15.06.2026 15:34:56');
+    expect(formatDateRu('2026-12-09T22:10:05.000Z')).toBe('10.12.2026 01:10:05');
+  });
+
+  it('exports CSV with BOM, formula neutralization, and Moscow timestamps', () => {
+    const csv = exportOutgoingDetailsCsv([
+      {
+        createdAt: '2026-06-15T12:00:00.000Z',
+        campaignName: '=HYPERLINK("http://evil")',
+        senderNumber: '79391125968',
+        recipientNumber: '79991112233',
+        text: '@CMD("calc")',
+        pdu: 1,
+        status: 'delivered',
+        billingStatus: 'captured',
+        heldKopeks: 350,
+        chargedKopeks: 350,
+        errorMessage: null,
+      },
+    ]);
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).toContain('15.06.2026 15:00:00');
+    expect(csv).toContain('"\'=HYPERLINK(""http://evil"")"');
+    expect(csv).toContain("'+7 (939) 112-59-68");
+    expect(csv).toContain('"\'@CMD(""calc"")"');
+  });
+});
+
+describe('Transient send error classification', () => {
+  it('retries 5xx, 408, 429 and network/abort errors, but not permanent 4xx errors', () => {
+    expect(isTransientSendError(new RunexisApiError(500, 'Internal'))).toBe(true);
+    expect(isTransientSendError(new RunexisApiError(502, 'Bad Gateway'))).toBe(true);
+    expect(isTransientSendError(new RunexisApiError(503, 'Unavailable'))).toBe(true);
+    expect(isTransientSendError(new RunexisApiError(429, 'Too Many Requests'))).toBe(true);
+    expect(isTransientSendError(new RunexisApiError(408, 'Request Timeout'))).toBe(true);
+
+    const abortErr = new Error('The operation was aborted');
+    abortErr.name = 'AbortError';
+    expect(isTransientSendError(abortErr)).toBe(true);
+    expect(isTransientSendError(new TypeError('fetch failed'))).toBe(true);
+
+    expect(isTransientSendError(new RunexisApiError(400, 'Bad Request'))).toBe(false);
+    expect(isTransientSendError(new RunexisApiError(401, 'Unauthorized'))).toBe(false);
+    expect(isTransientSendError(new RunexisApiError(403, 'Forbidden'))).toBe(false);
+    expect(isTransientSendError(new RunexisApiError(422, 'Unprocessable'))).toBe(false);
+  });
+});
+
+describe('SlidingWindowRateLimiter & Production config warnings', () => {
+  it('enforces sliding window limit and expires old entries', () => {
+    const limiter = new SlidingWindowRateLimiter({ windowMs: 10_000, maxAttempts: 3 });
+    expect(limiter.consume('k1', 1000).allowed).toBe(true);
+    expect(limiter.consume('k1', 2000).allowed).toBe(true);
+    expect(limiter.consume('k1', 3000).allowed).toBe(true);
+    const blocked = limiter.consume('k1', 4000);
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.retryAfterSec).toBeGreaterThanOrEqual(7);
+
+    // After first attempt expires at 11_001
+    expect(limiter.consume('k1', 11_001).allowed).toBe(true);
+  });
+
+  it('warns only in production when default/dev secrets or insecure cookies are active', () => {
+    const devCfg = loadConfig({ NODE_ENV: 'development' });
+    expect(getInsecureProductionConfigWarnings(devCfg)).toHaveLength(0);
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const insecureProd = loadConfig({
+      NODE_ENV: 'production',
+      SESSION_SECRET: 'finenumbers-dev-session-secret-change-in-production',
+      APP_ENCRYPTION_KEY: 'finenumbers-dev-encryption-key-change-in-production',
+      ADMIN_PASSWORD: 'Admin12345!',
+      COOKIE_SECURE: 'false',
+    });
+    expect(getInsecureProductionConfigWarnings(insecureProd).length).toBeGreaterThanOrEqual(4);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+
+    const safeProd = loadConfig({
+      NODE_ENV: 'production',
+      SESSION_SECRET: 'a-very-strong-random-prod-session-secret-99887766',
+      APP_ENCRYPTION_KEY: 'a-very-strong-random-prod-encryption-key-11223344',
+      ADMIN_PASSWORD: 'StrongProdAdminPassword!2026',
+      WEBHOOK_SECRET: 'random-prod-webhook-secret-55667788',
+      COOKIE_SECURE: 'true',
+    });
+    expect(getInsecureProductionConfigWarnings(safeProd)).toHaveLength(0);
   });
 });

@@ -34,6 +34,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-finenumbers}:${POSTGRES_PASSWORD:-finenumbers}@postgres:5432/${POSTGRES_DB:-finenumbers_sms}
       SESSION_SECRET: ${SESSION_SECRET:-finenumbers-dev-session-secret-change-in-production}
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-finenumbers-dev-encryption-key-change-in-production}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@finenumbers.com}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Admin12345!}
       RUNEXIS_BASE_URL: ${RUNEXIS_BASE_URL:-https://didapi.runexis.ru}

@@ -26,6 +26,7 @@ import {
 } from '../src/db/schema.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { ProviderRegistry } from '../src/integrations/runexis/factory.js';
+import { RunexisApiError } from '../src/integrations/runexis/live-client.js';
 import type {
   ProviderAccountInfo,
   ProviderNumberRecord,
@@ -39,6 +40,7 @@ import type {
   SmsProviderClient,
 } from '../src/integrations/runexis/types.js';
 import { hashPassword } from '../src/lib/crypto.js';
+import { resetAllLoginRateLimits } from '../src/lib/rate-limit.js';
 import { adjustHold, captureHold, releaseHold } from '../src/services/billing.service.js';
 import {
   listAdminNumbers,
@@ -46,9 +48,12 @@ import {
   syncNumbersFromProvider,
 } from '../src/services/numbers.service.js';
 import {
+  cleanupExpiredSessionsAndOldWebhooks,
   clearUploadStore,
   dispatchOutgoingMessage,
   expireStaleHolds,
+  launchCampaign,
+  parseXlsxUpload,
   sendSingleSms,
   syncStatisticsFromProvider,
 } from '../src/services/sms.service.js';
@@ -129,7 +134,14 @@ class FakeSmsProviderClient implements SmsProviderClient {
     };
   }
 
+  public readonly statCalls: ProviderSmsStatQuery[] = [];
+  public sendSmsImpl: ((input: ProviderSendSmsInput) => Promise<ProviderSendSmsResult>) | null =
+    null;
+
   public async sendSms(input: ProviderSendSmsInput): Promise<ProviderSendSmsResult> {
+    if (this.sendSmsImpl) {
+      return this.sendSmsImpl(input);
+    }
     const id = crypto.randomUUID();
     const pdu = Math.max(1, analyzeSmsText(input.text).pduCount);
     this.records.set(id, {
@@ -147,6 +159,7 @@ class FakeSmsProviderClient implements SmsProviderClient {
   }
 
   public async getSmsStatistic(query: ProviderSmsStatQuery): Promise<ProviderSmsStatResponse> {
+    this.statCalls.push(query);
     let items = Array.from(this.records.values());
     if (typeof query.incoming === 'boolean') {
       items = items.filter((r) => r.incoming === query.incoming);
@@ -158,6 +171,10 @@ class FakeSmsProviderClient implements SmsProviderClient {
       data: items.slice(start, start + limit),
       meta: { total: items.length, page, limit },
     };
+  }
+
+  public putStatRecord(item: ProviderSmsStatItem): void {
+    this.records.set(item.smsId, item);
   }
 
   public async getSmsSettings(): Promise<ProviderSmsSettings> {
@@ -251,6 +268,7 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
 
   beforeEach(async () => {
     clearUploadStore();
+    resetAllLoginRateLimits();
 
     // Guard: ensure search_path is strictly our isolated test schema before truncating
     const { rows } = await pool.query<{ current_schema: string }>('SELECT current_schema()');
@@ -1943,5 +1961,537 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(await db.select().from(balanceTransactions).where(eq(balanceTransactions.clientId, clientBId))).toHaveLength(3); // topup + hold + capture
     expect(await db.select().from(providerWebhookLogs)).toHaveLength(2); // Client B's DLR + inbound only
     expect(await db.select().from(smsProcedureEvents)).toHaveLength(4); // Client B: queued + send_response + dlr_webhook + inbound_webhook
+  });
+
+  it('11. Export >200 rows (up to 10,000), CSV formula injection neutralization, and inclusive `to` date filters', async () => {
+    const { client } = await seedTestClientFixture(500000);
+    const clientAuth = await loginAsClient('alpha@test.local', 'ClientPass123!');
+
+    const dayIn = new Date('2026-06-15T14:30:00.000Z');
+    const dayAfter = new Date('2026-06-16T08:00:00.000Z');
+    const expiresAt = new Date('2026-06-18T00:00:00.000Z');
+
+    const rowsToInsert = Array.from({ length: 250 }, (_, idx) => ({
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: `7999000${String(idx).padStart(4, '0')}`,
+      text: idx === 0 ? '=SUM(A1:A2)' : `Тест сообщение #${idx}`,
+      direction: 'ru' as const,
+      estimatedPdu: 1,
+      actualPdu: 1,
+      pricePerPduKopeks: 350,
+      heldKopeks: 350,
+      chargedKopeks: 350,
+      status: 'delivered' as const,
+      billingStatus: 'captured' as const,
+      expiresAt,
+      createdAt: dayIn,
+    }));
+    rowsToInsert.push({
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79998887766',
+      text: 'На следующий день',
+      direction: 'ru',
+      estimatedPdu: 1,
+      actualPdu: 1,
+      pricePerPduKopeks: 350,
+      heldKopeks: 350,
+      chargedKopeks: 350,
+      status: 'delivered',
+      billingStatus: 'captured',
+      expiresAt,
+      createdAt: dayAfter,
+    });
+    await db.insert(outgoingMessages).values(rowsToInsert);
+
+    await db.insert(incomingMessages).values([
+      {
+        clientId: client.id,
+        providerMessageId: 'in-day-1',
+        senderNumber: '79991112233',
+        receiverNumber: '79391125968',
+        text: 'Входящее 15 июня',
+        pdu: 1,
+        receivedAt: new Date('2026-06-15T18:45:00.000Z'),
+      },
+      {
+        clientId: client.id,
+        providerMessageId: 'in-day-2',
+        senderNumber: '79991112233',
+        receiverNumber: '79391125968',
+        text: 'Входящее 16 июня',
+        pdu: 1,
+        receivedAt: dayAfter,
+      },
+    ]);
+
+    // Inclusive `to=2026-06-15` includes all 250 outgoing rows from 14:30Z, excludes 2026-06-16; page limit stays capped at 200
+    const outRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/outgoing?from=2026-06-15&to=2026-06-15&limit=500',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(outRes.statusCode).toBe(200);
+    const outBody = outRes.json();
+    expect(outBody.total).toBe(250);
+    expect(outBody.items).toHaveLength(200);
+
+    // Inclusive `to=2026-06-15` for incoming messages
+    const inRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/incoming?from=2026-06-15&to=2026-06-15',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(inRes.statusCode).toBe(200);
+    expect(inRes.json().total).toBe(1);
+
+    // Export CSV returns ALL 250 rows (>200), neutralizes CSV formula, formats Moscow time (14:30Z -> 17:30 MSK)
+    const csvRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/details/export?format=csv&from=2026-06-15&to=2026-06-15',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(csvRes.statusCode).toBe(200);
+    const csvLines = csvRes.body.replace(/^\uFEFF/, '').split('\r\n');
+    expect(csvLines).toHaveLength(251); // 1 header + 250 rows
+    expect(csvRes.body).toContain("'=SUM(A1:A2)");
+    expect(csvRes.body).toContain('15.06.2026 17:30:00');
+  });
+
+  it('12. Atomic client creation rollback on conflicting number, tariff allowIntl validation, and settings webhook hints', async () => {
+    const { tariff } = await seedTestClientFixture(10000);
+    const adminAuth = await loginAsAdmin();
+
+    // Creating a second client with number 79391125968 (already assigned to Client A) must roll back completely
+    const conflictCreate = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/clients',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: {
+        companyName: 'ООО «Откат»',
+        contactName: 'Пётр',
+        tariffId: tariff.id,
+        email: 'rollback@test.local',
+        password: 'Password123!',
+        numbers: ['79391125968'],
+        initialBalanceKopeks: 50000,
+      },
+    });
+    expect(conflictCreate.statusCode).toBe(409);
+
+    // Verify no orphan client, user, or balance transaction remained
+    const allClients = await db.select().from(clients);
+    expect(allClients).toHaveLength(1);
+    const orphanUsers = await db
+      .select()
+      .from(clientUsers)
+      .where(eq(clientUsers.email, 'rollback@test.local'));
+    expect(orphanUsers).toHaveLength(0);
+    const allTx = await db.select().from(balanceTransactions);
+    expect(allTx).toHaveLength(0);
+
+    // Tariff validation: allowIntl=true without priceIntlKopeks rejected on POST and PATCH
+    const badPostTariff = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/tariffs',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: {
+        name: 'Невалидный Межд',
+        priceRuKopeks: 300,
+        allowIntl: true,
+        priceIntlKopeks: null,
+      },
+    });
+    expect(badPostTariff.statusCode).toBe(400);
+
+    const ruOnlyTariffRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/tariffs',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: {
+        name: 'Только РФ',
+        priceRuKopeks: 300,
+        allowIntl: false,
+      },
+    });
+    expect(ruOnlyTariffRes.statusCode).toBe(201);
+    const ruTariffId = ruOnlyTariffRes.json().id;
+
+    const badPatchTariff = await instance!.app.inject({
+      method: 'PATCH',
+      url: `/api/admin/tariffs/${ruTariffId}`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: { allowIntl: true },
+    });
+    expect(badPatchTariff.statusCode).toBe(400);
+
+    const goodPatchTariff = await instance!.app.inject({
+      method: 'PATCH',
+      url: `/api/admin/tariffs/${ruTariffId}`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: { allowIntl: true, priceIntlKopeks: 1450 },
+    });
+    expect(goodPatchTariff.statusCode).toBe(200);
+    expect(goodPatchTariff.json().priceIntlKopeks).toBe(1450);
+
+    // PUT /api/admin/settings omits runexisCurrentDlrUrl/HookUrl instead of overwriting with null
+    const putSettingsRes = await instance!.app.inject({
+      method: 'PUT',
+      url: '/api/admin/settings',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: { dlrTtlHours: 36 },
+    });
+    expect(putSettingsRes.statusCode).toBe(200);
+    const putBody = putSettingsRes.json();
+    expect(putBody.dlrTtlHours).toBe(36);
+    expect('runexisCurrentDlrUrl' in putBody).toBe(false);
+    expect('runexisCurrentHookUrl' in putBody).toBe(false);
+  });
+
+  it('13. Retry behavior in dispatchOutgoingMessage: 5xx requeues when allowRetry=true, releases on final attempt and immediately on 4xx', async () => {
+    const { client } = await seedTestClientFixture(10000);
+
+    // 1) Transient 503 -> retries twice, then succeeds on 3rd attempt
+    let attempts = 0;
+    fakeProvider.sendSmsImpl = async () => {
+      attempts += 1;
+      if (attempts < 3) {
+        throw new RunexisApiError(503, 'Temporary gateway overload');
+      }
+      return { id: 'retry-success-id', pdu: 1 };
+    };
+
+    const s1 = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '+7 (999) 111-22-33',
+      text: 'Retry test',
+    });
+
+    // Attempt 1 (retryable)
+    await expect(
+      dispatchOutgoingMessage(db, s1.message.id, registry, { allowRetry: true }),
+    ).rejects.toThrow('Temporary gateway overload');
+
+    let [msg1] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, s1.message.id));
+    expect(msg1.status).toBe('queued');
+    expect(msg1.billingStatus).toBe('held');
+
+    // Attempt 2 (retryable)
+    await expect(
+      dispatchOutgoingMessage(db, s1.message.id, registry, { allowRetry: true }),
+    ).rejects.toThrow('Temporary gateway overload');
+
+    // Attempt 3 (succeeds)
+    const res3 = await dispatchOutgoingMessage(db, s1.message.id, registry, { allowRetry: false });
+    expect(res3).toEqual({ status: 'sent', providerMessageId: 'retry-success-id' });
+    [msg1] = await db.select().from(outgoingMessages).where(eq(outgoingMessages.id, s1.message.id));
+    expect(msg1.status).toBe('sent');
+    expect(msg1.billingStatus).toBe('held');
+
+    // 2) Transient 503 on final attempt (allowRetry=false) -> releases hold cleanly
+    fakeProvider.sendSmsImpl = async () => {
+      throw new RunexisApiError(503, 'Still down');
+    };
+    const s2 = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '+7 (999) 222-33-44',
+      text: 'Final attempt fail',
+    });
+    const resFinal = await dispatchOutgoingMessage(db, s2.message.id, registry, {
+      allowRetry: false,
+    });
+    expect(resFinal.status).toBe('failed');
+    const [msg2] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, s2.message.id));
+    expect(msg2.status).toBe('failed');
+    expect(msg2.billingStatus).toBe('released');
+
+    // 3) Permanent 400 error -> releases immediately WITHOUT throwing even when allowRetry=true
+    fakeProvider.sendSmsImpl = async () => {
+      throw new RunexisApiError(400, 'Invalid destination number');
+    };
+    const s3 = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '+7 (999) 333-44-55',
+      text: 'Permanent 4xx fail',
+    });
+    const res4xx = await dispatchOutgoingMessage(db, s3.message.id, registry, { allowRetry: true });
+    expect(res4xx.status).toBe('failed');
+    const [msg3] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, s3.message.id));
+    expect(msg3.status).toBe('failed');
+    expect(msg3.billingStatus).toBe('released');
+
+    // Only s1 hold (350 kopeks) remains held
+    const [clientAfter] = await db.select().from(clients).where(eq(clients.id, client.id));
+    expect(Number(clientAfter.heldKopeks)).toBe(350);
+  });
+
+  it('14. Batch campaign insert (>500 rows) and single-query GROUP BY progress in GET /api/client/campaigns', async () => {
+    const { client } = await seedTestClientFixture(500000);
+    const clientAuth = await loginAsClient('alpha@test.local', 'ClientPass123!');
+
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Sheet1');
+    ws.addRow(['phone', 'code']);
+    for (let i = 0; i < 550; i += 1) {
+      ws.addRow([`7999100${String(i).padStart(4, '0')}`, String(1000 + i)]);
+    }
+    const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+
+    const parsed = await parseXlsxUpload(db, {
+      clientId: client.id,
+      filename: 'batch550.xlsx',
+      buffer: xlsxBuf,
+    });
+    expect(parsed.totalRows).toBe(550);
+    expect(parsed.maxSmsPdu).toBe(10);
+
+    const enqueuedIds: string[] = [];
+    const launched = await launchCampaign(db, {
+      clientId: client.id,
+      uploadId: parsed.uploadId,
+      name: 'Батч 550',
+      senderNumber: '79391125968',
+      phoneColumn: 'phone',
+      templateText: 'Код: {{code}}',
+      enqueueSendBatch: async (ids) => {
+        enqueuedIds.push(...ids);
+      },
+    });
+
+    expect(launched.queuedCount).toBe(550);
+    expect(enqueuedIds).toHaveLength(550);
+    expect(launched.balance.heldKopeks).toBe(550 * 350);
+
+    const dbMsgs = await db
+      .select({ id: outgoingMessages.id })
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.campaignId, launched.campaign.id));
+    expect(dbMsgs).toHaveLength(550);
+
+    const dbTx = await db
+      .select()
+      .from(balanceTransactions)
+      .where(eq(balanceTransactions.clientId, client.id));
+    expect(dbTx).toHaveLength(550);
+    const maxHeldAfter = Math.max(...dbTx.map((t) => Number(t.heldAfterKopeks)));
+    expect(maxHeldAfter).toBe(550 * 350);
+
+    // Mark 2 messages delivered and 1 failed, verify GET /api/client/campaigns aggregates accurately
+    await captureHold(db, { outgoingMessageId: enqueuedIds[0] });
+    await captureHold(db, { outgoingMessageId: enqueuedIds[1] });
+    await releaseHold(db, { outgoingMessageId: enqueuedIds[2], nextStatus: 'failed' });
+
+    const listRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/campaigns?page=1&limit=10',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(listRes.statusCode).toBe(200);
+    const camps = listRes.json().items;
+    expect(camps).toHaveLength(1);
+    expect(camps[0]).toMatchObject({
+      id: launched.campaign.id,
+      validRows: 550,
+      queuedCount: 547,
+      deliveredCount: 2,
+      failedCount: 1,
+    });
+  });
+
+  it('15. Optimized syncStatisticsFromProvider, indexed provider_message_ids webhook lookup, and expired cleanup', async () => {
+    const { client } = await seedTestClientFixture(50000);
+    const adminAuth = await loginAsAdmin();
+
+    // With ZERO open held outgoing messages, syncStatisticsFromProvider only polls incoming=true
+    fakeProvider.statCalls.length = 0;
+    await syncStatisticsFromProvider(db, registry);
+    expect(fakeProvider.statCalls.length).toBe(1);
+    expect(fakeProvider.statCalls[0]?.incoming).toBe(true);
+
+    // Send 2 SMS: finalize msg1 via webhook, keep msg2 open held
+    const s1 = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '+7 (999) 444-11-11',
+      text: 'Already delivered',
+    });
+    const d1 = await dispatchOutgoingMessage(db, s1.message.id, registry);
+
+    const s2 = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '+7 (999) 444-22-22',
+      text: 'Waiting poll',
+    });
+    const d2 = await dispatchOutgoingMessage(db, s2.message.id, registry);
+
+    const [settingsRow] = await db.select().from(systemSettings).where(eq(systemSettings.id, 1));
+    const hookRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      payload: {
+        id: d1.providerMessageId,
+        jmx_id: d1.providerMessageId,
+        message_status: 2,
+        donedate: '2026-06-15T15:00:00+03:00',
+      },
+    });
+    expect(hookRes.statusCode).toBe(200);
+
+    // Verify provider_message_ids array was populated on provider_webhook_logs
+    const [whLog] = await db.select().from(providerWebhookLogs);
+    expect(whLog.providerMessageIds).toContain(d1.providerMessageId);
+
+    // Verify /api/admin/details/outgoing/:id resolves related webhook via GIN index
+    const detailRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/outgoing/${s1.message.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(detailRes.statusCode).toBe(200);
+    expect(detailRes.json().relatedWebhooks).toHaveLength(1);
+
+    // Put both messages as delivered in provider stats; syncStatisticsFromProvider must ONLY process msg2 (open held)
+    fakeProvider.putStatRecord({
+      smsId: d1.providerMessageId!,
+      date: '2026-06-15 12:00:00',
+      senderNumber: '79391125968',
+      receiverNumber: '79994441111',
+      message: 'Already delivered',
+      incoming: false,
+      pdu: 1,
+      sent: true,
+      delivered: true,
+    });
+    fakeProvider.putStatRecord({
+      smsId: d2.providerMessageId!,
+      date: '2026-06-15 12:01:00',
+      senderNumber: '79391125968',
+      receiverNumber: '79994442222',
+      message: 'Waiting poll',
+      incoming: false,
+      pdu: 1,
+      sent: true,
+      delivered: true,
+    });
+
+    const eventsBeforeMsg1 = await db
+      .select()
+      .from(smsProcedureEvents)
+      .where(eq(smsProcedureEvents.outgoingMessageId, s1.message.id));
+
+    fakeProvider.statCalls.length = 0;
+    const syncRes = await syncStatisticsFromProvider(db, registry);
+    expect(syncRes.captured).toBe(1);
+    expect(fakeProvider.statCalls.some((c) => c.incoming === false)).toBe(true);
+
+    // Msg1 was already finalized so zero extra procedure events were written for it
+    const eventsAfterMsg1 = await db
+      .select()
+      .from(smsProcedureEvents)
+      .where(eq(smsProcedureEvents.outgoingMessageId, s1.message.id));
+    expect(eventsAfterMsg1).toHaveLength(eventsBeforeMsg1.length);
+
+    // Cleanup of expired sessions and >30-day webhook logs
+    await db.insert(sessions).values({
+      id: 'expired-session-hash',
+      actorType: 'client',
+      actorId: 999,
+      csrfToken: 'csrf',
+      expiresAt: new Date(Date.now() - 60_000),
+    });
+    await db.insert(providerWebhookLogs).values({
+      hookType: 'delivery',
+      method: 'POST',
+      path: '/api/hooks/delivery/old',
+      rawBody: '{}',
+      providerMessageIds: [],
+      processed: true,
+      receivedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000),
+    });
+
+    const cleanupRes = await cleanupExpiredSessionsAndOldWebhooks(db, 30);
+    expect(cleanupRes.deletedSessions).toBe(1);
+    expect(cleanupRes.deletedWebhookLogs).toBe(1);
+
+    // Recent webhook log & active admin session remain intact
+    expect(await db.select().from(providerWebhookLogs)).toHaveLength(1);
+    expect(await db.select().from(sessions)).toHaveLength(1);
+  });
+
+  it('16. Login rate-limiting (429) on client & admin login and baseline security headers', async () => {
+    await seedTestClientFixture(10000);
+
+    // Baseline security headers present on API responses
+    const healthRes = await instance!.app.inject({ method: 'GET', url: '/health' });
+    expect(healthRes.statusCode).toBe(200);
+    expect(healthRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(healthRes.headers['x-frame-options']).toBe('DENY');
+    expect(healthRes.headers['referrer-policy']).toBe('same-origin');
+
+    // Client login rate limit: 10 failed attempts -> 401, 11th -> 429 with Retry-After
+    for (let i = 0; i < 10; i += 1) {
+      const r = await instance!.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { email: 'alpha@test.local', password: 'WrongPassword!' },
+      });
+      expect(r.statusCode).toBe(401);
+    }
+    const blockedClient = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email: 'alpha@test.local', password: 'ClientPass123!' },
+    });
+    expect(blockedClient.statusCode).toBe(429);
+    expect(blockedClient.headers['retry-after']).toBeDefined();
+
+    // Admin login rate limit: independent scope, 10 failed -> 401, 11th -> 429
+    for (let i = 0; i < 10; i += 1) {
+      const r = await instance!.app.inject({
+        method: 'POST',
+        url: '/api/admin/auth/login',
+        payload: { email: 'admin@finenumbers.com', password: 'WrongPassword!' },
+      });
+      expect(r.statusCode).toBe(401);
+    }
+    const blockedAdmin = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/auth/login',
+      payload: { email: 'admin@finenumbers.com', password: 'Admin12345!' },
+    });
+    expect(blockedAdmin.statusCode).toBe(429);
+    expect(blockedAdmin.headers['retry-after']).toBeDefined();
   });
 });

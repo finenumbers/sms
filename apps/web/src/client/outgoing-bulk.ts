@@ -23,7 +23,13 @@ import type { ClientAppContext } from './main';
 interface SkippedRowInfo {
   rowNum: number;
   phoneRaw: string;
-  reason: 'invalid_phone' | 'duplicate' | 'missing_var' | 'intl_disallowed' | 'empty_text';
+  reason:
+    | 'invalid_phone'
+    | 'duplicate'
+    | 'missing_var'
+    | 'direction_disallowed'
+    | 'empty_text'
+    | 'pdu_limit_exceeded';
   detail: string;
 }
 
@@ -307,6 +313,9 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     const previews: PreviewRowInfo[] = [];
 
     const tariff = me.client.tariff;
+    const selectedSender = numbers.find((n) => n.phoneNumber === senderSelect.value) ?? null;
+    const maxSmsPdu = parsedFile.maxSmsPdu ?? 10;
+    const hasTemplate = templateText.trim().length > 0;
 
     parsedFile.rows.forEach((row, idx) => {
       const rowNum = idx + 2; // 1-based header + data row
@@ -323,16 +332,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         return;
       }
 
-      if (norm.direction === 'intl' && (!tariff.allowIntl || tariff.priceIntlKopeks == null)) {
-        skipped.push({
-          rowNum,
-          phoneRaw,
-          reason: 'intl_disallowed',
-          detail: 'Международное направление недоступно по тарифу',
-        });
-        return;
-      }
-
       if (seenPhones.has(norm.normalized)) {
         skipped.push({
           rowNum,
@@ -342,9 +341,40 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         });
         return;
       }
-      seenPhones.add(norm.normalized);
 
-      if (!templateText.trim()) {
+      if (selectedSender) {
+        if (norm.direction === 'ru' && !selectedSender.smsDomOut) {
+          skipped.push({
+            rowNum,
+            phoneRaw: formatPhoneDisplay(norm.normalized),
+            reason: 'direction_disallowed',
+            detail: 'На выбранном номере не подключена отправка SMS по РФ',
+          });
+          return;
+        }
+        if (norm.direction === 'intl' && !selectedSender.smsIntOut) {
+          skipped.push({
+            rowNum,
+            phoneRaw: formatPhoneDisplay(norm.normalized),
+            reason: 'direction_disallowed',
+            detail: 'На выбранном номере не подключена международная отправка SMS',
+          });
+          return;
+        }
+      }
+
+      if (norm.direction === 'intl' && (!tariff.allowIntl || tariff.priceIntlKopeks == null)) {
+        skipped.push({
+          rowNum,
+          phoneRaw: formatPhoneDisplay(norm.normalized),
+          reason: 'direction_disallowed',
+          detail: 'Международное направление недоступно по тарифу',
+        });
+        return;
+      }
+
+      if (!hasTemplate) {
+        seenPhones.add(norm.normalized);
         return;
       }
 
@@ -359,8 +389,8 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         return;
       }
 
-      const finalText = rendered.text.trim();
-      if (!finalText) {
+      const analysis = analyzeSmsText(rendered.text);
+      if (analysis.pduCount < 1) {
         skipped.push({
           rowNum,
           phoneRaw: formatPhoneDisplay(norm.normalized),
@@ -370,7 +400,18 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         return;
       }
 
-      const analysis = analyzeSmsText(finalText);
+      if (analysis.pduCount > maxSmsPdu) {
+        skipped.push({
+          rowNum,
+          phoneRaw: formatPhoneDisplay(norm.normalized),
+          reason: 'pdu_limit_exceeded',
+          detail: `Превышен лимит сегментов (${analysis.pduCount} PDU, максимум ${maxSmsPdu})`,
+        });
+        return;
+      }
+
+      seenPhones.add(norm.normalized);
+
       const pricePerPdu =
         norm.direction === 'intl' && tariff.priceIntlKopeks != null
           ? tariff.priceIntlKopeks
@@ -385,7 +426,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         previews.push({
           rowNum,
           phone: norm.normalized,
-          text: finalText,
+          text: rendered.text,
           encoding: analysis.encoding,
           pdu: analysis.pduCount,
           costKopeks: rowCost,
@@ -393,7 +434,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       }
     });
 
-    const hasTemplate = templateText.trim().length > 0;
     kpiTotal.textContent = String(parsedFile.totalRows);
     kpiValid.textContent = hasTemplate ? String(validCount) : '0';
     kpiSkipped.textContent = String(skipped.length);
@@ -407,15 +447,17 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         invalid_phone: skipped.filter((s) => s.reason === 'invalid_phone').length,
         duplicate: skipped.filter((s) => s.reason === 'duplicate').length,
         missing_var: skipped.filter((s) => s.reason === 'missing_var').length,
-        intl_disallowed: skipped.filter((s) => s.reason === 'intl_disallowed').length,
+        direction_disallowed: skipped.filter((s) => s.reason === 'direction_disallowed').length,
         empty_text: skipped.filter((s) => s.reason === 'empty_text').length,
+        pdu_limit_exceeded: skipped.filter((s) => s.reason === 'pdu_limit_exceeded').length,
       };
       const parts: string[] = [];
       if (byReason.invalid_phone) parts.push(`невалидный номер: ${byReason.invalid_phone}`);
       if (byReason.duplicate) parts.push(`дубликаты: ${byReason.duplicate}`);
       if (byReason.missing_var) parts.push(`пустая переменная: ${byReason.missing_var}`);
-      if (byReason.intl_disallowed) parts.push(`межд. запрещён: ${byReason.intl_disallowed}`);
+      if (byReason.direction_disallowed) parts.push(`направление недоступно: ${byReason.direction_disallowed}`);
       if (byReason.empty_text) parts.push(`пустой текст: ${byReason.empty_text}`);
+      if (byReason.pdu_limit_exceeded) parts.push(`превышен лимит PDU: ${byReason.pdu_limit_exceeded}`);
 
       skippedSummary.textContent = `Пропущено строк: ${skipped.length} (${parts.join(', ')})`;
 
@@ -553,14 +595,18 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   senderSelect.addEventListener('change', recalculateAllRows);
   templateTextarea.addEventListener('input', recalculateAllRows);
 
-  resetBtn.addEventListener('click', () => {
+  const resetUploadEditor = () => {
     parsedFile = null;
     editor.hidden = true;
+    nameInput.value = '';
     templateTextarea.value = '';
     dropzoneTitle.textContent = 'Перетащите .xlsx файл сюда или нажмите для выбора';
-    dropzoneSub.textContent = 'Первая строка файла используется как заголовки колонок (например: phone, name, code)';
+    dropzoneSub.textContent =
+      'Первая строка файла используется как заголовки колонок (например: phone, name, code)';
     recalculateAllRows();
-  });
+  };
+
+  resetBtn.addEventListener('click', resetUploadEditor);
 
   const renderProgress = (camp: ClientCampaignDto) => {
     progressCard.hidden = false;
@@ -718,6 +764,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
       const camp = (res as { campaign?: ClientCampaignDto }).campaign ?? (res as unknown as ClientCampaignDto);
       activeCampaignId = camp.id;
+      resetUploadEditor();
       renderProgress(camp);
       showToast(`Рассылка «${camp.name}» запущена (${camp.validRows} получателей)`, 'success');
 

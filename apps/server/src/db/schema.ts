@@ -305,6 +305,10 @@ export const providerWebhookLogs = pgTable(
     headers: jsonb('headers').$type<Record<string, unknown>>(),
     rawBody: text('raw_body').notNull().default(''),
     parsedPayload: jsonb('parsed_payload').$type<unknown>(),
+    providerMessageIds: text('provider_message_ids')
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
     processed: boolean('processed').notNull().default(false),
     processNote: text('process_note'),
     receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),

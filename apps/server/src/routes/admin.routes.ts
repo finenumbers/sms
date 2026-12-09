@@ -44,6 +44,7 @@ import {
 import {
   listAdminNumbers,
   setClientNumbers,
+  setClientNumbersInTx,
   syncNumbersFromProvider,
 } from '../services/numbers.service.js';
 import {
@@ -300,12 +301,12 @@ export function registerAdminRoutes(
           });
         }
 
+        if (data.numbers && data.numbers.length > 0) {
+          await setClientNumbersInTx(tx, createdClient.id, data.numbers);
+        }
+
         return createdClient.id;
       });
-
-      if (data.numbers && data.numbers.length > 0) {
-        await setClientNumbers(db, clientId, data.numbers);
-      }
 
       const [dto] = await buildAdminClientList(db, clientId);
       reply.code(201).send(dto);
@@ -509,12 +510,23 @@ export function registerAdminRoutes(
         throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные тарифа');
       }
 
+      if (
+        parsed.data.allowIntl &&
+        (parsed.data.priceIntlKopeks === null ||
+          parsed.data.priceIntlKopeks === undefined ||
+          parsed.data.priceIntlKopeks < 0)
+      ) {
+        throw badRequest(
+          'Для тарифа с международными SMS необходимо указать неотрицательную цену за 1 PDU',
+        );
+      }
+
       const [created] = await db
         .insert(tariffs)
         .values({
           name: parsed.data.name,
           priceRuKopeks: parsed.data.priceRuKopeks,
-          priceIntlKopeks: parsed.data.allowIntl ? (parsed.data.priceIntlKopeks ?? null) : null,
+          priceIntlKopeks: parsed.data.allowIntl ? parsed.data.priceIntlKopeks! : null,
           allowIntl: parsed.data.allowIntl,
           isActive: parsed.data.isActive,
         })
@@ -543,10 +555,24 @@ export function registerAdminRoutes(
       const [existing] = await db.select().from(tariffs).where(eq(tariffs.id, id)).limit(1);
       if (!existing) throw notFound('Тариф не найден');
 
+      const nextAllowIntl = parsed.data.allowIntl ?? existing.allowIntl;
+      const nextPriceIntl =
+        parsed.data.priceIntlKopeks !== undefined
+          ? parsed.data.priceIntlKopeks
+          : existing.priceIntlKopeks;
+
+      if (nextAllowIntl && (nextPriceIntl === null || nextPriceIntl === undefined || nextPriceIntl < 0)) {
+        throw badRequest(
+          'Для тарифа с международными SMS необходимо указать неотрицательную цену за 1 PDU',
+        );
+      }
+
       const [updated] = await db
         .update(tariffs)
         .set({
           ...parsed.data,
+          allowIntl: nextAllowIntl,
+          priceIntlKopeks: nextAllowIntl ? nextPriceIntl : null,
           updatedAt: new Date(),
         })
         .where(eq(tariffs.id, id))

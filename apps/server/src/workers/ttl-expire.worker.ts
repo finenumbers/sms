@@ -1,6 +1,9 @@
 import PgBoss from 'pg-boss';
 import type { Database } from '../db/client.js';
-import { expireStaleHolds } from '../services/sms.service.js';
+import {
+  cleanupExpiredSessionsAndOldWebhooks,
+  expireStaleHolds,
+} from '../services/sms.service.js';
 
 export const TTL_EXPIRE_QUEUE = 'billing.ttl-expire';
 
@@ -14,5 +17,6 @@ export async function registerTtlExpireWorker(boss: PgBoss, db: Database): Promi
 
   await boss.work(TTL_EXPIRE_QUEUE, { batchSize: 1, pollingIntervalSeconds: 5 }, async () => {
     await expireStaleHolds(db);
+    await cleanupExpiredSessionsAndOldWebhooks(db);
   });
 }

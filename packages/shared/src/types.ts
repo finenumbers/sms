@@ -131,6 +131,7 @@ export interface ParsedXlsxResponse {
   detectedPhoneColumn: string;
   totalRows: number;
   rows: Record<string, string>[];
+  maxSmsPdu?: number;
 }
 
 export interface LaunchCampaignRequest {

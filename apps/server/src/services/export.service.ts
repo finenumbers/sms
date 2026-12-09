@@ -34,13 +34,24 @@ function formatRubPlain(kopeks: number): string {
   return (kopeks / 100).toFixed(2).replace('.', ',');
 }
 
-function formatDateRu(iso: string): string {
+const MOSCOW_DATE_FORMATTER = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Europe/Moscow',
+  day: '2-digit',
+  month: '2-digit',
+  year: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+export function formatDateRu(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(
-    d.getHours(),
-  )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const parts = MOSCOW_DATE_FORMATTER.formatToParts(d);
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value ?? '00';
+  return `${get('day')}.${get('month')}.${get('year')} ${get('hour')}:${get('minute')}:${get('second')}`;
 }
 
 export async function generateCampaignTemplateXlsx(): Promise<Buffer> {
@@ -111,9 +122,10 @@ export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Prom
   return Buffer.from(raw);
 }
 
-function escapeCsvField(value: string): string {
-  const needsQuotes = /[;"\r\n]/.test(value);
-  const escaped = value.replace(/"/g, '""');
+export function escapeCsvField(value: string): string {
+  const sanitized = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  const needsQuotes = /[;"\r\n]/.test(sanitized);
+  const escaped = sanitized.replace(/"/g, '""');
   return needsQuotes ? `"${escaped}"` : escaped;
 }
 

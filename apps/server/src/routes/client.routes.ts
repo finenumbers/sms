@@ -25,6 +25,7 @@ import {
 import {
   getClientCampaignWithProgress,
   launchCampaign,
+  mapCampaignsWithProgress,
   parseXlsxUpload,
   queryClientIncoming,
   queryClientOutgoing,
@@ -187,9 +188,7 @@ export function registerClientRoutes(
           .limit(limit)
           .offset(offset);
 
-        const items = await Promise.all(
-          rows.map((r) => getClientCampaignWithProgress(db, ctx.client.id, r.id)),
-        );
+        const items = await mapCampaignsWithProgress(db, rows);
 
         return {
           items,
@@ -277,6 +276,7 @@ export function registerClientRoutes(
         campaignId: q.campaignId,
         page: 1,
         limit: 10000,
+        maxLimit: 10000,
       });
 
       const exportRows = data.items.map((item) => ({

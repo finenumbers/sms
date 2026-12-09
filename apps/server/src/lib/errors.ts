@@ -32,6 +32,18 @@ export function conflict(message: string, code = 'CONFLICT', details?: unknown):
   return new AppError(409, code, message, details);
 }
 
+export function tooManyRequests(
+  message = 'Слишком много запросов. Попробуйте позже.',
+  retryAfterSec?: number,
+): AppError {
+  return new AppError(
+    429,
+    'TOO_MANY_REQUESTS',
+    message,
+    retryAfterSec !== undefined ? { retryAfterSec } : undefined,
+  );
+}
+
 /**
  * Sanitizes any upstream/provider error before exposing to client portal.
  * Guarantees zero mention of upstream provider names or internal details.

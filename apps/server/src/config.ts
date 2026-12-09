@@ -50,11 +50,52 @@ const envSchema = z.object({
 
 export type AppConfig = z.infer<typeof envSchema>;
 
+const DEFAULT_SESSION_SECRET = 'dev-session-secret-change-in-production-finenumbers';
+const DEFAULT_ENCRYPTION_KEY = 'dev-encryption-key-change-in-production-finenumbers';
+const DEFAULT_ADMIN_PASSWORD = 'Admin12345!';
+
+export function getInsecureProductionConfigWarnings(cfg: AppConfig): string[] {
+  if (cfg.NODE_ENV !== 'production') return [];
+  const warnings: string[] = [];
+
+  if (
+    cfg.SESSION_SECRET === DEFAULT_SESSION_SECRET ||
+    /dev-|change-in-production/i.test(cfg.SESSION_SECRET)
+  ) {
+    warnings.push('SESSION_SECRET uses a default/development value');
+  }
+  if (
+    cfg.APP_ENCRYPTION_KEY === DEFAULT_ENCRYPTION_KEY ||
+    /dev-|change-in-production/i.test(cfg.APP_ENCRYPTION_KEY)
+  ) {
+    warnings.push('APP_ENCRYPTION_KEY uses a default/development value');
+  }
+  if (cfg.ADMIN_PASSWORD === DEFAULT_ADMIN_PASSWORD) {
+    warnings.push('ADMIN_PASSWORD uses the default development password');
+  }
+  if (cfg.WEBHOOK_SECRET && /dev-/i.test(cfg.WEBHOOK_SECRET)) {
+    warnings.push('WEBHOOK_SECRET uses a default/development value');
+  }
+  if (!cfg.COOKIE_SECURE) {
+    warnings.push('COOKIE_SECURE is disabled (enable COOKIE_SECURE=true behind HTTPS)');
+  }
+
+  return warnings;
+}
+
 let cachedConfig: AppConfig | null = null;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = envSchema.parse(env);
   cachedConfig = parsed;
+
+  const warnings = getInsecureProductionConfigWarnings(parsed);
+  if (warnings.length > 0) {
+    console.warn(
+      `[SECURITY WARNING] Production server started with insecure/default configuration:\n - ${warnings.join('\n - ')}`,
+    );
+  }
+
   return parsed;
 }
 

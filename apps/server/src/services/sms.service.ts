@@ -16,7 +16,7 @@ import {
   type ParsedXlsxResponse,
   type SendSingleSmsResponse,
 } from '@finenumbers/shared';
-import { and, asc, desc, eq, gte, ilike, inArray, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, ilike, inArray, lt, lte, or, sql, type SQL } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import {
   balanceTransactions,
@@ -25,8 +25,10 @@ import {
   incomingMessages,
   outgoingMessages,
   providerWebhookLogs,
+  sessions,
   smsProcedureEvents,
   tariffs,
+  type CampaignRow,
   type OutgoingMessageRow,
 } from '../db/schema.js';
 import { getProviderRegistry, type ProviderRegistry } from '../integrations/runexis/factory.js';
@@ -271,6 +273,7 @@ export async function parseXlsxUpload(
     detectedPhoneColumn,
     totalRows: rows.length,
     rows,
+    maxSmsPdu: settings.maxSmsPdu,
   };
 }
 
@@ -610,11 +613,30 @@ export async function launchCampaign(
       })
       .returning();
 
-    const messageIds: string[] = [];
-    for (const item of prepared) {
-      const [msg] = await tx
-        .insert(outgoingMessages)
-        .values({
+    const nextHeld = lockedClient.heldKopeks + totalEstimatedCost;
+    await tx
+      .update(clients)
+      .set({
+        heldKopeks: nextHeld,
+        updatedAt: new Date(),
+      })
+      .where(eq(clients.id, params.clientId));
+
+    const preparedWithIds = prepared.map((item) => ({
+      ...item,
+      id: crypto.randomUUID(),
+    }));
+
+    const messageIds = preparedWithIds.map((item) => item.id);
+    const batchChunkSize = 500;
+    let runningHeld = lockedClient.heldKopeks;
+
+    for (let i = 0; i < preparedWithIds.length; i += batchChunkSize) {
+      const slice = preparedWithIds.slice(i, i + batchChunkSize);
+
+      await tx.insert(outgoingMessages).values(
+        slice.map((item) => ({
+          id: item.id,
           clientId: params.clientId,
           campaignId: campaign.id,
           senderNumber: sender.phoneNumber,
@@ -625,22 +647,30 @@ export async function launchCampaign(
           pricePerPduKopeks: item.pricePerPduKopeks,
           heldKopeks: item.costKopeks,
           chargedKopeks: 0,
-          status: 'queued',
-          billingStatus: 'held',
+          status: 'queued' as const,
+          billingStatus: 'held' as const,
           expiresAt,
-        })
-        .returning({ id: outgoingMessages.id });
+        })),
+      );
 
-      await createHoldInTx(tx, {
-        clientId: params.clientId,
-        outgoingMessageId: msg.id,
-        amountKopeks: item.costKopeks,
-        comment: `Резерв: рассылка «${campaignName}», ${item.recipientNumber}`,
-        lockedClient,
-      });
-
-      messageIds.push(msg.id);
+      await tx.insert(balanceTransactions).values(
+        slice.map((item) => {
+          runningHeld += item.costKopeks;
+          return {
+            clientId: params.clientId,
+            outgoingMessageId: item.id,
+            txType: 'hold' as const,
+            amountKopeks: -item.costKopeks,
+            balanceAfterKopeks: lockedClient.balanceKopeks,
+            heldAfterKopeks: runningHeld,
+            comment: `Резерв: рассылка «${campaignName}», ${item.recipientNumber}`,
+          };
+        }),
+      );
     }
+
+    lockedClient.heldKopeks = nextHeld;
+    lockedClient.availableKopeks = lockedClient.balanceKopeks - nextHeld;
 
     return {
       campaign,
@@ -709,10 +739,18 @@ export async function launchCampaign(
   };
 }
 
+export function isTransientSendError(err: unknown): boolean {
+  if (err instanceof RunexisApiError) {
+    return err.statusCode >= 500 || err.statusCode === 408 || err.statusCode === 429;
+  }
+  return true;
+}
+
 export async function dispatchOutgoingMessage(
   db: Database,
   messageId: string,
   registry: ProviderRegistry = getProviderRegistry(),
+  options: { allowRetry?: boolean } = {},
 ): Promise<{ status: string; providerMessageId?: string }> {
   const claimed = await db
     .update(outgoingMessages)
@@ -806,12 +844,14 @@ export async function dispatchOutgoingMessage(
       }
     }
 
+    const shouldRetry = Boolean(options.allowRetry) && isTransientSendError(err);
+
     await recordProcedureEvent(db, {
       direction: 'outgoing',
       outgoingMessageId: msg.id,
       eventType: 'send_error',
       source: 'api_send',
-      statusSummary: rawError,
+      statusSummary: shouldRetry ? `${rawError} (запланирован повтор)` : rawError,
       rawPayload:
         err instanceof RunexisApiError
           ? {
@@ -819,14 +859,33 @@ export async function dispatchOutgoingMessage(
               message: err.message,
               requestId: err.requestId ?? null,
               parsedBody: parsedErrorBody,
+              willRetry: shouldRetry,
             }
-          : { message: rawError },
+          : { message: rawError, willRetry: shouldRetry },
       rawText: err instanceof RunexisApiError ? (err.rawBody ?? null) : null,
       extraFields:
         parsedErrorBody && typeof parsedErrorBody === 'object' && !Array.isArray(parsedErrorBody)
           ? (parsedErrorBody as Record<string, unknown>)
           : null,
     });
+
+    if (shouldRetry) {
+      await db
+        .update(outgoingMessages)
+        .set({
+          status: 'queued',
+          providerErrorRaw: rawError,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(outgoingMessages.id, msg.id),
+            eq(outgoingMessages.status, 'sending'),
+            eq(outgoingMessages.billingStatus, 'held'),
+          ),
+        );
+      throw err;
+    }
 
     await releaseHold(db, {
       clientId: msg.clientId,
@@ -1030,42 +1089,103 @@ export async function syncStatisticsFromProvider(
 
   const now = new Date();
   const lookbackHours = Math.min(72, settings.dlrTtlHours + 2);
-  const fromDate = new Date(now.getTime() - lookbackHours * 3600 * 1000);
-  const fromStr = formatStatDateUtc(fromDate);
+  const minLookbackDate = new Date(now.getTime() - lookbackHours * 3600 * 1000);
   const toStr = formatStatDateUtc(new Date(now.getTime() + 5 * 60 * 1000));
+
+  // Preload all open held outgoing messages so finalized messages are skipped with zero DB transactions
+  const openHeldRows = await db
+    .select({
+      providerMessageId: outgoingMessages.providerMessageId,
+      createdAt: outgoingMessages.createdAt,
+    })
+    .from(outgoingMessages)
+    .where(
+      and(
+        eq(outgoingMessages.billingStatus, 'held'),
+        sql`${outgoingMessages.providerMessageId} IS NOT NULL`,
+      ),
+    );
+
+  const openHeldProviderIds = new Set<string>();
+  let earliestHeldMs = Infinity;
+  for (const row of openHeldRows) {
+    if (row.providerMessageId) {
+      openHeldProviderIds.add(row.providerMessageId);
+      const ts = row.createdAt.getTime();
+      if (ts < earliestHeldMs) earliestHeldMs = ts;
+    }
+  }
 
   let checked = 0;
   let captured = 0;
   let released = 0;
   let inboundStored = 0;
 
+  // 1. Poll incoming SMS within narrowed window (lastStatsSyncAt - 10 min, fallback to lookbackHours)
+  const inboundFromMs = settings.lastStatsSyncAt
+    ? Math.max(minLookbackDate.getTime(), settings.lastStatsSyncAt.getTime() - 10 * 60 * 1000)
+    : minLookbackDate.getTime();
+  const inboundFromStr = formatStatDateUtc(new Date(inboundFromMs));
+
   for (let page = 1; page <= 20; page += 1) {
     const res = await provider.getSmsStatistic({
-      from: fromStr,
+      from: inboundFromStr,
       to: toStr,
+      incoming: true,
       page,
       limit: 50,
     });
 
     for (const item of res.data) {
+      if (!item.incoming) continue;
       checked += 1;
       const rawStat = item.rawItem ?? item;
       const extraFields = extractUndocumentedFields(item.rawItem, DOCUMENTED_STAT_KEYS);
-      if (item.incoming) {
-        const parsedDate = new Date(item.date.replace(' ', 'T') + 'Z');
-        const inboundRes = await recordIncomingSms(db, {
-          providerMessageId: item.smsId,
-          senderNumber: item.senderNumber,
-          receiverNumber: item.receiverNumber,
-          text: item.message,
-          pdu: item.pdu,
-          receivedAt: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
-          source: 'poll_statistic',
-          rawPayload: rawStat,
-          extraFields,
-        });
-        if (inboundRes.stored) inboundStored += 1;
-      } else {
+      const parsedDate = new Date(item.date.replace(' ', 'T') + 'Z');
+      const inboundRes = await recordIncomingSms(db, {
+        providerMessageId: item.smsId,
+        senderNumber: item.senderNumber,
+        receiverNumber: item.receiverNumber,
+        text: item.message,
+        pdu: item.pdu,
+        receivedAt: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
+        source: 'poll_statistic',
+        rawPayload: rawStat,
+        extraFields,
+      });
+      if (inboundRes.stored) inboundStored += 1;
+    }
+
+    if (res.data.length < 50 || page * 50 >= res.meta.total) {
+      break;
+    }
+  }
+
+  // 2. Poll outgoing SMS ONLY if there are open held messages awaiting delivery confirmation
+  if (openHeldProviderIds.size > 0) {
+    const outgoingFromMs = Math.max(minLookbackDate.getTime(), earliestHeldMs - 5 * 60 * 1000);
+    const outgoingFromStr = formatStatDateUtc(new Date(outgoingFromMs));
+
+    for (let page = 1; page <= 20; page += 1) {
+      const res = await provider.getSmsStatistic({
+        from: outgoingFromStr,
+        to: toStr,
+        incoming: false,
+        page,
+        limit: 50,
+      });
+
+      for (const item of res.data) {
+        if (item.incoming) continue;
+        checked += 1;
+
+        if (!openHeldProviderIds.has(item.smsId)) {
+          continue;
+        }
+
+        const rawStat = item.rawItem ?? item;
+        const extraFields = extractUndocumentedFields(item.rawItem, DOCUMENTED_STAT_KEYS);
+
         if (item.delivered) {
           const dlrRes = await processDlrEvent(db, {
             providerMessageId: item.smsId,
@@ -1076,7 +1196,10 @@ export async function syncStatisticsFromProvider(
             rawPayload: rawStat,
             extraFields,
           });
-          if (dlrRes.action === 'captured') captured += 1;
+          if (dlrRes.action === 'captured') {
+            captured += 1;
+            openHeldProviderIds.delete(item.smsId);
+          }
         } else if (item.sent === false) {
           const dlrRes = await processDlrEvent(db, {
             providerMessageId: item.smsId,
@@ -1088,7 +1211,10 @@ export async function syncStatisticsFromProvider(
             rawPayload: rawStat,
             extraFields,
           });
-          if (dlrRes.action === 'released') released += 1;
+          if (dlrRes.action === 'released') {
+            released += 1;
+            openHeldProviderIds.delete(item.smsId);
+          }
         } else {
           // Still pending delivery (sent=true, delivered=false): log deduped poll snapshot
           await processDlrEvent(db, {
@@ -1102,15 +1228,38 @@ export async function syncStatisticsFromProvider(
           });
         }
       }
-    }
 
-    if (res.data.length < 50 || page * 50 >= res.meta.total) {
-      break;
+      if (openHeldProviderIds.size === 0 || res.data.length < 50 || page * 50 >= res.meta.total) {
+        break;
+      }
     }
   }
 
   await touchSyncTimestamp(db, 'lastStatsSyncAt');
   return { checked, captured, released, inboundStored };
+}
+
+export async function cleanupExpiredSessionsAndOldWebhooks(
+  db: Database,
+  webhookRetentionDays = 30,
+): Promise<{ deletedSessions: number; deletedWebhookLogs: number }> {
+  const now = new Date();
+  const webhookCutoff = new Date(now.getTime() - webhookRetentionDays * 24 * 60 * 60 * 1000);
+
+  const deletedSessionsRows = await db
+    .delete(sessions)
+    .where(lt(sessions.expiresAt, now))
+    .returning({ id: sessions.id });
+
+  const deletedWebhookRows = await db
+    .delete(providerWebhookLogs)
+    .where(lt(providerWebhookLogs.receivedAt, webhookCutoff))
+    .returning({ id: providerWebhookLogs.id });
+
+  return {
+    deletedSessions: deletedSessionsRows.length,
+    deletedWebhookLogs: deletedWebhookRows.length,
+  };
 }
 
 export async function expireStaleHolds(db: Database): Promise<{ expiredCount: number }> {
@@ -1155,6 +1304,17 @@ export async function expireStaleHolds(db: Database): Promise<{ expiredCount: nu
   return { expiredCount };
 }
 
+function parseDateFilterBound(raw: string | undefined, endOfDay: boolean): Date | null {
+  if (!raw || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  const normalized =
+    /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? `${trimmed}${endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z'}`
+      : trimmed;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 export async function queryClientOutgoing(
   db: Database,
   clientId: number,
@@ -1167,20 +1327,22 @@ export async function queryClientOutgoing(
     campaignId?: string;
     page?: number;
     limit?: number;
+    maxLimit?: number;
   },
 ): Promise<PaginatedResponse<ClientOutgoingMessageDto>> {
   const page = Math.max(1, filters.page ?? 1);
-  const limit = Math.min(200, Math.max(1, filters.limit ?? 30));
+  const maxLimit = Math.max(1, filters.maxLimit ?? 200);
+  const limit = Math.min(maxLimit, Math.max(1, filters.limit ?? 30));
   const offset = (page - 1) * limit;
 
   const conditions = [eq(outgoingMessages.clientId, clientId)];
-  if (filters.from) {
-    const d = new Date(filters.from);
-    if (!Number.isNaN(d.getTime())) conditions.push(gte(outgoingMessages.createdAt, d));
+  const fromDate = parseDateFilterBound(filters.from, false);
+  if (fromDate) {
+    conditions.push(gte(outgoingMessages.createdAt, fromDate));
   }
-  if (filters.to) {
-    const d = new Date(filters.to);
-    if (!Number.isNaN(d.getTime())) conditions.push(lte(outgoingMessages.createdAt, d));
+  const toDate = parseDateFilterBound(filters.to, true);
+  if (toDate) {
+    conditions.push(lte(outgoingMessages.createdAt, toDate));
   }
   if (filters.sender) {
     const raw = filters.sender.trim();
@@ -1260,13 +1422,13 @@ export async function queryClientIncoming(
   const offset = (page - 1) * limit;
 
   const conditions = [eq(incomingMessages.clientId, clientId)];
-  if (filters.from) {
-    const d = new Date(filters.from);
-    if (!Number.isNaN(d.getTime())) conditions.push(gte(incomingMessages.receivedAt, d));
+  const fromDate = parseDateFilterBound(filters.from, false);
+  if (fromDate) {
+    conditions.push(gte(incomingMessages.receivedAt, fromDate));
   }
-  if (filters.to) {
-    const d = new Date(filters.to);
-    if (!Number.isNaN(d.getTime())) conditions.push(lte(incomingMessages.receivedAt, d));
+  const toDate = parseDateFilterBound(filters.to, true);
+  if (toDate) {
+    conditions.push(lte(incomingMessages.receivedAt, toDate));
   }
   if (filters.receiver) {
     conditions.push(eq(incomingMessages.receiverNumber, filters.receiver.replace(/\D/g, '')));
@@ -1320,6 +1482,79 @@ export async function queryClientIncoming(
   };
 }
 
+export async function mapCampaignsWithProgress(
+  db: Database,
+  rows: CampaignRow[],
+): Promise<ClientCampaignDto[]> {
+  if (rows.length === 0) return [];
+
+  const campaignIds = rows.map((r) => r.id);
+  const countsRes = await db.execute(sql`
+    SELECT
+      campaign_id,
+      COUNT(*) FILTER (WHERE status IN ('queued', 'sending'))::int AS queued_count,
+      COUNT(*) FILTER (WHERE status = 'sent')::int AS sent_count,
+      COUNT(*) FILTER (WHERE status = 'delivered')::int AS delivered_count,
+      COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_count,
+      COUNT(*) FILTER (WHERE status = 'expired')::int AS expired_count
+    FROM outgoing_messages
+    WHERE campaign_id IN (${sql.join(campaignIds.map((id) => sql`${id}`), sql`, `)})
+    GROUP BY campaign_id
+  `);
+
+  const countsMap = new Map<
+    number,
+    {
+      queued_count: number;
+      sent_count: number;
+      delivered_count: number;
+      failed_count: number;
+      expired_count: number;
+    }
+  >();
+
+  for (const row of countsRes.rows as Array<{
+    campaign_id: number | string;
+    queued_count: number | string;
+    sent_count: number | string;
+    delivered_count: number | string;
+    failed_count: number | string;
+    expired_count: number | string;
+  }>) {
+    countsMap.set(Number(row.campaign_id), {
+      queued_count: Number(row.queued_count ?? 0),
+      sent_count: Number(row.sent_count ?? 0),
+      delivered_count: Number(row.delivered_count ?? 0),
+      failed_count: Number(row.failed_count ?? 0),
+      expired_count: Number(row.expired_count ?? 0),
+    });
+  }
+
+  return rows.map((c) => {
+    const counts = countsMap.get(c.id);
+    return {
+      id: c.id,
+      name: c.name,
+      senderNumber: c.senderNumber,
+      templateText: c.templateText,
+      sourceFilename: c.sourceFilename,
+      status: c.status,
+      totalRows: c.totalRows,
+      validRows: c.validRows,
+      skippedRows: c.skippedRows,
+      totalPduEstimated: c.totalPduEstimated,
+      estimatedCostKopeks: Number(c.estimatedCostKopeks),
+      queuedCount: counts?.queued_count ?? 0,
+      sentCount: counts?.sent_count ?? 0,
+      deliveredCount: counts?.delivered_count ?? 0,
+      failedCount: counts?.failed_count ?? 0,
+      expiredCount: counts?.expired_count ?? 0,
+      createdAt: c.createdAt.toISOString(),
+      completedAt: c.completedAt?.toISOString() ?? null,
+    };
+  });
+}
+
 export async function getClientCampaignWithProgress(
   db: Database,
   clientId: number,
@@ -1335,50 +1570,8 @@ export async function getClientCampaignWithProgress(
     throw notFound('Рассылка не найдена');
   }
 
-  const countsRes = await db.execute(sql`
-    SELECT
-      COUNT(*) FILTER (WHERE status IN ('queued', 'sending'))::int AS queued_count,
-      COUNT(*) FILTER (WHERE status = 'sent')::int AS sent_count,
-      COUNT(*) FILTER (WHERE status = 'delivered')::int AS delivered_count,
-      COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_count,
-      COUNT(*) FILTER (WHERE status = 'expired')::int AS expired_count
-    FROM outgoing_messages
-    WHERE campaign_id = ${campaignId}
-  `);
-
-  const counts = (countsRes.rows[0] ?? {}) as Record<string, number>;
-
-  return {
-    id: c.id,
-    name: c.name,
-    senderNumber: c.senderNumber,
-    templateText: c.templateText,
-    sourceFilename: c.sourceFilename,
-    status: c.status,
-    totalRows: c.totalRows,
-    validRows: c.validRows,
-    skippedRows: c.skippedRows,
-    totalPduEstimated: c.totalPduEstimated,
-    estimatedCostKopeks: Number(c.estimatedCostKopeks),
-    queuedCount: Number(counts.queued_count ?? 0),
-    sentCount: Number(counts.sent_count ?? 0),
-    deliveredCount: Number(counts.delivered_count ?? 0),
-    failedCount: Number(counts.failed_count ?? 0),
-    expiredCount: Number(counts.expired_count ?? 0),
-    createdAt: c.createdAt.toISOString(),
-    completedAt: c.completedAt?.toISOString() ?? null,
-  };
-}
-
-function parseDateFilterBound(raw: string | undefined, endOfDay: boolean): Date | null {
-  if (!raw || !raw.trim()) return null;
-  const trimmed = raw.trim();
-  const normalized =
-    /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
-      ? `${trimmed}${endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z'}`
-      : trimmed;
-  const d = new Date(normalized);
-  return Number.isNaN(d.getTime()) ? null : d;
+  const [dto] = await mapCampaignsWithProgress(db, [c]);
+  return dto;
 }
 
 export async function queryAdminSmsTasks(
@@ -1488,7 +1681,7 @@ export async function queryAdminSmsTasks(
               SELECT 1
               FROM provider_webhook_logs pwl
               WHERE pwl.processed = FALSE
-                AND pwl.raw_body ILIKE ('%' || om.provider_message_id || '%')
+                AND pwl.provider_message_ids @> ARRAY[om.provider_message_id]::text[]
             )
           )
         ) AS has_undocumented_data,
@@ -1532,7 +1725,7 @@ export async function queryAdminSmsTasks(
             SELECT 1
             FROM provider_webhook_logs pwl
             WHERE pwl.processed = FALSE
-              AND pwl.raw_body ILIKE ('%' || im.provider_message_id || '%')
+              AND pwl.provider_message_ids @> ARRAY[im.provider_message_id]::text[]
           )
         ) AS has_undocumented_data,
         im.received_at AS created_at
@@ -1672,7 +1865,7 @@ export async function getAdminSmsTaskDetail(
     const webhookMatchConditions: SQL[] = [];
     if (msg.providerMessageId) {
       webhookMatchConditions.push(
-        ilike(providerWebhookLogs.rawBody, `%${msg.providerMessageId}%`),
+        sql`${providerWebhookLogs.providerMessageIds} @> ARRAY[${msg.providerMessageId}]::text[]`,
       );
     }
     if (recipTail.length >= 7) {
@@ -1842,7 +2035,7 @@ export async function getAdminSmsTaskDetail(
   const recvTail = msg.receiverNumber.slice(-10);
 
   const webhookConditions: SQL[] = [
-    ilike(providerWebhookLogs.rawBody, `%${msg.providerMessageId}%`),
+    sql`${providerWebhookLogs.providerMessageIds} @> ARRAY[${msg.providerMessageId}]::text[]`,
   ];
   if (recvTail.length >= 7) {
     webhookConditions.push(

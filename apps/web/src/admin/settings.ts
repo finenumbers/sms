@@ -236,30 +236,42 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   const logsTbody = container.querySelector<HTMLElement>('#webhook-logs-tbody')!;
 
   const populateSettings = (s: SystemSettingsDto) => {
-    settings = s;
+    const merged: SystemSettingsDto = {
+      ...s,
+      runexisCurrentDlrUrl:
+        s.runexisCurrentDlrUrl !== undefined
+          ? s.runexisCurrentDlrUrl
+          : (settings?.runexisCurrentDlrUrl ?? null),
+      runexisCurrentHookUrl:
+        s.runexisCurrentHookUrl !== undefined
+          ? s.runexisCurrentHookUrl
+          : (settings?.runexisCurrentHookUrl ?? null),
+    };
+    settings = merged;
 
-    passStatus.innerHTML = s.runexisPasswordSet
+    passStatus.innerHTML = merged.runexisPasswordSet
       ? `<span class="fn-status" data-variant="success">Пароль задан</span>`
       : `<span class="fn-status" data-variant="neutral">Пароль не задан</span>`;
 
-    baseUrlInput.value = s.runexisBaseUrl || 'https://didapi.runexis.ru';
-    emailInput.value = s.runexisEmail || '';
+    baseUrlInput.value = merged.runexisBaseUrl || 'https://didapi.runexis.ru';
+    emailInput.value = merged.runexisEmail || '';
     passwordInput.value = '';
 
-    ttlInput.value = String(s.dlrTtlHours);
-    rateInput.value = String(s.sendRatePerSec);
-    maxRowsInput.value = String(s.maxXlsxRows);
-    maxPduInput.value = String(s.maxSmsPdu);
+    ttlInput.value = String(merged.dlrTtlHours);
+    rateInput.value = String(merged.sendRatePerSec);
+    maxRowsInput.value = String(merged.maxXlsxRows);
+    maxPduInput.value = String(merged.maxSmsPdu);
 
-    pollSecInput.value = String(s.pollIntervalSec);
-    numMinInput.value = String(s.numbersSyncIntervalMin);
-    publicUrlInput.value = s.publicBaseUrl || '';
+    pollSecInput.value = String(merged.pollIntervalSec);
+    numMinInput.value = String(merged.numbersSyncIntervalMin);
+    publicUrlInput.value = merged.publicBaseUrl || '';
 
-    const base = (s.publicBaseUrl || window.location.origin).replace(/\/+$/, '');
-    dlrUrlCode.textContent = s.dlrWebhookUrl || `${base}/api/hooks/delivery/${s.webhookSecret}`;
-    inboundUrlCode.textContent = s.inboundWebhookUrl || `${base}/api/hooks/inbound/${s.webhookSecret}`;
-    runexisDlrHint.textContent = `В Runexis: ${s.runexisCurrentDlrUrl || 'не задан'}`;
-    runexisHookHint.textContent = `В Runexis: ${s.runexisCurrentHookUrl || 'не задан'}`;
+    const base = (merged.publicBaseUrl || window.location.origin).replace(/\/+$/, '');
+    dlrUrlCode.textContent = merged.dlrWebhookUrl || `${base}/api/hooks/delivery/${merged.webhookSecret}`;
+    inboundUrlCode.textContent =
+      merged.inboundWebhookUrl || `${base}/api/hooks/inbound/${merged.webhookSecret}`;
+    runexisDlrHint.textContent = `В Runexis: ${merged.runexisCurrentDlrUrl || 'не задан'}`;
+    runexisHookHint.textContent = `В Runexis: ${merged.runexisCurrentHookUrl || 'не задан'}`;
   };
 
   const loadSettings = async () => {

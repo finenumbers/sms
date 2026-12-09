@@ -52,8 +52,12 @@ export function toAdminSettingsView(
     webhookSecret: row.webhookSecret,
     dlrWebhookUrl,
     inboundWebhookUrl,
-    runexisCurrentDlrUrl: providerWebhooks?.dlrUrl ?? null,
-    runexisCurrentHookUrl: providerWebhooks?.hookUrl ?? null,
+    ...(providerWebhooks !== undefined
+      ? {
+          runexisCurrentDlrUrl: providerWebhooks.dlrUrl ?? null,
+          runexisCurrentHookUrl: providerWebhooks.hookUrl ?? null,
+        }
+      : {}),
     lastNumbersSyncAt: row.lastNumbersSyncAt?.toISOString() ?? null,
     lastPollAt: row.lastStatsSyncAt?.toISOString() ?? null,
     lastTtlCheckAt: row.lastTtlCheckAt?.toISOString() ?? null,

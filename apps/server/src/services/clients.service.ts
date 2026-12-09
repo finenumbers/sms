@@ -189,7 +189,11 @@ export async function deleteClientCompletely(
             AND provider_message_id IS NOT NULL
             AND length(provider_message_id) >= 4
         ) pids
-        WHERE strpos(pwl.raw_body, pids.provider_message_id) > 0
+        WHERE pwl.provider_message_ids @> ARRAY[pids.provider_message_id]::text[]
+           OR (
+             cardinality(pwl.provider_message_ids) = 0
+             AND strpos(pwl.raw_body, pids.provider_message_id) > 0
+           )
       )
     `);
     const webhookLogs = deletedWebhooksRes.rowCount ?? 0;

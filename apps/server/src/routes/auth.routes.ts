@@ -14,7 +14,8 @@ import {
   logoutByRawToken,
   setSessionCookie,
 } from '../services/auth.service.js';
-import { badRequest, unauthorized } from '../lib/errors.js';
+import { badRequest, tooManyRequests, unauthorized } from '../lib/errors.js';
+import { clearLoginPairLimit, consumeLoginAttempt } from '../lib/rate-limit.js';
 
 const loginSchema = z.object({
   email: z.string().email('Введите корректный email'),
@@ -30,7 +31,17 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
       throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные входа');
     }
 
+    const rateRes = consumeLoginAttempt('client', request.ip, parsed.data.email);
+    if (!rateRes.allowed) {
+      reply.header('Retry-After', String(rateRes.retryAfterSec));
+      throw tooManyRequests(
+        'Слишком много попыток входа. Попробуйте повторить позже.',
+        rateRes.retryAfterSec,
+      );
+    }
+
     const { rawToken, context } = await loginClient(db, parsed.data.email, parsed.data.password);
+    clearLoginPairLimit('client', request.ip, parsed.data.email);
     setSessionCookie(reply, CLIENT_SESSION_COOKIE, rawToken);
 
     return {
@@ -94,7 +105,17 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
       throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные входа');
     }
 
+    const rateRes = consumeLoginAttempt('admin', request.ip, parsed.data.email);
+    if (!rateRes.allowed) {
+      reply.header('Retry-After', String(rateRes.retryAfterSec));
+      throw tooManyRequests(
+        'Слишком много попыток входа. Попробуйте повторить позже.',
+        rateRes.retryAfterSec,
+      );
+    }
+
     const { rawToken, context } = await loginAdmin(db, parsed.data.email, parsed.data.password);
+    clearLoginPairLimit('admin', request.ip, parsed.data.email);
     setSessionCookie(reply, ADMIN_SESSION_COOKIE, rawToken);
 
     return {

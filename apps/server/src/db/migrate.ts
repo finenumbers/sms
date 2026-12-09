@@ -196,6 +196,7 @@ CREATE TABLE IF NOT EXISTS provider_webhook_logs (
   headers JSONB,
   raw_body TEXT NOT NULL DEFAULT '',
   parsed_payload JSONB,
+  provider_message_ids TEXT[] NOT NULL DEFAULT '{}',
   processed BOOLEAN NOT NULL DEFAULT FALSE,
   process_note TEXT,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -207,6 +208,9 @@ ALTER TABLE system_settings DROP COLUMN IF EXISTS runexis_mode;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS impersonated_by_admin_id INTEGER REFERENCES admins(id) ON DELETE CASCADE;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS impersonator_session_id VARCHAR(128) REFERENCES sessions(id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS idx_sessions_impersonator ON sessions(impersonator_session_id) WHERE impersonator_session_id IS NOT NULL;
+
+ALTER TABLE provider_webhook_logs ADD COLUMN IF NOT EXISTS provider_message_ids TEXT[] NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS idx_webhook_logs_provider_msg_ids ON provider_webhook_logs USING GIN (provider_message_ids);
 
 CREATE TABLE IF NOT EXISTS admin_audit_logs (
   id SERIAL PRIMARY KEY,

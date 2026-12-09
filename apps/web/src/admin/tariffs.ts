@@ -122,7 +122,7 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
           </label>
           <label class="fn-field">
             <span>Цена за 1 PDU международные (₽)</span>
-            <input type="text" name="priceIntlRub" value="${escapeHtml(intlDefault)}" placeholder="12.00" />
+            <input type="text" name="priceIntlRub" id="tariff-price-intl" value="${escapeHtml(intlDefault)}" placeholder="12.00" ${existing?.allowIntl ? 'required' : ''} />
           </label>
           <label class="fn-checkbox-label">
             <input type="checkbox" name="isActive" ${existing ? (existing.isActive ? 'checked' : '') : 'checked'} />
@@ -137,6 +137,14 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
     );
 
     const form = dialog?.querySelector<HTMLFormElement>('#tariff-form');
+    const allowIntlCheckbox = dialog?.querySelector<HTMLInputElement>('#tariff-allow-intl');
+    const priceIntlInput = dialog?.querySelector<HTMLInputElement>('#tariff-price-intl');
+    allowIntlCheckbox?.addEventListener('change', () => {
+      if (priceIntlInput) {
+        priceIntlInput.required = allowIntlCheckbox.checked;
+      }
+    });
+
     form?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(form);
@@ -146,15 +154,21 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
       try {
         priceRuKopeks = rubToKopeks(String(fd.get('priceRuRub') ?? '').trim());
         const intlStr = String(fd.get('priceIntlRub') ?? '').trim();
-        if (allowIntl || intlStr) {
-          priceIntlKopeks = intlStr ? rubToKopeks(intlStr) : null;
+        if (allowIntl) {
+          if (!intlStr) {
+            showToast('Укажите цену за 1 PDU для международных SMS', 'danger');
+            return;
+          }
+          priceIntlKopeks = rubToKopeks(intlStr);
+        } else {
+          priceIntlKopeks = null;
         }
       } catch {
         showToast('Некорректный формат цены', 'danger');
         return;
       }
 
-      if (priceRuKopeks < 0) {
+      if (priceRuKopeks < 0 || (priceIntlKopeks !== null && priceIntlKopeks < 0)) {
         showToast('Цена не может быть отрицательной', 'danger');
         return;
       }

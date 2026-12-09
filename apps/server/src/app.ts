@@ -67,9 +67,25 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
     },
   });
 
+  // Baseline HTTP security headers
+  app.addHook('onSend', async (_request, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'same-origin');
+    return payload;
+  });
+
   // Unified error handler (preserves white-label safety on client routes)
   app.setErrorHandler((err, request, reply) => {
     if (err instanceof AppError) {
+      if (
+        err.statusCode === 429 &&
+        err.details &&
+        typeof err.details === 'object' &&
+        'retryAfterSec' in err.details
+      ) {
+        reply.header('Retry-After', String((err.details as { retryAfterSec: number }).retryAfterSec));
+      }
       reply.code(err.statusCode).send({
         error: err.message,
         code: err.code,

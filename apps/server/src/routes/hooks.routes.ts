@@ -22,6 +22,44 @@ function sanitizeHeaders(headers: FastifyRequest['headers']): Record<string, unk
   return out;
 }
 
+const UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+function collectFallbackIdsFromPayload(payload: unknown, rawBody: string): string[] {
+  const ids = new Set<string>();
+  const visit = (node: unknown, depth: number) => {
+    if (depth > 3 || node === null || node === undefined) return;
+    if (Array.isArray(node)) {
+      for (const item of node.slice(0, 100)) {
+        visit(item, depth + 1);
+      }
+      return;
+    }
+    if (typeof node === 'object') {
+      const obj = node as Record<string, unknown>;
+      for (const key of ['id', 'sms_id', 'jmx_id', 'message_id', 'smsId', 'messageId']) {
+        const val = obj[key];
+        if ((typeof val === 'string' || typeof val === 'number') && String(val).trim().length > 0) {
+          ids.add(String(val).trim());
+        }
+      }
+      if ('data' in obj) visit(obj.data, depth + 1);
+      if ('items' in obj) visit(obj.items, depth + 1);
+      if ('messages' in obj) visit(obj.messages, depth + 1);
+    }
+  };
+  visit(payload, 0);
+
+  if (rawBody) {
+    const matches = rawBody.match(UUID_REGEX);
+    if (matches) {
+      for (const m of matches.slice(0, 100)) {
+        ids.add(m);
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
 export function registerHookRoutes(app: FastifyInstance, db: Database): void {
   const handleDelivery = async (request: FastifyRequest) => {
     const params = request.params as { secret: string };
@@ -72,6 +110,17 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       processNote = err instanceof Error ? err.message : 'DLR processing error';
     }
 
+    const providerMsgIds = new Set<string>();
+    for (const evt of events) {
+      if (evt.providerMessageId) providerMsgIds.add(evt.providerMessageId);
+      if (evt.fallbackProviderMessageId) providerMsgIds.add(evt.fallbackProviderMessageId);
+    }
+    if (providerMsgIds.size === 0) {
+      for (const fid of collectFallbackIdsFromPayload(parsedPayload, rawBody)) {
+        providerMsgIds.add(fid);
+      }
+    }
+
     await db.insert(providerWebhookLogs).values({
       hookType: 'delivery',
       method: request.method.toUpperCase(),
@@ -79,6 +128,7 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       headers,
       rawBody,
       parsedPayload,
+      providerMessageIds: Array.from(providerMsgIds),
       processed: events.length > 0 && processNote === null,
       processNote,
     });
@@ -135,6 +185,16 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       processNote = err instanceof Error ? err.message : 'Inbound processing error';
     }
 
+    const providerMsgIds = new Set<string>();
+    for (const evt of events) {
+      if (evt.providerMessageId) providerMsgIds.add(evt.providerMessageId);
+    }
+    if (providerMsgIds.size === 0) {
+      for (const fid of collectFallbackIdsFromPayload(parsedPayload, rawBody)) {
+        providerMsgIds.add(fid);
+      }
+    }
+
     await db.insert(providerWebhookLogs).values({
       hookType: 'inbound',
       method: request.method.toUpperCase(),
@@ -142,6 +202,7 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       headers,
       rawBody,
       parsedPayload,
+      providerMessageIds: Array.from(providerMsgIds),
       processed: events.length > 0 && processNote === null,
       processNote,
     });

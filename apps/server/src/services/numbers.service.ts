@@ -4,6 +4,7 @@ import type { Database } from '../db/client.js';
 import { clientNumbers, clients, runexisNumbers } from '../db/schema.js';
 import { getProviderRegistry, type ProviderRegistry } from '../integrations/runexis/factory.js';
 import { badRequest, conflict } from '../lib/errors.js';
+import type { DbTx } from './billing.service.js';
 import { getRawSettings, touchSyncTimestamp } from './settings.service.js';
 
 export function canSendSms(flags: { smsDomOut: boolean; smsIntOut: boolean }): boolean {
@@ -215,8 +216,8 @@ export async function listAdminNumbers(
   return result;
 }
 
-export async function setClientNumbers(
-  db: Database,
+export async function setClientNumbersInTx(
+  tx: DbTx,
   clientId: number,
   phoneNumbers: string[],
 ): Promise<string[]> {
@@ -224,83 +225,89 @@ export async function setClientNumbers(
     new Set(phoneNumbers.map((p) => p.replace(/\D/g, '')).filter((p) => p.length >= 10)),
   );
 
-  return db.transaction(async (tx) => {
-    if (uniquePhones.length > 0) {
-      const existingNums = await tx
-        .select({
-          phoneNumber: runexisNumbers.phoneNumber,
-          smsDomOut: runexisNumbers.smsDomOut,
-          smsIntOut: runexisNumbers.smsIntOut,
-        })
-        .from(runexisNumbers)
-        .where(inArray(runexisNumbers.phoneNumber, uniquePhones));
+  if (uniquePhones.length > 0) {
+    const existingNums = await tx
+      .select({
+        phoneNumber: runexisNumbers.phoneNumber,
+        smsDomOut: runexisNumbers.smsDomOut,
+        smsIntOut: runexisNumbers.smsIntOut,
+      })
+      .from(runexisNumbers)
+      .where(inArray(runexisNumbers.phoneNumber, uniquePhones));
 
-      const existingMap = new Map(existingNums.map((r) => [r.phoneNumber, r]));
-      const missing = uniquePhones.filter((p) => !existingMap.has(p));
-      if (missing.length > 0) {
-        throw badRequest(`Номера не найдены в справочнике: ${missing.join(', ')}`);
-      }
-
-      const nonSms = uniquePhones.filter((p) => !canSendSms(existingMap.get(p)!));
-      if (nonSms.length > 0) {
-        throw badRequest(
-          `Номера не поддерживают отправку исходящих SMS: ${nonSms.join(', ')}`,
-        );
-      }
-
-      const conflicting = await tx
-        .select({
-          phoneNumber: clientNumbers.phoneNumber,
-          clientId: clientNumbers.clientId,
-        })
-        .from(clientNumbers)
-        .where(
-          and(
-            inArray(clientNumbers.phoneNumber, uniquePhones),
-            isNull(clientNumbers.unassignedAt),
-            ne(clientNumbers.clientId, clientId),
-          ),
-        );
-
-      if (conflicting.length > 0) {
-        throw conflict(
-          `Номера уже назначены другому клиенту: ${conflicting.map((c) => c.phoneNumber).join(', ')}`,
-        );
-      }
+    const existingMap = new Map(existingNums.map((r) => [r.phoneNumber, r]));
+    const missing = uniquePhones.filter((p) => !existingMap.has(p));
+    if (missing.length > 0) {
+      throw badRequest(`Номера не найдены в справочнике: ${missing.join(', ')}`);
     }
 
-    const currentActive = await tx
-      .select()
+    const nonSms = uniquePhones.filter((p) => !canSendSms(existingMap.get(p)!));
+    if (nonSms.length > 0) {
+      throw badRequest(
+        `Номера не поддерживают отправку исходящих SMS: ${nonSms.join(', ')}`,
+      );
+    }
+
+    const conflicting = await tx
+      .select({
+        phoneNumber: clientNumbers.phoneNumber,
+        clientId: clientNumbers.clientId,
+      })
       .from(clientNumbers)
-      .where(and(eq(clientNumbers.clientId, clientId), isNull(clientNumbers.unassignedAt)));
+      .where(
+        and(
+          inArray(clientNumbers.phoneNumber, uniquePhones),
+          isNull(clientNumbers.unassignedAt),
+          ne(clientNumbers.clientId, clientId),
+        ),
+      );
 
-    const currentSet = new Set(currentActive.map((r) => r.phoneNumber));
-    const targetSet = new Set(uniquePhones);
-
-    const toUnassign = currentActive.filter((r) => !targetSet.has(r.phoneNumber));
-    const toAssign = uniquePhones.filter((p) => !currentSet.has(p));
-
-    if (toUnassign.length > 0) {
-      await tx
-        .update(clientNumbers)
-        .set({ unassignedAt: new Date() })
-        .where(
-          inArray(
-            clientNumbers.id,
-            toUnassign.map((r) => r.id),
-          ),
-        );
+    if (conflicting.length > 0) {
+      throw conflict(
+        `Номера уже назначены другому клиенту: ${conflicting.map((c) => c.phoneNumber).join(', ')}`,
+      );
     }
+  }
 
-    for (const phone of toAssign) {
-      await tx.insert(clientNumbers).values({
-        clientId,
-        phoneNumber: phone,
-      });
-    }
+  const currentActive = await tx
+    .select()
+    .from(clientNumbers)
+    .where(and(eq(clientNumbers.clientId, clientId), isNull(clientNumbers.unassignedAt)));
 
-    return uniquePhones;
-  });
+  const currentSet = new Set(currentActive.map((r) => r.phoneNumber));
+  const targetSet = new Set(uniquePhones);
+
+  const toUnassign = currentActive.filter((r) => !targetSet.has(r.phoneNumber));
+  const toAssign = uniquePhones.filter((p) => !currentSet.has(p));
+
+  if (toUnassign.length > 0) {
+    await tx
+      .update(clientNumbers)
+      .set({ unassignedAt: new Date() })
+      .where(
+        inArray(
+          clientNumbers.id,
+          toUnassign.map((r) => r.id),
+        ),
+      );
+  }
+
+  for (const phone of toAssign) {
+    await tx.insert(clientNumbers).values({
+      clientId,
+      phoneNumber: phone,
+    });
+  }
+
+  return uniquePhones;
+}
+
+export async function setClientNumbers(
+  db: Database,
+  clientId: number,
+  phoneNumbers: string[],
+): Promise<string[]> {
+  return db.transaction(async (tx) => setClientNumbersInTx(tx, clientId, phoneNumbers));
 }
 
 export async function getClientActiveNumber(

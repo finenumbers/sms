@@ -80,10 +80,12 @@ export async function logAdminAudit(
 }
 
 export function clearSessionCookie(reply: FastifyReply, cookieName: string): void {
+  const cfg = getConfig();
   reply.clearCookie(cookieName, {
     path: '/',
     httpOnly: true,
     sameSite: 'lax',
+    secure: Boolean(cfg.COOKIE_SECURE),
   });
 }
 

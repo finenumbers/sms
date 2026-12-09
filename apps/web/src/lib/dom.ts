@@ -17,15 +17,6 @@ export function formatDateTime(input: string | Date | null | undefined): string 
   return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} / ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-export function formatPhoneDisplay(phone: string | null | undefined): string {
-  if (!phone) return '—';
-  const digits = phone.replace(/\D/g, '');
-  if (digits.length === 11 && digits.startsWith('7')) {
-    return `+7 (${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7, 9)}-${digits.slice(9, 11)}`;
-  }
-  return phone;
-}
-
 export function renderStatusBadge(status: string): string {
   const map: Record<string, { label: string; variant: 'success' | 'danger' | 'warning' | 'neutral' }> = {
     queued: { label: 'В очереди', variant: 'warning' },

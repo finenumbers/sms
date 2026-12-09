@@ -646,18 +646,20 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(Number(balFinal.balanceKopeks)).toBe(initialBalance - 700);
   });
 
-  it('parses XLSX, skips invalid/duplicate/missing-variable rows, and launches bulk campaign', async () => {
+  it('parses XLSX, cleans duplicate DEF numbers, skips missing-variable rows, and blocks non-DEF/unnormalizable uploads', async () => {
     await seedTestClientFixture(100000);
     const clientAuth = await loginAsClient();
 
+    // 1. Clean DEF file with duplicates (different formats), blank row, and missing template variable -> succeeds
     const wb = new ExcelJS.Workbook();
     const ws = wb.addWorksheet('Sheet1');
     ws.addRow(['phone', 'name', 'code']);
-    ws.addRow(['+7 (999) 111-22-33', 'Анна', '1111']); // valid (1 PDU)
-    ws.addRow(['89991112233', 'Анна дубль', '2222']); // duplicate -> skip
-    ws.addRow(['12345', 'Плохой номер', '3333']); // invalid phone -> skip
+    ws.addRow(['+7 (999) 111-22-33', 'Анна', '1111']); // valid DEF (1 PDU)
+    ws.addRow(['89991112233', 'Анна дубль 1', '2222']); // duplicate -> cleaned
+    ws.addRow(['9991112233', 'Анна дубль 2', '2223']); // duplicate -> cleaned
+    ws.addRow(['', '', '']); // empty row -> stripped on parse
     ws.addRow(['79994445566', '', '4444']); // missing {{name}} -> skip
-    ws.addRow(['79997778899', 'Борис', '5555']); // valid (1 PDU)
+    ws.addRow(['79997778899', 'Борис', '5555']); // valid DEF (1 PDU)
     const buffer = Buffer.from(await wb.xlsx.writeBuffer());
 
     const { boundary, payload } = buildMultipartForm('contacts.xlsx', buffer);
@@ -677,6 +679,7 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(parsed.detectedPhoneColumn).toBe('phone');
     expect(parsed.columns).toEqual(['phone', 'name', 'code']);
     expect(parsed.totalRows).toBe(5);
+    expect(parsed.emptyRowsRemoved).toBe(1);
 
     const launchRes = await instance!.app.inject({
       method: 'POST',
@@ -698,8 +701,8 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(launched.campaign.validRows).toBe(2);
     expect(launched.campaign.skippedRows).toBe(3);
     expect(launched.skipReasons).toMatchObject({
-      invalidPhone: 1,
-      duplicatePhone: 1,
+      invalidPhone: 0,
+      duplicatePhone: 2,
       missingVariables: 1,
     });
     expect(launched.campaign.estimatedCostKopeks).toBe(700); // 2 * 350
@@ -711,6 +714,79 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     });
     expect(campGetRes.statusCode).toBe(200);
     expect(campGetRes.json().validRows).toBe(2);
+
+    // 2. Upload with non-DEF Russian ABC, international, and unnormalizable phone -> launch strictly blocked (400)
+    const badWb = new ExcelJS.Workbook();
+    const badWs = badWb.addWorksheet('Sheet1');
+    badWs.addRow(['phone', 'name']);
+    badWs.addRow(['+7 (999) 111-22-33', 'Анна']);
+    badWs.addRow(['+7 (495) 123-45-67', 'Городской']);
+    badWs.addRow(['+375 (29) 123-45-67', 'Международный']);
+    badWs.addRow(['12345', 'Невалидный']);
+    const badBuf = Buffer.from(await badWb.xlsx.writeBuffer());
+    const badForm = buildMultipartForm('bad-contacts.xlsx', badBuf);
+
+    const badParseRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/parse-xlsx',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+        'content-type': `multipart/form-data; boundary=${badForm.boundary}`,
+      },
+      payload: badForm.payload,
+    });
+    expect(badParseRes.statusCode).toBe(200);
+    const badParsed = badParseRes.json();
+
+    const blockedLaunchRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/launch',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        uploadId: badParsed.uploadId,
+        name: 'Должна заблокироваться',
+        senderNumber: '79391125968',
+        phoneColumn: 'phone',
+        templateText: 'Привет, {{name}}!',
+      },
+    });
+    expect(blockedLaunchRes.statusCode).toBe(400);
+    const blockedBody = blockedLaunchRes.json();
+    expect(blockedBody.code).toBe('INVALID_RECIPIENT_PHONES');
+    expect(blockedBody.details).toMatchObject({
+      issuesCount: 3,
+      notDefCount: 1,
+      notRussianCount: 1,
+      invalidFormatCount: 1,
+    });
+
+    // 3. Single SMS strictly enforces Russian DEF recipients
+    for (const [badRecipient, expectedCode] of [
+      ['+7 (495) 123-45-67', 'NON_DEF_RECIPIENT'],
+      ['8 (800) 555-35-35', 'NON_DEF_RECIPIENT'],
+      ['+375 (29) 123-45-67', 'NON_DEF_RECIPIENT'],
+      ['12345', 'INVALID_RECIPIENT_PHONE'],
+    ] as const) {
+      const singleBad = await instance!.app.inject({
+        method: 'POST',
+        url: '/api/client/outgoing/single',
+        headers: {
+          cookie: clientAuth.cookie,
+          'x-csrf-token': clientAuth.csrfToken,
+        },
+        payload: {
+          senderNumber: '79391125968',
+          recipientNumber: badRecipient,
+          text: 'Тест DEF',
+        },
+      });
+      expect(singleBad.statusCode).toBe(400);
+      expect(singleBad.json().code).toBe(expectedCode);
+    }
   });
 
   it('enforces tenant isolation, CSRF protection, white-label responses, inbound webhooks, and live-only settings', async () => {

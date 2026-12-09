@@ -4,7 +4,7 @@ import {
   formatKopeks,
   formatPhoneDisplay,
   hasTemplateVariables,
-  normalizePhone,
+  validateRussianDefRecipient,
   type ClientOutgoingMessageDto,
   type PaginatedResponse,
   type PhoneCarrierInfoDto,
@@ -106,11 +106,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
               Отправить
             </button>
             <span class="fn-field-hint">
-              Тариф «${escapeHtml(me.client.tariff.name)}»: ${escapeHtml(formatKopeks(me.client.tariff.priceRuKopeks))} / PDU (РФ)${
-                me.client.tariff.allowIntl && me.client.tariff.priceIntlKopeks != null
-                  ? `, ${escapeHtml(formatKopeks(me.client.tariff.priceIntlKopeks))} / PDU (межд.)`
-                  : ''
-              }
+              Тариф «${escapeHtml(me.client.tariff.name)}»: ${escapeHtml(formatKopeks(me.client.tariff.priceRuKopeks))} / PDU (РФ, только DEF-номера +7 9XX)
             </span>
           </div>
         </form>
@@ -311,43 +307,37 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     // Warn if user enters {{variable}} in single SMS
     varsWarning.hidden = !(text.includes('{{') || hasTemplateVariables(text));
 
-    // Validate recipient phone
-    let direction: 'ru' | 'intl' = 'ru';
+    // Validate recipient phone (strictly Russian DEF: +7 9XX XXX-XX-XX)
     let phoneError: string | null = null;
     let validNormalized: string | null = null;
     let validDirection: 'ru' | 'intl' | null = null;
     if (recipientRaw.length > 0) {
-      const norm = normalizePhone(recipientRaw);
-      if (!norm.valid || !norm.normalized || !norm.direction) {
-        phoneError = norm.error || 'Некорректный номер получателя';
+      const check = validateRussianDefRecipient(recipientRaw);
+      if (!check.valid || !check.normalized || !check.direction) {
+        phoneError =
+          check.error || 'Отправка разрешена только на российские DEF-номера (+7 9XX XXX-XX-XX)';
         recipientHint.textContent = phoneError;
         recipientHint.style.color = 'var(--fn-danger)';
       } else {
-        direction = norm.direction;
-        validNormalized = norm.normalized;
-        validDirection = norm.direction;
-        recipientHint.textContent =
-          norm.direction === 'ru'
-            ? `Нормализовано: ${formatPhoneDisplay(norm.normalized)} (РФ)`
-            : `Нормализовано: ${formatPhoneDisplay(norm.normalized)} (Международный)`;
+        validNormalized = check.normalized;
+        validDirection = 'ru';
+        recipientHint.textContent = `Нормализовано: ${formatPhoneDisplay(check.normalized)} (РФ, DEF)`;
         recipientHint.style.color = 'var(--fn-muted)';
       }
     } else {
-      recipientHint.textContent = '';
+      recipientHint.textContent = 'Только российские мобильные DEF-номера (+7 9XX XXX-XX-XX)';
+      recipientHint.style.color = 'var(--fn-muted)';
     }
 
     scheduleCarrierLookup(validNormalized, validDirection);
 
-    let pricePerPdu = me.client.tariff.priceRuKopeks;
-    let directionBlockedMsg: string | null = null;
-    if (direction === 'intl') {
-      if (!me.client.tariff.allowIntl || me.client.tariff.priceIntlKopeks == null) {
-        directionBlockedMsg = 'Международные направления недоступны на вашем тарифе';
-      } else {
-        pricePerPdu = me.client.tariff.priceIntlKopeks;
-      }
-    }
+    const selectedSender = numbers.find((n) => n.phoneNumber === senderSelect.value) ?? null;
+    const senderBlockedMsg =
+      selectedSender && !selectedSender.smsDomOut
+        ? 'На выбранном номере отправителя не подключена отправка SMS по РФ'
+        : null;
 
+    const pricePerPdu = me.client.tariff.priceRuKopeks;
     const estimatedCost = calculateSmsCostKopeks(analysis.pduCount, pricePerPdu);
     const available = ctx.me.client.availableKopeks;
 
@@ -358,9 +348,12 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     calcRem.textContent = String(analysis.remainingInSegment);
     calcCost.textContent = `К резервированию: ${formatKopeks(estimatedCost)}`;
 
-    if (directionBlockedMsg) {
+    if (phoneError) {
       balanceWarning.hidden = false;
-      balanceWarning.textContent = directionBlockedMsg;
+      balanceWarning.textContent = `Отправка заблокирована: ${phoneError}`;
+    } else if (senderBlockedMsg) {
+      balanceWarning.hidden = false;
+      balanceWarning.textContent = `Отправка заблокирована: ${senderBlockedMsg}`;
     } else if (estimatedCost > available) {
       balanceWarning.hidden = false;
       balanceWarning.textContent = `Недостаточно доступных средств: требуется ${formatKopeks(estimatedCost)}, доступно ${formatKopeks(available)}.`;
@@ -375,7 +368,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
       Boolean(senderSelect.value) &&
       recipientRaw.length > 0 &&
       !phoneError &&
-      !directionBlockedMsg &&
+      !senderBlockedMsg &&
       analysis.pduCount > 0 &&
       estimatedCost <= available;
 
@@ -486,11 +479,14 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     if (sendBtn.disabled) return;
 
     const senderNumber = senderSelect.value;
-    const recipientNorm = normalizePhone(recipientInput.value.trim());
+    const recipientCheck = validateRussianDefRecipient(recipientInput.value.trim());
     const text = textArea.value;
 
-    if (!recipientNorm.valid || !recipientNorm.normalized) {
-      showToast(recipientNorm.error || 'Некорректный номер получателя', 'danger');
+    if (!recipientCheck.valid || !recipientCheck.normalized) {
+      showToast(
+        recipientCheck.error || 'Отправка разрешена только на российские DEF-номера (+7 9XX XXX-XX-XX)',
+        'danger',
+      );
       return;
     }
 
@@ -503,7 +499,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
         method: 'POST',
         body: {
           senderNumber,
-          recipientNumber: recipientNorm.normalized,
+          recipientNumber: recipientCheck.normalized,
           text,
         },
       });

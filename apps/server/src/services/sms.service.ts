@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
 import {
+  analyzeBulkPhoneColumn,
   analyzeSmsText,
   calculateSmsCostKopeks,
   normalizePhone,
   renderTemplate,
+  validateRussianDefRecipient,
   type AdminQueueJobDto,
   type AdminSmsTaskDetailDto,
   type AdminSmsTaskDto,
@@ -225,6 +227,7 @@ export async function parseXlsxUpload(
   }
 
   const rows: Record<string, string>[] = [];
+  let emptyRowsRemoved = 0;
   const maxRows = settings.maxXlsxRows;
 
   for (let rowNum = 2; rowNum <= worksheet.rowCount; rowNum += 1) {
@@ -238,7 +241,10 @@ export async function parseXlsxUpload(
       if (value.length > 0) hasAnyValue = true;
     }
 
-    if (!hasAnyValue) continue;
+    if (!hasAnyValue) {
+      emptyRowsRemoved += 1;
+      continue;
+    }
     rows.push(record);
 
     if (rows.length > maxRows) {
@@ -264,6 +270,7 @@ export async function parseXlsxUpload(
     columns,
     detectedPhoneColumn,
     totalRows: rows.length,
+    emptyRowsRemoved,
     rows,
     createdAtMs: Date.now(),
   });
@@ -274,6 +281,7 @@ export async function parseXlsxUpload(
     columns,
     detectedPhoneColumn,
     totalRows: rows.length,
+    emptyRowsRemoved,
     rows,
     maxSmsPdu: settings.maxSmsPdu,
   };
@@ -358,16 +366,18 @@ export async function sendSingleSms(
     throw forbidden('Выбранный номер отправителя не закреплён за вашим аккаунтом');
   }
 
-  const phone = normalizePhone(params.recipientNumber);
+  const phone = validateRussianDefRecipient(params.recipientNumber);
   if (!phone.valid || !phone.normalized || !phone.direction) {
-    throw badRequest(phone.error ?? 'Некорректный номер получателя');
+    const errCode =
+      phone.rejectReason === 'invalid_format' ? 'INVALID_RECIPIENT_PHONE' : 'NON_DEF_RECIPIENT';
+    throw badRequest(
+      phone.error ?? 'Отправка разрешена только на российские DEF-номера (+7 9XX XXX-XX-XX)',
+      errCode,
+    );
   }
 
-  if (phone.direction === 'ru' && !sender.smsDomOut) {
+  if (!sender.smsDomOut) {
     throw badRequest('На выбранном номере не подключена отправка SMS по РФ');
-  }
-  if (phone.direction === 'intl' && !sender.smsIntOut) {
-    throw badRequest('На выбранном номере не подключена международная отправка SMS');
   }
 
   // Strictly NO variable evaluation in single SMS
@@ -543,43 +553,46 @@ export async function launchCampaign(
     costKopeks: number;
   }
 
+  const phoneAnalysis = analyzeBulkPhoneColumn(upload.rows, params.phoneColumn);
+  if (phoneAnalysis.hasBlockingIssues) {
+    throw badRequest(
+      phoneAnalysis.blockingSummary ??
+        'Запуск рассылки заблокирован: в файле есть номера, не соответствующие формату российских DEF-номеров (+7 9XX XXX-XX-XX)',
+      'INVALID_RECIPIENT_PHONES',
+      {
+        issuesCount: phoneAnalysis.issues.length,
+        invalidFormatCount: phoneAnalysis.invalidFormatCount,
+        notRussianCount: phoneAnalysis.notRussianCount,
+        notDefCount: phoneAnalysis.notDefCount,
+        sampleIssues: phoneAnalysis.issues.slice(0, 20),
+      },
+    );
+  }
+
+  if (!sender.smsDomOut) {
+    throw badRequest(
+      'На выбранном номере отправителя не подключена отправка SMS по РФ',
+      'DIRECTION_NOT_ALLOWED',
+    );
+  }
+
+  const pricePerPdu = getPriceForDirection(clientRow.tariff, 'ru');
+  if (pricePerPdu === null) {
+    throw badRequest('Тариф клиента не поддерживает отправку SMS по РФ', 'DIRECTION_NOT_ALLOWED');
+  }
+
   const prepared: PreparedRow[] = [];
-  const seenPhones = new Set<string>();
   const skipReasons = {
     invalidPhone: 0,
-    duplicatePhone: 0,
+    duplicatePhone: phoneAnalysis.duplicates.length,
     missingVariables: 0,
     directionNotAllowed: 0,
     pduLimitExceeded: 0,
     emptyText: 0,
   };
 
-  for (const row of upload.rows) {
-    const rawPhone = row[params.phoneColumn] ?? '';
-    const phone = normalizePhone(rawPhone);
-    if (!phone.valid || !phone.normalized || !phone.direction) {
-      skipReasons.invalidPhone += 1;
-      continue;
-    }
-    if (seenPhones.has(phone.normalized)) {
-      skipReasons.duplicatePhone += 1;
-      continue;
-    }
-    if (
-      (phone.direction === 'ru' && !sender.smsDomOut) ||
-      (phone.direction === 'intl' && !sender.smsIntOut)
-    ) {
-      skipReasons.directionNotAllowed += 1;
-      continue;
-    }
-
-    const pricePerPdu = getPriceForDirection(clientRow.tariff, phone.direction);
-    if (pricePerPdu === null) {
-      skipReasons.directionNotAllowed += 1;
-      continue;
-    }
-
-    const rendered = renderTemplate(params.templateText, row);
+  for (const cleaned of phoneAnalysis.uniqueValidRows) {
+    const rendered = renderTemplate(params.templateText, cleaned.row);
     if (rendered.missingVars.length > 0) {
       skipReasons.missingVariables += 1;
       continue;
@@ -595,10 +608,9 @@ export async function launchCampaign(
       continue;
     }
 
-    seenPhones.add(phone.normalized);
     prepared.push({
-      recipientNumber: phone.normalized,
-      direction: phone.direction,
+      recipientNumber: cleaned.normalizedPhone,
+      direction: 'ru',
       text: rendered.text,
       estimatedPdu: pduInfo.pduCount,
       pricePerPduKopeks: pricePerPdu,

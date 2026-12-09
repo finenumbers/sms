@@ -1,9 +1,9 @@
 import {
+  analyzeBulkPhoneColumn,
   analyzeSmsText,
   calculateSmsCostKopeks,
   formatKopeks,
   formatPhoneDisplay,
-  normalizePhone,
   renderTemplate,
   type ClientCampaignDto,
   type PaginatedResponse,
@@ -23,16 +23,10 @@ import {
 } from '../lib/dom';
 import type { ClientAppContext } from './main';
 
-interface SkippedRowInfo {
+interface TemplateSkippedRowInfo {
   rowNum: number;
   phoneRaw: string;
-  reason:
-    | 'invalid_phone'
-    | 'duplicate'
-    | 'missing_var'
-    | 'direction_disallowed'
-    | 'empty_text'
-    | 'pdu_limit_exceeded';
+  reason: 'missing_var' | 'empty_text' | 'pdu_limit_exceeded';
   detail: string;
 }
 
@@ -170,7 +164,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         <div id="bulk-dropzone" class="fn-dropzone" tabindex="0" role="button" aria-label="Загрузить XLSX файл">
           <input type="file" id="bulk-file-input" accept=".xlsx" hidden />
           <div class="fn-dropzone-title" id="bulk-dropzone-title">Перетащите .xlsx файл сюда или нажмите для выбора</div>
-          <div class="fn-dropzone-sub" id="bulk-dropzone-sub">Первая строка файла используется как заголовки колонок (например: phone, name, code)</div>
+          <div class="fn-dropzone-sub" id="bulk-dropzone-sub">Первая строка — заголовки колонок (например: phone, name, code). Разрешены только российские DEF-номера (+7 9XX), дубликаты очищаются автоматически</div>
         </div>
 
         <div id="bulk-editor" class="fn-form-stack" hidden>
@@ -194,6 +188,22 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
               placeholder="Здравствуйте, {{name}}! Ваш код подтверждения: {{code}}"
             ></textarea>
           </label>
+
+          <div id="bulk-phone-summary" class="fn-alert" hidden></div>
+
+          <div id="bulk-blocking-box" hidden>
+            <details class="fn-details" open>
+              <summary id="bulk-blocking-summary" style="color:var(--fn-danger)"></summary>
+              <div id="bulk-blocking-content" style="margin-top:10px;font-size:12.5px"></div>
+            </details>
+          </div>
+
+          <div id="bulk-duplicates-box" hidden>
+            <details class="fn-details">
+              <summary id="bulk-duplicates-summary"></summary>
+              <div id="bulk-duplicates-content" style="margin-top:10px;font-size:12.5px"></div>
+            </details>
+          </div>
 
           <div class="fn-kpi-grid" id="bulk-kpis">
             <div class="fn-kpi-card">
@@ -324,6 +334,14 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const kpiCostCard = container.querySelector<HTMLElement>('#kpi-cost-card')!;
   const kpiAvail = container.querySelector<HTMLElement>('#kpi-avail')!;
 
+  const phoneSummaryEl = container.querySelector<HTMLElement>('#bulk-phone-summary')!;
+  const blockingBox = container.querySelector<HTMLElement>('#bulk-blocking-box')!;
+  const blockingSummary = container.querySelector<HTMLElement>('#bulk-blocking-summary')!;
+  const blockingContent = container.querySelector<HTMLElement>('#bulk-blocking-content')!;
+  const duplicatesBox = container.querySelector<HTMLElement>('#bulk-duplicates-box')!;
+  const duplicatesSummary = container.querySelector<HTMLElement>('#bulk-duplicates-summary')!;
+  const duplicatesContent = container.querySelector<HTMLElement>('#bulk-duplicates-content')!;
+
   const skippedBox = container.querySelector<HTMLElement>('#bulk-skipped-box')!;
   const skippedSummary = container.querySelector<HTMLElement>('#bulk-skipped-summary')!;
   const skippedContent = container.querySelector<HTMLElement>('#bulk-skipped-content')!;
@@ -382,165 +400,203 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
     const phoneCol = phoneColSelect.value;
     const templateText = templateTextarea.value;
-    const seenPhones = new Set<string>();
+    const phoneAnalysis = analyzeBulkPhoneColumn(parsedFile.rows, phoneCol);
+    const emptyRowsRemoved = parsedFile.emptyRowsRemoved ?? 0;
 
     let validCount = 0;
     let totalPdu = 0;
     let totalCostKopeks = 0;
-    const skipped: SkippedRowInfo[] = [];
+    const templateSkipped: TemplateSkippedRowInfo[] = [];
     const previews: PreviewRowInfo[] = [];
 
     const tariff = me.client.tariff;
     const selectedSender = numbers.find((n) => n.phoneNumber === senderSelect.value) ?? null;
+    const senderBlockedMsg =
+      selectedSender && !selectedSender.smsDomOut
+        ? 'Запуск рассылки заблокирован: на выбранном номере отправителя не подключена отправка SMS по РФ.'
+        : null;
     const maxSmsPdu = parsedFile.maxSmsPdu ?? 10;
     const hasTemplate = templateText.trim().length > 0;
 
-    parsedFile.rows.forEach((row, idx) => {
-      const rowNum = idx + 2; // 1-based header + data row
-      const phoneRaw = String(row[phoneCol] ?? '').trim();
-      const norm = normalizePhone(phoneRaw);
+    // 1. Phone validation & deduplication summary banner
+    const summaryStats: string[] = [
+      `строк в файле: ${phoneAnalysis.totalRows}`,
+      `уникальных DEF-номеров: ${phoneAnalysis.uniqueValidRows.length}`,
+      `очищено дубликатов: ${phoneAnalysis.duplicates.length}`,
+    ];
+    if (emptyRowsRemoved > 0) {
+      summaryStats.push(`пустых строк удалено: ${emptyRowsRemoved}`);
+    }
 
-      if (!norm.valid || !norm.normalized || !norm.direction) {
-        skipped.push({
-          rowNum,
-          phoneRaw,
-          reason: 'invalid_phone',
-          detail: norm.error || 'Некорректный номер телефона',
-        });
-        return;
+    phoneSummaryEl.hidden = false;
+    if (phoneAnalysis.hasBlockingIssues) {
+      phoneSummaryEl.dataset.variant = 'danger';
+      phoneSummaryEl.innerHTML = `
+        <strong>${escapeHtml(phoneAnalysis.blockingSummary ?? 'Обнаружены некорректные или не-DEF номера')}</strong>
+        <div class="fn-field-hint" style="margin-top:4px;color:inherit">
+          Сводка проверки файла: ${escapeHtml(summaryStats.join(' · '))} · проблемных номеров: ${phoneAnalysis.issues.length}.
+        </div>
+      `;
+
+      blockingBox.hidden = false;
+      const reasonParts: string[] = [];
+      if (phoneAnalysis.notDefCount > 0) {
+        reasonParts.push(`не DEF-номера РФ: ${phoneAnalysis.notDefCount}`);
       }
-
-      if (seenPhones.has(norm.normalized)) {
-        skipped.push({
-          rowNum,
-          phoneRaw: formatPhoneDisplay(norm.normalized),
-          reason: 'duplicate',
-          detail: `Дубликат номера ${formatPhoneDisplay(norm.normalized)}`,
-        });
-        return;
+      if (phoneAnalysis.notRussianCount > 0) {
+        reasonParts.push(`международные/нероссийские: ${phoneAnalysis.notRussianCount}`);
       }
+      if (phoneAnalysis.invalidFormatCount > 0) {
+        reasonParts.push(`не удалось нормализовать: ${phoneAnalysis.invalidFormatCount}`);
+      }
+      blockingSummary.textContent = `Блокирующие ошибки номеров: ${phoneAnalysis.issues.length} (${reasonParts.join(', ')})`;
 
-      if (selectedSender) {
-        if (norm.direction === 'ru' && !selectedSender.smsDomOut) {
-          skipped.push({
-            rowNum,
-            phoneRaw: formatPhoneDisplay(norm.normalized),
-            reason: 'direction_disallowed',
-            detail: 'На выбранном номере не подключена отправка SMS по РФ',
-          });
-          return;
+      const issueSample = phoneAnalysis.issues.slice(0, 30);
+      blockingContent.innerHTML = `
+        <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px">
+          ${issueSample
+            .map(
+              (item) =>
+                `<li>Строка ${item.rowNum} (<code>${escapeHtml(item.rawPhone || 'пусто')}</code>): ${escapeHtml(item.detail)}</li>`,
+            )
+            .join('')}
+        </ul>
+        ${
+          phoneAnalysis.issues.length > issueSample.length
+            ? `<div class="fn-field-hint" style="margin-top:6px">И ещё ${phoneAnalysis.issues.length - issueSample.length} проблемных строк…</div>`
+            : ''
         }
-        if (norm.direction === 'intl' && !selectedSender.smsIntOut) {
-          skipped.push({
-            rowNum,
-            phoneRaw: formatPhoneDisplay(norm.normalized),
-            reason: 'direction_disallowed',
-            detail: 'На выбранном номере не подключена международная отправка SMS',
+      `;
+    } else {
+      blockingBox.hidden = true;
+      if (phoneAnalysis.duplicates.length > 0) {
+        phoneSummaryEl.dataset.variant = 'warning';
+        phoneSummaryEl.innerHTML = `
+          <strong>Проверка DEF пройдена, дубликаты автоматически очищены.</strong>
+          <div class="fn-field-hint" style="margin-top:4px;color:inherit">
+            Сводка: ${escapeHtml(summaryStats.join(' · '))}. Все номера нормализованы в формат российских DEF-номеров (+7 9XX XXX-XX-XX).
+          </div>
+        `;
+      } else {
+        phoneSummaryEl.dataset.variant = 'success';
+        phoneSummaryEl.innerHTML = `
+          <strong>Проверка DEF пройдена: все ${phoneAnalysis.uniqueValidRows.length} номеров соответствуют российским DEF-номерам (+7 9XX XXX-XX-XX), дубликатов не найдено.</strong>
+          ${
+            emptyRowsRemoved > 0
+              ? `<div class="fn-field-hint" style="margin-top:4px;color:inherit">Очищено пустых строк при загрузке: ${emptyRowsRemoved}.</div>`
+              : ''
+          }
+        `;
+      }
+    }
+
+    // 2. Cleaned duplicates info block (informational, non-blocking)
+    if (phoneAnalysis.duplicates.length > 0) {
+      duplicatesBox.hidden = false;
+      duplicatesSummary.textContent = `Очищено дубликатов: ${phoneAnalysis.duplicates.length} (лишние записи автоматически исключены, оставлено первое вхождение)`;
+      const dupSample = phoneAnalysis.duplicates.slice(0, 30);
+      duplicatesContent.innerHTML = `
+        <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px">
+          ${dupSample
+            .map((d) => {
+              const formatted = formatPhoneDisplay(d.normalized);
+              const rawNote =
+                d.rawPhone && d.rawPhone !== formatted ? ` (в файле: ${escapeHtml(d.rawPhone)})` : '';
+              return `<li>Строка ${d.rowNum}: ${escapeHtml(formatted)}${rawNote} — дубликат строки ${d.firstRowNum}</li>`;
+            })
+            .join('')}
+        </ul>
+        ${
+          phoneAnalysis.duplicates.length > dupSample.length
+            ? `<div class="fn-field-hint" style="margin-top:6px">И ещё ${phoneAnalysis.duplicates.length - dupSample.length} дубликатов…</div>`
+            : ''
+        }
+      `;
+    } else {
+      duplicatesBox.hidden = true;
+    }
+
+    // 3. Evaluate template, PDU, cost, and preview on cleaned unique DEF rows (only when not blocked)
+    if (!phoneAnalysis.hasBlockingIssues && !senderBlockedMsg && hasTemplate) {
+      for (const cleaned of phoneAnalysis.uniqueValidRows) {
+        const rendered = renderTemplate(templateText, cleaned.row);
+        if (rendered.missingVars.length > 0) {
+          templateSkipped.push({
+            rowNum: cleaned.rowNum,
+            phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
+            reason: 'missing_var',
+            detail: `Пустые переменные: ${rendered.missingVars.map((v) => `{{${v}}}`).join(', ')}`,
           });
-          return;
+          continue;
+        }
+
+        const analysis = analyzeSmsText(rendered.text);
+        if (analysis.pduCount < 1) {
+          templateSkipped.push({
+            rowNum: cleaned.rowNum,
+            phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
+            reason: 'empty_text',
+            detail: 'Пустой итоговый текст SMS',
+          });
+          continue;
+        }
+
+        if (analysis.pduCount > maxSmsPdu) {
+          templateSkipped.push({
+            rowNum: cleaned.rowNum,
+            phoneRaw: formatPhoneDisplay(cleaned.normalizedPhone),
+            reason: 'pdu_limit_exceeded',
+            detail: `Превышен лимит сегментов (${analysis.pduCount} PDU, максимум ${maxSmsPdu})`,
+          });
+          continue;
+        }
+
+        const rowCost = calculateSmsCostKopeks(analysis.pduCount, tariff.priceRuKopeks);
+        validCount += 1;
+        totalPdu += analysis.pduCount;
+        totalCostKopeks += rowCost;
+
+        if (previews.length < 5) {
+          previews.push({
+            rowNum: cleaned.rowNum,
+            phone: cleaned.normalizedPhone,
+            direction: 'ru',
+            text: rendered.text,
+            encoding: analysis.encoding,
+            pdu: analysis.pduCount,
+            costKopeks: rowCost,
+          });
         }
       }
+    }
 
-      if (norm.direction === 'intl' && (!tariff.allowIntl || tariff.priceIntlKopeks == null)) {
-        skipped.push({
-          rowNum,
-          phoneRaw: formatPhoneDisplay(norm.normalized),
-          reason: 'direction_disallowed',
-          detail: 'Международное направление недоступно по тарифу',
-        });
-        return;
-      }
-
-      if (!hasTemplate) {
-        seenPhones.add(norm.normalized);
-        return;
-      }
-
-      const rendered = renderTemplate(templateText, row);
-      if (rendered.missingVars.length > 0) {
-        skipped.push({
-          rowNum,
-          phoneRaw: formatPhoneDisplay(norm.normalized),
-          reason: 'missing_var',
-          detail: `Пустые переменные: ${rendered.missingVars.map((v) => `{{${v}}}`).join(', ')}`,
-        });
-        return;
-      }
-
-      const analysis = analyzeSmsText(rendered.text);
-      if (analysis.pduCount < 1) {
-        skipped.push({
-          rowNum,
-          phoneRaw: formatPhoneDisplay(norm.normalized),
-          reason: 'empty_text',
-          detail: 'Пустой итоговый текст SMS',
-        });
-        return;
-      }
-
-      if (analysis.pduCount > maxSmsPdu) {
-        skipped.push({
-          rowNum,
-          phoneRaw: formatPhoneDisplay(norm.normalized),
-          reason: 'pdu_limit_exceeded',
-          detail: `Превышен лимит сегментов (${analysis.pduCount} PDU, максимум ${maxSmsPdu})`,
-        });
-        return;
-      }
-
-      seenPhones.add(norm.normalized);
-
-      const pricePerPdu =
-        norm.direction === 'intl' && tariff.priceIntlKopeks != null
-          ? tariff.priceIntlKopeks
-          : tariff.priceRuKopeks;
-      const rowCost = calculateSmsCostKopeks(analysis.pduCount, pricePerPdu);
-
-      validCount += 1;
-      totalPdu += analysis.pduCount;
-      totalCostKopeks += rowCost;
-
-      if (previews.length < 5) {
-        previews.push({
-          rowNum,
-          phone: norm.normalized,
-          direction: norm.direction,
-          text: rendered.text,
-          encoding: analysis.encoding,
-          pdu: analysis.pduCount,
-          costKopeks: rowCost,
-        });
-      }
-    });
+    const totalSkipped = phoneAnalysis.hasBlockingIssues
+      ? phoneAnalysis.issues.length + phoneAnalysis.duplicates.length
+      : phoneAnalysis.duplicates.length + templateSkipped.length;
 
     kpiTotal.textContent = String(parsedFile.totalRows);
-    kpiValid.textContent = hasTemplate ? String(validCount) : '0';
-    kpiSkipped.textContent = String(skipped.length);
+    kpiValid.textContent =
+      !phoneAnalysis.hasBlockingIssues && hasTemplate ? String(validCount) : '0';
+    kpiSkipped.textContent = String(totalSkipped);
     kpiPdu.textContent = String(totalPdu);
     kpiCost.textContent = formatKopeks(totalCostKopeks);
 
-    // Skipped breakdown
-    if (skipped.length > 0) {
+    // 4. Template-level skipped breakdown (duplicates & blocking phones have their own dedicated blocks)
+    if (!phoneAnalysis.hasBlockingIssues && templateSkipped.length > 0) {
       skippedBox.hidden = false;
       const byReason = {
-        invalid_phone: skipped.filter((s) => s.reason === 'invalid_phone').length,
-        duplicate: skipped.filter((s) => s.reason === 'duplicate').length,
-        missing_var: skipped.filter((s) => s.reason === 'missing_var').length,
-        direction_disallowed: skipped.filter((s) => s.reason === 'direction_disallowed').length,
-        empty_text: skipped.filter((s) => s.reason === 'empty_text').length,
-        pdu_limit_exceeded: skipped.filter((s) => s.reason === 'pdu_limit_exceeded').length,
+        missing_var: templateSkipped.filter((s) => s.reason === 'missing_var').length,
+        empty_text: templateSkipped.filter((s) => s.reason === 'empty_text').length,
+        pdu_limit_exceeded: templateSkipped.filter((s) => s.reason === 'pdu_limit_exceeded').length,
       };
       const parts: string[] = [];
-      if (byReason.invalid_phone) parts.push(`невалидный номер: ${byReason.invalid_phone}`);
-      if (byReason.duplicate) parts.push(`дубликаты: ${byReason.duplicate}`);
       if (byReason.missing_var) parts.push(`пустая переменная: ${byReason.missing_var}`);
-      if (byReason.direction_disallowed) parts.push(`направление недоступно: ${byReason.direction_disallowed}`);
       if (byReason.empty_text) parts.push(`пустой текст: ${byReason.empty_text}`);
       if (byReason.pdu_limit_exceeded) parts.push(`превышен лимит PDU: ${byReason.pdu_limit_exceeded}`);
 
-      skippedSummary.textContent = `Пропущено строк: ${skipped.length} (${parts.join(', ')})`;
+      skippedSummary.textContent = `Пропущено по шаблону: ${templateSkipped.length} (${parts.join(', ')})`;
 
-      const sample = skipped.slice(0, 20);
+      const sample = templateSkipped.slice(0, 20);
       skippedContent.innerHTML = `
         <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px">
           ${sample
@@ -551,8 +607,8 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
             .join('')}
         </ul>
         ${
-          skipped.length > sample.length
-            ? `<div class="fn-field-hint" style="margin-top:6px">И ещё ${skipped.length - sample.length} строк…</div>`
+          templateSkipped.length > sample.length
+            ? `<div class="fn-field-hint" style="margin-top:6px">И ещё ${templateSkipped.length - sample.length} строк…</div>`
             : ''
         }
       `;
@@ -560,25 +616,21 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       skippedBox.hidden = true;
     }
 
-    // 5-row preview table
-    if (previews.length > 0) {
+    // 5. 5-row preview table
+    if (!phoneAnalysis.hasBlockingIssues && previews.length > 0) {
       previewSection.hidden = false;
       const pendingPhones: string[] = [];
       previewTbody.innerHTML = previews
         .map((row) => {
+          const cached = previewCarrierCache.get(row.phone);
           let carrierHtml: string;
-          if (row.direction === 'intl') {
-            carrierHtml = renderCarrierCell(null, null, { direction: 'intl' });
+          if (cached) {
+            carrierHtml = renderCarrierCell(cached.operator, cached.garTerritory, {
+              direction: 'ru',
+            });
           } else {
-            const cached = previewCarrierCache.get(row.phone);
-            if (cached) {
-              carrierHtml = renderCarrierCell(cached.operator, cached.garTerritory, {
-                direction: 'ru',
-              });
-            } else {
-              pendingPhones.push(row.phone);
-              carrierHtml = renderCarrierCell(null, null, { loading: true });
-            }
+            pendingPhones.push(row.phone);
+            carrierHtml = renderCarrierCell(null, null, { loading: true });
           }
           return `
             <tr>
@@ -602,12 +654,20 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       cancelPreviewCarrierLookup();
     }
 
-    // Balance check
-    const insufficient = totalCostKopeks > available;
+    // 6. Blocking reason / balance check right above the launch button
+    const insufficient = !phoneAnalysis.hasBlockingIssues && totalCostKopeks > available;
     kpiCostCard.classList.toggle('is-danger', insufficient);
     kpiCostCard.classList.toggle('is-accent', !insufficient);
 
-    if (insufficient) {
+    if (phoneAnalysis.hasBlockingIssues) {
+      balanceError.hidden = false;
+      balanceError.textContent =
+        phoneAnalysis.blockingSummary ??
+        'Запуск рассылки заблокирован: в файле есть номера, которые нельзя нормализовать в российские DEF-номера (+7 9XX XXX-XX-XX).';
+    } else if (senderBlockedMsg) {
+      balanceError.hidden = false;
+      balanceError.textContent = senderBlockedMsg;
+    } else if (insufficient) {
       balanceError.hidden = false;
       balanceError.textContent = `Недостаточно доступных средств для рассылки: требуется ${formatKopeks(totalCostKopeks)}, доступно ${formatKopeks(available)}.`;
     } else {
@@ -619,6 +679,8 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       isLaunching ||
       hasNoNumbers ||
       !senderSelect.value ||
+      phoneAnalysis.hasBlockingIssues ||
+      Boolean(senderBlockedMsg) ||
       !hasTemplate ||
       validCount === 0 ||
       insufficient;
@@ -656,7 +718,24 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       editor.hidden = false;
       renderVariableChips();
       recalculateAllRows();
-      showToast(`Файл «${res.filename}» загружен (${res.totalRows} строк)`, 'success');
+
+      const initialCheck = analyzeBulkPhoneColumn(res.rows, res.detectedPhoneColumn);
+      if (initialCheck.hasBlockingIssues) {
+        showToast(
+          `Файл загружен, но запуск заблокирован: найдено ${initialCheck.issues.length} невалидных или не-DEF номеров`,
+          'danger',
+        );
+      } else if (initialCheck.duplicates.length > 0) {
+        showToast(
+          `Файл «${res.filename}» загружен: ${initialCheck.uniqueValidRows.length} уникальных DEF-номеров, очищено дубликатов: ${initialCheck.duplicates.length}`,
+          'success',
+        );
+      } else {
+        showToast(
+          `Файл «${res.filename}» загружен (${initialCheck.uniqueValidRows.length} уникальных DEF-номеров)`,
+          'success',
+        );
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Не удалось разобрать XLSX-файл';
       showToast(msg, 'danger');
@@ -703,7 +782,10 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     templateTextarea.value = '';
     dropzoneTitle.textContent = 'Перетащите .xlsx файл сюда или нажмите для выбора';
     dropzoneSub.textContent =
-      'Первая строка файла используется как заголовки колонок (например: phone, name, code)';
+      'Первая строка — заголовки колонок (например: phone, name, code). Разрешены только российские DEF-номера (+7 9XX), дубликаты очищаются автоматически';
+    phoneSummaryEl.hidden = true;
+    blockingBox.hidden = true;
+    duplicatesBox.hidden = true;
     recalculateAllRows();
   };
 
@@ -846,6 +928,15 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
   launchBtn.addEventListener('click', async () => {
     if (!parsedFile || launchBtn.disabled) return;
+    const precheck = analyzeBulkPhoneColumn(parsedFile.rows, phoneColSelect.value);
+    if (precheck.hasBlockingIssues) {
+      recalculateAllRows();
+      showToast(
+        precheck.blockingSummary ?? 'В файле есть номера, не соответствующие формату российских DEF-номеров',
+        'danger',
+      );
+      return;
+    }
 
     isLaunching = true;
     launchBtn.disabled = true;

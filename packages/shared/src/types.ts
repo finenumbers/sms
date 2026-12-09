@@ -140,6 +140,7 @@ export interface ParsedXlsxResponse {
   columns: string[];
   detectedPhoneColumn: string;
   totalRows: number;
+  emptyRowsRemoved?: number;
   rows: Record<string, string>[];
   maxSmsPdu?: number;
 }

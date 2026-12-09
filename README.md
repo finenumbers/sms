@@ -54,3 +54,9 @@ npm run test:server
 # Build all workspaces
 npm run build
 ```
+
+## Production Deployment
+
+Production runs via **Portainer Stack** ([`docker-compose.prod.yml`](./docker-compose.prod.yml)), **GitHub Actions + GHCR** ([`.github/workflows/deploy.yml`](./.github/workflows/deploy.yml)), and an external **Nginx Proxy Manager**.
+
+See [`docs/DEPLOY.md`](./docs/DEPLOY.md) and [`.env.production.example`](./.env.production.example) for the complete setup, Nginx Proxy Manager configuration, PostgreSQL backups, and Runexis webhook cutover checklist.

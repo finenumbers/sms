@@ -1,0 +1,94 @@
+# Production Docker Compose for Portainer Stack + External Nginx Proxy Manager
+#
+# IMPORTANT:
+# - Always run EXACTLY 1 replica of `app` (uploadStore, login rate-limiter, and
+#   send-rate throttling use in-memory state).
+# - PostgreSQL is kept strictly on the private `internal` network with NO host
+#   ports published.
+# - Expose `app` on APP_BIND_IP:APP_PORT and restrict firewall access on that
+#   port to the external Nginx Proxy Manager IP address.
+#
+# Required environment variables (configure in Portainer Stack -> Environment variables):
+#   POSTGRES_PASSWORD, SESSION_SECRET, APP_ENCRYPTION_KEY,
+#   ADMIN_PASSWORD, WEBHOOK_SECRET
+# Optional overrides: APP_IMAGE (default ghcr.io/finenumbers/sms:latest), APP_BIND_IP, APP_PORT
+# See `.env.production.example` and `docs/DEPLOY.md` for full setup details.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-finenumbers}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-finenumbers_sms}
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-finenumbers} -d ${POSTGRES_DB:-finenumbers_sms}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  app:
+    image: ${APP_IMAGE:-ghcr.io/finenumbers/sms:latest}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${APP_BIND_IP:-0.0.0.0}:${APP_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3000
+      TZ: ${TZ:-Europe/Moscow}
+      DATABASE_URL: postgres://${POSTGRES_USER:-finenumbers}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-finenumbers_sms}
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?APP_ENCRYPTION_KEY is required}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@finenumbers.com}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
+      ADMIN_FULL_NAME: ${ADMIN_FULL_NAME:-Администратор}
+      RUNEXIS_BASE_URL: ${RUNEXIS_BASE_URL:-https://didapi.runexis.ru}
+      RUNEXIS_EMAIL: ${RUNEXIS_EMAIL:-}
+      RUNEXIS_PASSWORD: ${RUNEXIS_PASSWORD:-}
+      DLR_TTL_HOURS: ${DLR_TTL_HOURS:-48}
+      SEND_RATE_PER_SEC: ${SEND_RATE_PER_SEC:-10}
+      MAX_XLSX_ROWS: ${MAX_XLSX_ROWS:-10000}
+      MAX_SMS_PDU: ${MAX_SMS_PDU:-10}
+      POLL_INTERVAL_SEC: ${POLL_INTERVAL_SEC:-20}
+      NUMBERS_SYNC_INTERVAL_MIN: ${NUMBERS_SYNC_INTERVAL_MIN:-60}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://sms.finenumbers.com}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET is required}
+      ENABLE_WORKERS: ${ENABLE_WORKERS:-true}
+    networks:
+      - internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  postgres_data:

@@ -1,0 +1,154 @@
+name: Finenumbers SMS CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: finenumbers-sms-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Build, Typecheck & Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: finenumbers
+          POSTGRES_PASSWORD: finenumbers_ci_password
+          POSTGRES_DB: finenumbers_sms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U finenumbers -d finenumbers_sms"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Verify client white-label isolation
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const distDir = path.resolve("apps/web/dist");
+            const assetsDir = path.join(distDir, "assets");
+            const clientFiles = [
+              path.join(distDir, "index.html"),
+              path.join(distDir, "login.html"),
+              ...fs
+                .readdirSync(assetsDir)
+                .filter((name) => /\.(js|css)$/i.test(name) && !/^admin/i.test(name))
+                .map((name) => path.join(assetsDir, name)),
+            ];
+            const forbidden = /runexis|didapi/i;
+            const leaks = [];
+            for (const file of clientFiles) {
+              const body = fs.readFileSync(file, "utf8");
+              if (forbidden.test(body)) leaks.push(path.relative(distDir, file));
+            }
+            if (leaks.length > 0) {
+              console.error("White-label violation in client bundle:", leaks);
+              process.exit(1);
+            }
+            console.log("WHITE_LABEL_OK (" + clientFiles.length + " client files checked)");
+          '
+
+      - name: Run shared unit tests
+        run: npm run test:shared
+
+      - name: Run server unit & PostgreSQL integration tests
+        env:
+          NODE_ENV: test
+          ENABLE_WORKERS: 'false'
+          DATABASE_URL: postgres://finenumbers:finenumbers_ci_password@127.0.0.1:5432/finenumbers_sms
+        run: npm run test:server
+
+  publish:
+    name: Push GHCR Image & Trigger Portainer
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare image metadata
+        id: img
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          APP_VER="${SHORT_SHA}"
+          TAGS="ghcr.io/${REPO_LOWER}:sha-${SHORT_SHA}"
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAGS="${TAGS},ghcr.io/${REPO_LOWER}:latest"
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            APP_VER="${TAG_NAME}"
+            TAGS="${TAGS},ghcr.io/${REPO_LOWER}:${TAG_NAME},ghcr.io/${REPO_LOWER}:latest"
+          fi
+          echo "app_version=${APP_VER}" >> "${GITHUB_OUTPUT}"
+          echo "tags=${TAGS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Authenticate with GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.img.outputs.tags }}
+          build-args: |
+            APP_VERSION=${{ steps.img.outputs.app_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trigger Portainer stack webhook
+        env:
+          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+        run: |
+          if [ -z "${PORTAINER_WEBHOOK_URL}" ]; then
+            echo "::notice::PORTAINER_WEBHOOK_URL secret is not set; image was pushed to GHCR without triggering Portainer redeploy."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 60 -X POST "${PORTAINER_WEBHOOK_URL}"
+          echo "Portainer stack webhook triggered successfully."

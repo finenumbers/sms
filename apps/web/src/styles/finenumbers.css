@@ -1,4 +1,5 @@
 @import '@knadh/oat/oat.min.css';
+@import '@fontsource-variable/golos-text';
 
 @layer theme {
   :root {
@@ -25,6 +26,7 @@
     --sidebar-width: 240px;
 
     /* Oat theme overrides */
+    --font-sans: 'Golos Text Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     --background: #fafafa;
     --foreground: #18181b;
     --card: #ffffff;
@@ -59,7 +61,7 @@ body {
   padding: 0;
   background: var(--fn-bg);
   color: var(--fn-text);
-  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;

@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@finenumbers/shared": "*",
+    "@fontsource-variable/golos-text": "^5.3.1",
     "@knadh/oat": "latest"
   },
   "devDependencies": {

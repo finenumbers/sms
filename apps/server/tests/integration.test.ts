@@ -2870,4 +2870,95 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(recoveredLookup.json().found).toBe(true);
     expect(recoveredLookup.json().operator).toBe('ООО "Скартел"');
   });
+
+  it('19. Live Runexis inbound webhook (src_number/dst_number/content/smsc_id) stores incoming SMS and deduplicates with poll_statistic', async () => {
+    await seedTestClientFixture(100000);
+    const [settingsRow] = await db.select().from(systemSettings).where(eq(systemSettings.id, 1));
+    const secret = settingsRow.webhookSecret;
+
+    // Case A: Inbound webhook arrives first, then poll_statistic sees the same smsc_id
+    const hookRes1 = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/inbound/${secret}`,
+      payload: {
+        src_number: '79994504444',
+        dst_number: '79391125968',
+        content: 'Kuching',
+        date: '2026-12-09T22:36:41+03:00',
+        smsc_id: 'dbafc43e-f407-11f1-801d-00163e5a8c29',
+      },
+    });
+    expect(hookRes1.statusCode).toBe(200);
+    expect(hookRes1.json()).toEqual({ ok: true, received: 1, stored: 1 });
+
+    const [log1] = await db.select().from(providerWebhookLogs);
+    expect(log1.hookType).toBe('inbound');
+    expect(log1.processed).toBe(true);
+    expect(log1.processNote).toBeNull();
+    expect(log1.providerMessageIds).toContain('dbafc43e-f407-11f1-801d-00163e5a8c29');
+
+    const storedAfterHook = await db.select().from(incomingMessages);
+    expect(storedAfterHook).toHaveLength(1);
+    expect(storedAfterHook[0]).toMatchObject({
+      providerMessageId: 'dbafc43e-f407-11f1-801d-00163e5a8c29',
+      senderNumber: '79994504444',
+      receiverNumber: '79391125968',
+      text: 'Kuching',
+      pdu: 1,
+    });
+    expect(storedAfterHook[0].receivedAt.toISOString()).toBe('2026-12-09T19:36:41.000Z');
+
+    // Polling returns the same message with sms_id === smsc_id -> deduplicated cleanly
+    fakeProvider.putStatRecord({
+      smsId: 'dbafc43e-f407-11f1-801d-00163e5a8c29',
+      date: '2026-12-09 19:36:41',
+      senderNumber: '79994504444',
+      receiverNumber: '79391125968',
+      message: 'Kuching',
+      incoming: true,
+      pdu: 1,
+      sent: true,
+      delivered: false,
+    });
+    const pollRes1 = await syncStatisticsFromProvider(db, registry);
+    expect(pollRes1.inboundStored).toBe(0);
+    expect(await db.select().from(incomingMessages)).toHaveLength(1);
+
+    // Case B: poll_statistic arrives first, then live inbound webhook arrives later
+    fakeProvider.putStatRecord({
+      smsId: 'ec123456-f407-11f1-801d-00163e5a8c29',
+      date: '2026-12-09 19:40:00',
+      senderNumber: '79991112233',
+      receiverNumber: '79391125968',
+      message: 'Ответ 2',
+      incoming: true,
+      pdu: 1,
+      sent: true,
+      delivered: false,
+    });
+    const pollRes2 = await syncStatisticsFromProvider(db, registry);
+    expect(pollRes2.inboundStored).toBe(1);
+
+    const hookRes2 = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/inbound/${secret}`,
+      payload: {
+        src_number: '79991112233',
+        dst_number: '79391125968',
+        content: 'Ответ 2',
+        date: '2026-12-09T22:40:00+03:00',
+        smsc_id: 'ec123456-f407-11f1-801d-00163e5a8c29',
+      },
+    });
+    expect(hookRes2.statusCode).toBe(200);
+    expect(hookRes2.json()).toEqual({ ok: true, received: 1, stored: 0 });
+    expect(await db.select().from(incomingMessages)).toHaveLength(2);
+
+    const procEvents = await db
+      .select()
+      .from(smsProcedureEvents)
+      .where(eq(smsProcedureEvents.providerMessageId, 'ec123456-f407-11f1-801d-00163e5a8c29'));
+    expect(procEvents.map((e) => e.eventType).sort()).toEqual(['inbound_webhook', 'stat_poll']);
+    expect(procEvents.every((e) => e.extraFields === null)).toBe(true);
+  });
 });

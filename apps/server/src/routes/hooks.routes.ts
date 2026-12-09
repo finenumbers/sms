@@ -36,7 +36,7 @@ function collectFallbackIdsFromPayload(payload: unknown, rawBody: string): strin
     }
     if (typeof node === 'object') {
       const obj = node as Record<string, unknown>;
-      for (const key of ['id', 'sms_id', 'jmx_id', 'message_id', 'smsId', 'messageId']) {
+      for (const key of ['id', 'sms_id', 'smsc_id', 'jmx_id', 'message_id', 'smsId', 'messageId']) {
         const val = obj[key];
         if ((typeof val === 'string' || typeof val === 'number') && String(val).trim().length > 0) {
           ids.add(String(val).trim());

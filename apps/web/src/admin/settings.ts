@@ -270,7 +270,9 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     dlrUrlCode.textContent = merged.dlrWebhookUrl || `${base}/api/hooks/delivery/${merged.webhookSecret}`;
     inboundUrlCode.textContent =
       merged.inboundWebhookUrl || `${base}/api/hooks/inbound/${merged.webhookSecret}`;
-    runexisDlrHint.textContent = `В Runexis: ${merged.runexisCurrentDlrUrl || 'не задан'}`;
+    runexisDlrHint.textContent = merged.runexisCurrentDlrUrl
+      ? `В Runexis: ${merged.runexisCurrentDlrUrl}`
+      : 'В Runexis: API Runexis не возвращает текущий dlr-url (применяется через «Применить вебхуки в Runexis»)';
     runexisHookHint.textContent = `В Runexis: ${merged.runexisCurrentHookUrl || 'не задан'}`;
   };
 
@@ -496,7 +498,8 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
 
     const nextDlr = dlrUrlCode.textContent || '—';
     const nextHook = inboundUrlCode.textContent || '—';
-    const curDlr = settings.runexisCurrentDlrUrl || 'не задан';
+    const curDlr =
+      settings.runexisCurrentDlrUrl || 'не возвращается API Runexis (будет перезаписан)';
     const curHook = settings.runexisCurrentHookUrl || 'не задан';
 
     const dialog = openDialog(

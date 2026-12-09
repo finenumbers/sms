@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { analyzeSmsText } from '@finenumbers/shared';
 
 export interface ParsedDlrEvent {
   providerMessageId: string;
@@ -68,11 +69,13 @@ export const DOCUMENTED_DLR_KEYS = new Set([
   'pdu',
 ]);
 export const DOCUMENTED_INBOUND_KEYS = new Set([
+  'smsc_id',
   'sms_id',
   'smsId',
   'message_id',
   'messageId',
   'id',
+  'src_number',
   'sender_number',
   'senderNumber',
   'from_number',
@@ -80,6 +83,7 @@ export const DOCUMENTED_INBOUND_KEYS = new Set([
   'from',
   'sender',
   'number_a',
+  'dst_number',
   'receiver_number',
   'receiverNumber',
   'to_number',
@@ -87,6 +91,7 @@ export const DOCUMENTED_INBOUND_KEYS = new Set([
   'to',
   'receiver',
   'number_b',
+  'content',
   'message',
   'text',
   'body',
@@ -281,6 +286,7 @@ export function parseInboundWebhook(body: unknown): ParsedInboundEvent[] {
 
   for (const item of items) {
     const senderNumber = pickString(item, [
+      'src_number',
       'sender_number',
       'senderNumber',
       'from_number',
@@ -290,6 +296,7 @@ export function parseInboundWebhook(body: unknown): ParsedInboundEvent[] {
       'number_a',
     ]);
     const receiverNumber = pickString(item, [
+      'dst_number',
       'receiver_number',
       'receiverNumber',
       'to_number',
@@ -298,14 +305,13 @@ export function parseInboundWebhook(body: unknown): ParsedInboundEvent[] {
       'receiver',
       'number_b',
     ]);
-    const text = pickString(item, ['message', 'text', 'body', 'sms_text']) ?? '';
+    const text = pickString(item, ['content', 'message', 'text', 'body', 'sms_text']) ?? '';
 
     if (!senderNumber || !receiverNumber) continue;
 
-    const rawId = pickString(item, ['sms_id', 'smsId', 'message_id', 'messageId', 'id']);
+    const rawId = pickString(item, ['smsc_id', 'sms_id', 'smsId', 'message_id', 'messageId', 'id']);
     const dateRaw = pickString(item, ['date', 'received_at', 'receivedAt', 'timestamp', 'created_at']);
-    const parsedDate = dateRaw ? new Date(dateRaw.includes('T') ? dateRaw : dateRaw.replace(' ', 'T') + 'Z') : new Date();
-    const receivedAt = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+    const receivedAt = parseProviderDate(dateRaw) ?? new Date();
 
     const providerMessageId =
       rawId ??
@@ -316,13 +322,17 @@ export function parseInboundWebhook(body: unknown): ParsedInboundEvent[] {
         .slice(0, 32)}`;
 
     const pduVal = Number(item.pdu);
+    const pdu =
+      Number.isFinite(pduVal) && pduVal >= 1
+        ? Math.floor(pduVal)
+        : Math.max(1, analyzeSmsText(text).pduCount);
 
     events.push({
       providerMessageId,
       senderNumber: senderNumber.replace(/[^\d+a-zA-Z]/g, ''),
       receiverNumber: receiverNumber.replace(/\D/g, ''),
       text,
-      pdu: Number.isFinite(pduVal) && pduVal >= 1 ? Math.floor(pduVal) : 1,
+      pdu,
       receivedAt,
       rawItem: item,
     });

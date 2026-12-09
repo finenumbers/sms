@@ -7,6 +7,7 @@ import { LivePstnClient, PstnApiError } from '../src/integrations/pstn/pstn-clie
 import { LiveRunexisClient, RunexisApiError } from '../src/integrations/runexis/live-client.js';
 import {
   DOCUMENTED_DLR_KEYS,
+  DOCUMENTED_INBOUND_KEYS,
   extractUndocumentedFields,
   parseDlrWebhook,
   parseInboundWebhook,
@@ -158,7 +159,7 @@ describe('Webhook parser & White-label sanitizer', () => {
     expect(divergent.fallbackProviderMessageId).toBe('0ca3c3ed-97f1-11f1-a65b-000c296c1599');
   });
 
-  it('parses diverse inbound SMS webhook formats', () => {
+  it('parses diverse inbound SMS webhook formats including live Runexis src_number/dst_number/content/smsc_id', () => {
     const ev = parseInboundWebhook({
       sms_id: 'in-123',
       from_number: '79991112233',
@@ -175,6 +176,33 @@ describe('Webhook parser & White-label sanitizer', () => {
       text: 'Привет!',
       pdu: 1,
     });
+    expect(ev[0].receivedAt.toISOString()).toBe('2026-05-01T10:20:30.000Z');
+
+    const liveInboundPayload = {
+      src_number: '79994504444',
+      dst_number: '79391125968',
+      content: 'Kuching',
+      date: '2026-12-09T22:36:41+03:00',
+      smsc_id: 'dbafc43e-f407-11f1-801d-00163e5a8c29',
+    };
+    const [liveEv] = parseInboundWebhook(liveInboundPayload);
+    expect(liveEv).toMatchObject({
+      providerMessageId: 'dbafc43e-f407-11f1-801d-00163e5a8c29',
+      senderNumber: '79994504444',
+      receiverNumber: '79391125968',
+      text: 'Kuching',
+      pdu: 1,
+    });
+    expect(liveEv.receivedAt.toISOString()).toBe('2026-12-09T19:36:41.000Z');
+    expect(extractUndocumentedFields(liveEv.rawItem, DOCUMENTED_INBOUND_KEYS)).toBeNull();
+
+    // Multi-part Cyrillic inbound text without explicit pdu calculates PDU accurately
+    const [longEv] = parseInboundWebhook({
+      ...liveInboundPayload,
+      smsc_id: 'long-inbound-uuid',
+      content: 'А'.repeat(80),
+    });
+    expect(longEv.pdu).toBe(2);
   });
 
   it('never leaks Runexis or DIDAPI in sanitized client errors', () => {

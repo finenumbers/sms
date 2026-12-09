@@ -1,0 +1,279 @@
+import {
+  formatKopeks,
+  rubToKopeks,
+  type AdminBillingSummaryDto,
+  type AdminClientDto,
+  type AdminLedgerTransactionDto,
+  type PaginatedResponse,
+} from '@finenumbers/shared';
+import { apiRequest, ApiError, buildQuery } from '../lib/api';
+import { escapeHtml, formatDateTime, showToast, txTypeLabel } from '../lib/dom';
+import type { AdminAppContext } from './main';
+
+export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext): () => void {
+  let clients: AdminClientDto[] = [];
+  let page = 1;
+  const limit = 25;
+
+  container.innerHTML = `
+    <div class="fn-page-header">
+      <div>
+        <h1 class="fn-page-title">Биллинг и финансовый журнал</h1>
+        <p class="fn-page-subtitle">Сводка по балансам клиентов, ручное пополнение/корректировка и общий ledger</p>
+      </div>
+      <button type="button" class="outline fn-btn-sm" id="billing-refresh-btn">Обновить</button>
+    </div>
+
+    <div class="fn-kpi-grid" id="billing-summary-kpis">
+      <div class="fn-kpi-card"><div class="fn-kpi-label">Общий баланс клиентов</div><div class="fn-kpi-value" id="bs-total">—</div></div>
+      <div class="fn-kpi-card"><div class="fn-kpi-label">В резерве (Hold)</div><div class="fn-kpi-value" id="bs-held">—</div></div>
+      <div class="fn-kpi-card"><div class="fn-kpi-label">Доступно клиентам</div><div class="fn-kpi-value" id="bs-avail">—</div></div>
+      <div class="fn-kpi-card is-accent"><div class="fn-kpi-label">Списано сегодня</div><div class="fn-kpi-value" id="bs-today">—</div></div>
+      <div class="fn-kpi-card"><div class="fn-kpi-label">Списано за месяц</div><div class="fn-kpi-value" id="bs-month">—</div></div>
+      <div class="fn-kpi-card"><div class="fn-kpi-label">Пополнено за месяц</div><div class="fn-kpi-value" id="bs-topups">—</div></div>
+    </div>
+
+    <article class="card">
+      <div class="fn-card-header">
+        <div>
+          <h2 class="fn-card-title">Пополнение или корректировка баланса</h2>
+          <p class="fn-card-desc">Каждая операция фиксируется в неизменяемом журнале с указанием администратора и комментария</p>
+        </div>
+      </div>
+
+      <form id="billing-adjust-form" class="fn-form-stack">
+        <div class="fn-form-grid-4">
+          <label class="fn-field">
+            <span>Клиент *</span>
+            <select id="ba-client" name="clientId" required>
+              <option value="">Загрузка…</option>
+            </select>
+          </label>
+          <label class="fn-field">
+            <span>Тип операции *</span>
+            <select id="ba-type" name="txType" required>
+              <option value="topup">Пополнение (+)</option>
+              <option value="adjustment">Корректировка (+ / -)</option>
+            </select>
+          </label>
+          <label class="fn-field">
+            <span>Сумма (₽) *</span>
+            <input type="text" id="ba-amount" name="amountRub" required placeholder="1000 или -150" />
+          </label>
+          <label class="fn-field">
+            <span>Комментарий *</span>
+            <input type="text" id="ba-comment" name="comment" required placeholder="Оплата по счёту №…" />
+          </label>
+        </div>
+        <div class="fn-actions-row">
+          <button type="submit" class="fn-btn-yellow" id="ba-submit">Провести операцию</button>
+        </div>
+      </form>
+    </article>
+
+    <article class="card">
+      <div class="fn-card-header">
+        <div>
+          <h2 class="fn-card-title">Общий журнал операций (Ledger)</h2>
+        </div>
+        <div class="fn-actions-row">
+          <select id="ba-filter-client" style="width:auto;min-width:200px">
+            <option value="">Все клиенты</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="fn-table-wrap">
+        <table class="fn-table">
+          <thead>
+            <tr>
+              <th>Дата и время</th>
+              <th>Клиент</th>
+              <th>Операция</th>
+              <th>Сумма</th>
+              <th>Баланс после</th>
+              <th>Резерв после</th>
+              <th>Комментарий / Админ</th>
+            </tr>
+          </thead>
+          <tbody id="admin-ledger-tbody">
+            <tr><td colspan="7" class="fn-loading-state">Загрузка операций…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="fn-pagination" id="admin-ledger-pagination" hidden>
+        <span id="admin-ledger-page-info"></span>
+        <div class="fn-actions-row">
+          <button type="button" class="outline fn-btn-sm" id="al-prev">← Назад</button>
+          <button type="button" class="outline fn-btn-sm" id="al-next">Вперёд →</button>
+        </div>
+      </div>
+    </article>
+  `;
+
+  const clientSelect = container.querySelector<HTMLSelectElement>('#ba-client')!;
+  const filterClientSelect = container.querySelector<HTMLSelectElement>('#ba-filter-client')!;
+  const adjustForm = container.querySelector<HTMLFormElement>('#billing-adjust-form')!;
+  const submitBtn = container.querySelector<HTMLButtonElement>('#ba-submit')!;
+  const refreshBtn = container.querySelector<HTMLButtonElement>('#billing-refresh-btn')!;
+
+  const tbody = container.querySelector<HTMLElement>('#admin-ledger-tbody')!;
+  const pagination = container.querySelector<HTMLElement>('#admin-ledger-pagination')!;
+  const pageInfo = container.querySelector<HTMLElement>('#admin-ledger-page-info')!;
+  const prevBtn = container.querySelector<HTMLButtonElement>('#al-prev')!;
+  const nextBtn = container.querySelector<HTMLButtonElement>('#al-next')!;
+
+  const loadSummary = async () => {
+    try {
+      const s = await apiRequest<AdminBillingSummaryDto>('/api/admin/billing/summary');
+      const set = (id: string, val: number) => {
+        const el = container.querySelector<HTMLElement>(`#${id}`);
+        if (el) el.textContent = formatKopeks(val);
+      };
+      set('bs-total', s.totalBalanceKopeks);
+      set('bs-held', s.totalHeldKopeks);
+      set('bs-avail', s.totalAvailableKopeks);
+      set('bs-today', s.capturedTodayKopeks);
+      set('bs-month', s.capturedMonthKopeks);
+      set('bs-topups', s.topupsMonthKopeks);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const loadClients = async () => {
+    try {
+      const res = await apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>('/api/admin/clients');
+      clients = Array.isArray(res) ? res : res.items ?? [];
+      const opts = clients
+        .map(
+          (c) =>
+            `<option value="${c.id}">${escapeHtml(c.companyName)} (${escapeHtml(formatKopeks(c.balanceKopeks))})</option>`,
+        )
+        .join('');
+      clientSelect.innerHTML = `<option value="">Выберите клиента…</option>${opts}`;
+      filterClientSelect.innerHTML = `<option value="">Все клиенты</option>${opts}`;
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const loadTransactions = async () => {
+    try {
+      const res = await apiRequest<PaginatedResponse<AdminLedgerTransactionDto>>(
+        `/api/admin/billing/transactions${buildQuery({
+          clientId: filterClientSelect.value,
+          page,
+          limit,
+        })}`,
+      );
+      if (res.items.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Финансовых операций пока нет</td></tr>`;
+        pagination.hidden = true;
+        return;
+      }
+
+      tbody.innerHTML = res.items
+        .map((tx) => {
+          const isPos = tx.txType === 'topup' || (tx.txType === 'adjustment' && tx.amountKopeks > 0);
+          const isNeg = tx.txType === 'capture' || (tx.txType === 'adjustment' && tx.amountKopeks < 0);
+          const cls = isPos ? 'fn-money-pos' : isNeg ? 'fn-money-neg' : 'fn-money-neutral';
+          const prefix = tx.amountKopeks > 0 && isPos ? '+' : '';
+          return `
+            <tr>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(tx.createdAt))}</td>
+              <td style="font-weight:500">${escapeHtml(tx.clientCompanyName)}</td>
+              <td>${escapeHtml(txTypeLabel(tx.txType))}</td>
+              <td class="${cls}">${prefix}${escapeHtml(formatKopeks(tx.amountKopeks))}</td>
+              <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>
+              <td class="tabular">${escapeHtml(formatKopeks(tx.heldAfterKopeks))}</td>
+              <td>
+                <div>${escapeHtml(tx.comment || '—')}</div>
+                ${
+                  tx.createdByAdminName
+                    ? `<div class="fn-field-hint">Админ: ${escapeHtml(tx.createdByAdminName)}</div>`
+                    : ''
+                }
+              </td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      const totalPages = Math.max(1, Math.ceil(res.total / res.limit));
+      pagination.hidden = res.total <= res.limit && page === 1;
+      pageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
+      prevBtn.disabled = res.page <= 1;
+      nextBtn.disabled = res.page >= totalPages;
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить журнал</td></tr>`;
+      console.error(err);
+    }
+  };
+
+  adjustForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(adjustForm);
+    const clientId = Number(fd.get('clientId'));
+    const txType = String(fd.get('txType')) as 'topup' | 'adjustment';
+    const comment = String(fd.get('comment') ?? '').trim();
+
+    if (!clientId) {
+      showToast('Выберите клиента', 'warning');
+      return;
+    }
+    let amountKopeks = 0;
+    try {
+      amountKopeks = rubToKopeks(String(fd.get('amountRub') ?? '').trim());
+    } catch {
+      showToast('Некорректная сумма', 'danger');
+      return;
+    }
+    if (txType === 'topup' && amountKopeks <= 0) {
+      showToast('Сумма пополнения должна быть положительной', 'danger');
+      return;
+    }
+    if (amountKopeks === 0) {
+      showToast('Сумма операции не может быть 0', 'danger');
+      return;
+    }
+
+    submitBtn.disabled = true;
+    try {
+      await apiRequest('/api/admin/billing/adjust', {
+        method: 'POST',
+        body: { clientId, txType, amountKopeks, comment },
+      });
+      showToast('Финансовая операция проведена', 'success');
+      adjustForm.reset();
+      await Promise.all([loadSummary(), loadClients(), loadTransactions()]);
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка проведения операции', 'danger');
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  filterClientSelect.addEventListener('change', () => {
+    page = 1;
+    void loadTransactions();
+  });
+  refreshBtn.addEventListener('click', () => {
+    void Promise.all([loadSummary(), loadClients(), loadTransactions()]);
+  });
+  prevBtn.addEventListener('click', () => {
+    if (page > 1) {
+      page -= 1;
+      void loadTransactions();
+    }
+  });
+  nextBtn.addEventListener('click', () => {
+    page += 1;
+    void loadTransactions();
+  });
+
+  void Promise.all([loadSummary(), loadClients(), loadTransactions()]);
+
+  return () => {};
+}

@@ -1,0 +1,160 @@
+import type { AdminNumberDto } from '@finenumbers/shared';
+import { apiRequest, ApiError, buildQuery } from '../lib/api';
+import { escapeHtml, formatDateTime, showToast } from '../lib/dom';
+import type { AdminAppContext } from './main';
+
+export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext): () => void {
+  let numbers: AdminNumberDto[] = [];
+
+  container.innerHTML = `
+    <div class="fn-page-header">
+      <div>
+        <h1 class="fn-page-title">Номера Runexis (только чтение)</h1>
+        <p class="fn-page-subtitle">Показаны только номера из Runexis DIDAPI с возможностью отправки исходящих SMS (dom_out / int_out). Покупка и бронирование номеров отключены.</p>
+      </div>
+      <div class="fn-actions-row">
+        <button type="button" class="fn-btn-yellow" id="numbers-sync-btn">Синхронизировать с API</button>
+      </div>
+    </div>
+
+    <article class="card">
+      <div class="fn-filter-bar">
+        <label class="fn-field">
+          <span>Фильтр</span>
+          <select id="num-filter">
+            <option value="all">Все доступные для SMS</option>
+            <option value="free">Свободные</option>
+            <option value="assigned">Назначенные клиентам</option>
+          </select>
+        </label>
+        <label class="fn-field" style="flex:1 1 240px;max-width:360px">
+          <span>Поиск по номеру или клиенту</span>
+          <input type="search" id="num-search" placeholder="7939… или название компании" />
+        </label>
+        <button type="button" class="outline fn-btn-sm" id="num-refresh-btn">Обновить список</button>
+      </div>
+
+      <div class="fn-table-wrap">
+        <table class="fn-table">
+          <thead>
+            <tr>
+              <th>Номер</th>
+              <th>Регион / Город</th>
+              <th>Статус Runexis</th>
+              <th>SMS-опции (in / dom / int / mass)</th>
+              <th>Назначен клиенту</th>
+              <th>Синхронизирован</th>
+            </tr>
+          </thead>
+          <tbody id="admin-numbers-tbody">
+            <tr><td colspan="6" class="fn-loading-state">Загрузка номеров…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+  `;
+
+  const syncBtn = container.querySelector<HTMLButtonElement>('#numbers-sync-btn')!;
+  const filterSelect = container.querySelector<HTMLSelectElement>('#num-filter')!;
+  const searchInput = container.querySelector<HTMLInputElement>('#num-search')!;
+  const refreshBtn = container.querySelector<HTMLButtonElement>('#num-refresh-btn')!;
+  const tbody = container.querySelector<HTMLElement>('#admin-numbers-tbody')!;
+
+  const fetchNumbers = async () => {
+    try {
+      const res = await apiRequest<AdminNumberDto[] | { items: AdminNumberDto[] }>(
+        `/api/admin/numbers${buildQuery({ search: searchInput.value.trim() })}`,
+      );
+      numbers = Array.isArray(res) ? res : res.items ?? [];
+      renderTable();
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить номера</td></tr>`;
+      console.error(err);
+    }
+  };
+
+  const flag = (label: string, on: boolean) =>
+    `<span class="${on ? 'fn-flag-on' : 'fn-flag-off'}">${label}:${on ? '✓' : '✗'}</span>`;
+
+  const renderTable = () => {
+    const f = filterSelect.value;
+    const q = searchInput.value.trim().toLowerCase();
+
+    const filtered = numbers.filter((n) => {
+      if (f === 'free' && n.assignedClientId !== null) return false;
+      if (f === 'assigned' && n.assignedClientId === null) return false;
+      if (q) {
+        const hay = `${n.phoneNumber} ${n.assignedClientName ?? ''} ${n.regionName ?? ''} ${n.cityName ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Номера с поддержкой отправки SMS не найдены. Нажмите «Синхронизировать с API».</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = filtered
+      .map(
+        (n) => `
+          <tr>
+            <td class="tabular" style="font-weight:600">${escapeHtml(n.phoneNumber)}</td>
+            <td>${escapeHtml([n.regionName, n.cityName].filter(Boolean).join(', ') || '—')}</td>
+            <td>
+              <span class="fn-status" data-variant="${n.blockStatus === 'active' ? 'success' : 'neutral'}">
+                ${escapeHtml(n.blockStatus || 'active')}
+              </span>
+            </td>
+            <td style="font-size:12px;display:flex;gap:8px;flex-wrap:wrap">
+              ${flag('in', n.smsIn)}
+              ${flag('dom_out', n.smsDomOut)}
+              ${flag('int_out', n.smsIntOut)}
+              ${flag('in_mass', n.smsInMass)}
+            </td>
+            <td>
+              ${
+                n.assignedClientName
+                  ? `<span class="fn-status" data-variant="success">${escapeHtml(n.assignedClientName)}</span>`
+                  : `<span class="fn-field-hint">Свободен</span>`
+              }
+            </td>
+            <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(n.lastSyncedAt))}</td>
+          </tr>
+        `,
+      )
+      .join('');
+  };
+
+  syncBtn.addEventListener('click', async () => {
+    syncBtn.disabled = true;
+    syncBtn.textContent = 'Синхронизация…';
+    try {
+      const res = await apiRequest<{
+        smsEnabledCount?: number;
+        syncedCount?: number;
+        synced?: number;
+        count?: number;
+        totalScanned?: number;
+      }>('/api/admin/numbers/sync', {
+        method: 'POST',
+      });
+      const count = res.smsEnabledCount ?? res.syncedCount ?? res.synced ?? res.count ?? 0;
+      showToast(`Синхронизировано SMS-номеров: ${count}`, 'success');
+      await fetchNumbers();
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации номеров', 'danger');
+    } finally {
+      syncBtn.disabled = false;
+      syncBtn.textContent = 'Синхронизировать с API';
+    }
+  });
+
+  filterSelect.addEventListener('change', renderTable);
+  searchInput.addEventListener('input', renderTable);
+  refreshBtn.addEventListener('click', () => void fetchNumbers());
+
+  void fetchNumbers();
+
+  return () => {};
+}

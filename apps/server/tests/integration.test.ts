@@ -1,0 +1,1055 @@
+import crypto from 'node:crypto';
+import { analyzeSmsText } from '@finenumbers/shared';
+import ExcelJS from 'exceljs';
+import { eq, sql } from 'drizzle-orm';
+import type { Pool } from 'pg';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { buildApp, type AppInstance } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
+import { createIsolatedDb, type Database } from '../src/db/client.js';
+import { runMigrations } from '../src/db/migrate.js';
+import {
+  balanceTransactions,
+  clientNumbers,
+  clients,
+  clientUsers,
+  outgoingMessages,
+  runexisNumbers,
+  systemSettings,
+  tariffs,
+} from '../src/db/schema.js';
+import { seedDatabase } from '../src/db/seed.js';
+import { ProviderRegistry } from '../src/integrations/runexis/factory.js';
+import type {
+  ProviderAccountInfo,
+  ProviderNumberRecord,
+  ProviderNumberSmsAccount,
+  ProviderSendSmsInput,
+  ProviderSendSmsResult,
+  ProviderSmsSettings,
+  ProviderSmsStatItem,
+  ProviderSmsStatQuery,
+  ProviderSmsStatResponse,
+  SmsProviderClient,
+} from '../src/integrations/runexis/types.js';
+import { hashPassword } from '../src/lib/crypto.js';
+import { adjustHold, captureHold, releaseHold } from '../src/services/billing.service.js';
+import {
+  listAdminNumbers,
+  setClientNumbers,
+  syncNumbersFromProvider,
+} from '../src/services/numbers.service.js';
+import {
+  clearUploadStore,
+  expireStaleHolds,
+  sendSingleSms,
+} from '../src/services/sms.service.js';
+
+const DATABASE_URL =
+  process.env.DATABASE_URL ??
+  'postgresql://finenumbers:finenumbers@localhost:5432/finenumbers_sms';
+
+/**
+ * In-test fake SmsProviderClient used strictly inside integration tests.
+ * Never imported or shipped in apps/server/src.
+ */
+class FakeSmsProviderClient implements SmsProviderClient {
+  private readonly records = new Map<string, ProviderSmsStatItem>();
+  private dlrUrl: string | null = null;
+  private hookUrl: string | null = null;
+
+  public readonly testNumbers: ProviderNumberRecord[] = [
+    {
+      phoneNumber: '79391125968',
+      regionCode: '939',
+      regionName: 'Московская область',
+      cityName: 'Москва',
+      blockStatus: 'active',
+      dataStatus: 'ok',
+      rawMeta: { source: 'test-stub' },
+    },
+    {
+      phoneNumber: '79391125969',
+      regionCode: '939',
+      regionName: 'Московская область',
+      cityName: 'Москва',
+      blockStatus: 'active',
+      dataStatus: 'ok',
+      rawMeta: { source: 'test-stub' },
+    },
+  ];
+
+  public clearAuthCache(): void {
+    // No-op in test stub
+  }
+
+  public async testConnection(): Promise<ProviderAccountInfo> {
+    return {
+      name: 'test_partner',
+      email: 'partner@test.local',
+      type: 'partner',
+      tokenExpire: new Date(Date.now() + 3600_000).toISOString(),
+    };
+  }
+
+  public async listActiveNumbers(): Promise<ProviderNumberRecord[]> {
+    return this.testNumbers;
+  }
+
+  public smsCapabilities = new Map<
+    string,
+    { in: boolean; domOut: boolean; intOut: boolean; inMass: boolean }
+  >();
+
+  public async getNumberSmsAccount(phoneNumber: string): Promise<ProviderNumberSmsAccount | null> {
+    if (!this.testNumbers.some((n) => n.phoneNumber === phoneNumber)) {
+      return null;
+    }
+    const caps = this.smsCapabilities.get(phoneNumber) ?? {
+      in: true,
+      domOut: true,
+      intOut: true,
+      inMass: true,
+    };
+    return {
+      hookUrls: this.hookUrl ? [this.hookUrl] : [],
+      dlrUrls: this.dlrUrl ? [this.dlrUrl] : [],
+      in: caps.in,
+      domOut: caps.domOut,
+      intOut: caps.intOut,
+      inMass: caps.inMass,
+    };
+  }
+
+  public async sendSms(input: ProviderSendSmsInput): Promise<ProviderSendSmsResult> {
+    const id = crypto.randomUUID();
+    const pdu = Math.max(1, analyzeSmsText(input.text).pduCount);
+    this.records.set(id, {
+      smsId: id,
+      date: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      senderNumber: input.fromNumber,
+      receiverNumber: input.toNumber,
+      message: input.text,
+      incoming: false,
+      pdu,
+      sent: true,
+      delivered: false,
+    });
+    return { id, pdu };
+  }
+
+  public async getSmsStatistic(query: ProviderSmsStatQuery): Promise<ProviderSmsStatResponse> {
+    let items = Array.from(this.records.values());
+    if (typeof query.incoming === 'boolean') {
+      items = items.filter((r) => r.incoming === query.incoming);
+    }
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 50;
+    const start = (page - 1) * limit;
+    return {
+      data: items.slice(start, start + limit),
+      meta: { total: items.length, page, limit },
+    };
+  }
+
+  public async getSmsSettings(): Promise<ProviderSmsSettings> {
+    return {
+      hookUrl: this.hookUrl,
+      dlrUrl: this.dlrUrl,
+      in: true,
+      domOut: true,
+      intOut: true,
+    };
+  }
+
+  public async setGlobalDlrUrl(url: string | null): Promise<void> {
+    this.dlrUrl = url;
+  }
+
+  public async setGlobalHookUrl(url: string | null): Promise<void> {
+    this.hookUrl = url;
+  }
+}
+
+async function isDatabaseAvailable(): Promise<boolean> {
+  const { pool } = createIsolatedDb(DATABASE_URL);
+  try {
+    await pool.query('SELECT 1');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await pool.end();
+  }
+}
+
+function extractCookie(setCookieHeader: string | string[] | undefined, name: string): string {
+  const list = Array.isArray(setCookieHeader)
+    ? setCookieHeader
+    : setCookieHeader
+      ? [setCookieHeader]
+      : [];
+  for (const item of list) {
+    if (item.startsWith(`${name}=`)) {
+      return item.split(';')[0];
+    }
+  }
+  throw new Error(`Cookie ${name} not found in response`);
+}
+
+function buildMultipartForm(filename: string, buffer: Buffer): {
+  boundary: string;
+  payload: Buffer;
+} {
+  const boundary = '----FinenumbersTestBoundary987654';
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n`,
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+  return {
+    boundary,
+    payload: Buffer.concat([head, buffer, tail]),
+  };
+}
+
+const dbReady = await isDatabaseAvailable();
+
+describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', () => {
+  const testSchema = `fn_test_${crypto.randomBytes(6).toString('hex')}`;
+  let adminPool: Pool;
+  let pool: Pool;
+  let db: Database;
+  let fakeProvider: FakeSmsProviderClient;
+  let registry: ProviderRegistry;
+  let instance: AppInstance | null = null;
+
+  beforeAll(async () => {
+    loadConfig({
+      ...process.env,
+      NODE_ENV: 'test',
+      DATABASE_URL,
+      ENABLE_WORKERS: 'false',
+    });
+
+    // Create an isolated PostgreSQL schema so tests NEVER touch public tables (admins, system_settings, etc.)
+    adminPool = createIsolatedDb(DATABASE_URL).pool;
+    await adminPool.query(`CREATE SCHEMA "${testSchema}"`);
+
+    const isolated = createIsolatedDb(DATABASE_URL, { searchPath: testSchema });
+    pool = isolated.pool;
+    db = isolated.db;
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    clearUploadStore();
+
+    // Guard: ensure search_path is strictly our isolated test schema before truncating
+    const { rows } = await pool.query<{ current_schema: string }>('SELECT current_schema()');
+    expect(rows[0]?.current_schema).toBe(testSchema);
+
+    await pool.query(`
+      TRUNCATE TABLE
+        provider_webhook_logs,
+        balance_transactions,
+        incoming_messages,
+        outgoing_messages,
+        campaigns,
+        client_numbers,
+        sessions,
+        client_users,
+        clients,
+        tariffs,
+        runexis_numbers,
+        admins,
+        system_settings
+      RESTART IDENTITY CASCADE
+    `);
+    await seedDatabase(db);
+
+    fakeProvider = new FakeSmsProviderClient();
+    registry = new ProviderRegistry({ client: fakeProvider });
+    instance = await buildApp({
+      db,
+      pool,
+      registry,
+      enableWorkers: false,
+      logger: false,
+    });
+  });
+
+  afterEach(async () => {
+    if (instance) {
+      await instance.close();
+      instance = null;
+    }
+  });
+
+  afterAll(async () => {
+    if (pool) await pool.end();
+    if (adminPool) {
+      await adminPool.query(`DROP SCHEMA IF EXISTS "${testSchema}" CASCADE`);
+      await adminPool.end();
+    }
+  });
+
+  async function seedTestClientFixture(initialBalanceKopeks = 100000) {
+    const [tariff] = await db
+      .insert(tariffs)
+      .values({
+        name: 'Тестовый (РФ)',
+        priceRuKopeks: 350,
+        priceIntlKopeks: 1200,
+        allowIntl: false,
+        isActive: true,
+      })
+      .returning();
+
+    for (const num of fakeProvider.testNumbers) {
+      await db
+        .insert(runexisNumbers)
+        .values({
+          phoneNumber: num.phoneNumber,
+          regionCode: num.regionCode,
+          regionName: num.regionName,
+          cityName: num.cityName,
+          blockStatus: num.blockStatus,
+          dataStatus: num.dataStatus,
+          smsIn: true,
+          smsDomOut: true,
+          smsIntOut: true,
+          smsInMass: true,
+          rawMeta: num.rawMeta,
+          lastSyncedAt: new Date(),
+        })
+        .onConflictDoNothing({ target: runexisNumbers.phoneNumber });
+    }
+
+    const [client] = await db
+      .insert(clients)
+      .values({
+        companyName: 'ООО «Альфа Тест»',
+        contactName: 'Иван Тестов',
+        tariffId: tariff.id,
+        balanceKopeks: initialBalanceKopeks,
+        heldKopeks: 0,
+        isActive: true,
+      })
+      .returning();
+
+    const passwordHash = await hashPassword('ClientPass123!');
+    await db.insert(clientUsers).values({
+      clientId: client.id,
+      email: 'alpha@test.local',
+      passwordHash,
+      fullName: 'Иван Тестов',
+      isActive: true,
+    });
+
+    await db.insert(clientNumbers).values({
+      clientId: client.id,
+      phoneNumber: '79391125968',
+    });
+
+    return { tariff, client, email: 'alpha@test.local', password: 'ClientPass123!' };
+  }
+
+  async function loginAsAdmin() {
+    const res = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/auth/login',
+      payload: { email: 'admin@finenumbers.com', password: 'Admin12345!' },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    const cookie = extractCookie(res.headers['set-cookie'], 'fn_admin_sid');
+    return { cookie, csrfToken: body.csrfToken as string, admin: body.admin };
+  }
+
+  async function loginAsClient(email = 'alpha@test.local', password = 'ClientPass123!') {
+    const res = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email, password },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    const cookie = extractCookie(res.headers['set-cookie'], 'fn_client_sid');
+    return {
+      cookie,
+      csrfToken: body.csrfToken as string,
+      client: body.client,
+      numbers: body.numbers,
+    };
+  }
+
+  it('seeds ONLY default admin and system_settings with zero demo clients, tariffs, or numbers', async () => {
+    const existingTariffs = await db.select().from(tariffs);
+    const existingClients = await db.select().from(clients);
+    const existingUsers = await db.select().from(clientUsers);
+    const existingNumbers = await db.select().from(runexisNumbers);
+    const existingSettings = await db.select().from(systemSettings);
+
+    expect(existingTariffs).toHaveLength(0);
+    expect(existingClients).toHaveLength(0);
+    expect(existingUsers).toHaveLength(0);
+    expect(existingNumbers).toHaveLength(0);
+    expect(existingSettings).toHaveLength(1);
+  });
+
+  it('enforces atomic balance locking under 20 concurrent SMS sends (never goes negative)', async () => {
+    // Set test client balance to 1 000 kopeks (10.00 RUB), tariff is 350 kopeks / PDU -> max 2 SMS allowed
+    const { client: testClient } = await seedTestClientFixture(1000);
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 20 }, (_, i) =>
+        sendSingleSms(db, {
+          clientId: testClient.id,
+          senderNumber: '79391125968',
+          recipientNumber: `799911122${String(i).padStart(2, '0')}`,
+          text: 'Hello test',
+        }),
+      ),
+    );
+
+    const succeeded = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+
+    expect(succeeded).toHaveLength(2);
+    expect(rejected).toHaveLength(18);
+
+    const [after] = await db
+      .select()
+      .from(clients)
+      .where(eq(clients.id, testClient.id))
+      .limit(1);
+
+    expect(Number(after.balanceKopeks)).toBe(1000);
+    expect(Number(after.heldKopeks)).toBe(700);
+    expect(Number(after.balanceKopeks) - Number(after.heldKopeks)).toBe(300);
+    expect(Number(after.balanceKopeks) - Number(after.heldKopeks)).toBeGreaterThanOrEqual(0);
+  });
+
+  it('implements Hold -> Capture, Hold -> Release, Hold Adjust, TTL Expiration, and strict idempotency', async () => {
+    await seedTestClientFixture(100000);
+    const clientAuth = await loginAsClient();
+    const initialBalance = clientAuth.client.balanceKopeks; // 100000 kopeks (1000 RUB)
+
+    // 1. Send single SMS (1 PDU = 350 kopeks) -> Verify literal {{name}} is NOT substituted
+    const sendRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '+7 (999) 123-45-67',
+        text: 'Код {{name}} 1234',
+      },
+    });
+    expect(sendRes.statusCode).toBe(200);
+    const sentBody = sendRes.json();
+    expect(sentBody.message.text).toBe('Код {{name}} 1234');
+    expect(sentBody.message.recipientNumber).toBe('79991234567');
+    expect(sentBody.balance.balanceKopeks).toBe(initialBalance);
+    expect(sentBody.balance.heldKopeks).toBe(350);
+
+    // 2. Adjust hold (simulate provider returning 2 PDU instead of 1 PDU)
+    const adjRes = await adjustHold(db, {
+      clientId: clientAuth.client.id,
+      outgoingMessageId: sentBody.message.id,
+      oldHoldKopeks: 350,
+      newHoldKopeks: 700,
+      actualPdu: 2,
+    });
+    expect(adjRes.applied).toBe(true);
+    expect(adjRes.deltaKopeks).toBe(350);
+
+    // 3. Capture hold on delivered=true + repeat capture to prove idempotency
+    const cap1 = await captureHold(db, { outgoingMessageId: sentBody.message.id });
+    const cap2 = await captureHold(db, { outgoingMessageId: sentBody.message.id });
+    expect(cap1.applied).toBe(true);
+    expect(cap1.chargedKopeks).toBe(700);
+    expect(cap2.applied).toBe(false);
+
+    const [balAfterCapture] = await db
+      .select()
+      .from(clients)
+      .where(eq(clients.id, clientAuth.client.id));
+    expect(Number(balAfterCapture.balanceKopeks)).toBe(initialBalance - 700);
+    expect(Number(balAfterCapture.heldKopeks)).toBe(0);
+
+    // Verify exactly 1 capture transaction in ledger
+    const captureTxs = await db
+      .select()
+      .from(balanceTransactions)
+      .where(eq(balanceTransactions.outgoingMessageId, sentBody.message.id));
+    expect(captureTxs.filter((t) => t.txType === 'capture')).toHaveLength(1);
+
+    // 4. Send second SMS -> release on failure + duplicate release idempotency
+    const sendFailRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '79991110000',
+        text: 'Fail test',
+      },
+    });
+    expect(sendFailRes.statusCode).toBe(200);
+    const failMsgId = sendFailRes.json().message.id as string;
+
+    const rel1 = await releaseHold(db, {
+      outgoingMessageId: failMsgId,
+      nextStatus: 'failed',
+      clientError: 'Не доставлено',
+    });
+    const rel2 = await releaseHold(db, {
+      outgoingMessageId: failMsgId,
+      nextStatus: 'failed',
+    });
+    expect(rel1.applied).toBe(true);
+    expect(rel2.applied).toBe(false);
+
+    const [balAfterFail] = await db
+      .select()
+      .from(clients)
+      .where(eq(clients.id, clientAuth.client.id));
+    expect(Number(balAfterFail.balanceKopeks)).toBe(initialBalance - 700);
+    expect(Number(balAfterFail.heldKopeks)).toBe(0);
+
+    // 5. Send third SMS -> force expires_at in the past -> expireStaleHolds releases hold!
+    const sendTtlRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '79995556677',
+        text: 'TTL test',
+      },
+    });
+    expect(sendTtlRes.statusCode).toBe(200);
+    const ttlMsgId = sendTtlRes.json().message.id as string;
+
+    await db
+      .update(outgoingMessages)
+      .set({ expiresAt: new Date(Date.now() - 60_000) })
+      .where(eq(outgoingMessages.id, ttlMsgId));
+
+    const expireRes = await expireStaleHolds(db);
+    expect(expireRes.expiredCount).toBe(1);
+
+    const [ttlMsg] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, ttlMsgId));
+    expect(ttlMsg.status).toBe('expired');
+    expect(ttlMsg.billingStatus).toBe('released');
+
+    const [balFinal] = await db
+      .select()
+      .from(clients)
+      .where(eq(clients.id, clientAuth.client.id));
+    expect(Number(balFinal.heldKopeks)).toBe(0);
+    expect(Number(balFinal.balanceKopeks)).toBe(initialBalance - 700);
+  });
+
+  it('parses XLSX, skips invalid/duplicate/missing-variable rows, and launches bulk campaign', async () => {
+    await seedTestClientFixture(100000);
+    const clientAuth = await loginAsClient();
+
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Sheet1');
+    ws.addRow(['phone', 'name', 'code']);
+    ws.addRow(['+7 (999) 111-22-33', 'Анна', '1111']); // valid (1 PDU)
+    ws.addRow(['89991112233', 'Анна дубль', '2222']); // duplicate -> skip
+    ws.addRow(['12345', 'Плохой номер', '3333']); // invalid phone -> skip
+    ws.addRow(['79994445566', '', '4444']); // missing {{name}} -> skip
+    ws.addRow(['79997778899', 'Борис', '5555']); // valid (1 PDU)
+    const buffer = Buffer.from(await wb.xlsx.writeBuffer());
+
+    const { boundary, payload } = buildMultipartForm('contacts.xlsx', buffer);
+
+    const parseRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/parse-xlsx',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      payload,
+    });
+    expect(parseRes.statusCode).toBe(200);
+    const parsed = parseRes.json();
+    expect(parsed.detectedPhoneColumn).toBe('phone');
+    expect(parsed.columns).toEqual(['phone', 'name', 'code']);
+    expect(parsed.totalRows).toBe(5);
+
+    const launchRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/launch',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        uploadId: parsed.uploadId,
+        name: 'Промо акция',
+        senderNumber: '79391125968',
+        phoneColumn: 'phone',
+        templateText: 'Привет, {{name}}! Ваш код: {{code}}',
+      },
+    });
+    expect(launchRes.statusCode).toBe(200);
+    const launched = launchRes.json();
+    expect(launched.campaign.validRows).toBe(2);
+    expect(launched.campaign.skippedRows).toBe(3);
+    expect(launched.skipReasons).toMatchObject({
+      invalidPhone: 1,
+      duplicatePhone: 1,
+      missingVariables: 1,
+    });
+    expect(launched.campaign.estimatedCostKopeks).toBe(700); // 2 * 350
+
+    const campGetRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${launched.campaign.id}`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(campGetRes.statusCode).toBe(200);
+    expect(campGetRes.json().validRows).toBe(2);
+  });
+
+  it('enforces tenant isolation, CSRF protection, white-label responses, inbound webhooks, and live-only settings', async () => {
+    const { tariff } = await seedTestClientFixture(100000);
+    const adminAuth = await loginAsAdmin();
+    const clientA = await loginAsClient();
+
+    // Admin creates Client B with a separate number
+    const createClientB = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/clients',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: {
+        companyName: 'ООО Бета',
+        contactName: 'Ольга Сидорова',
+        tariffId: tariff.id,
+        email: 'beta@test.local',
+        password: 'BetaPassword123!',
+        numbers: ['79391125969'],
+        initialBalanceKopeks: 50000,
+      },
+    });
+    expect(createClientB.statusCode).toBe(201);
+
+    const clientB = await loginAsClient('beta@test.local', 'BetaPassword123!');
+
+    // Client A cannot access admin routes
+    const adminForbidden = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/clients',
+      headers: { cookie: clientA.cookie },
+    });
+    expect(adminForbidden.statusCode).toBe(401);
+
+    // CSRF required on POST
+    const noCsrf = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: { cookie: clientA.cookie },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '79990001122',
+        text: 'No CSRF',
+      },
+    });
+    expect(noCsrf.statusCode).toBe(403);
+
+    // Client A cannot send from Client B's number
+    const wrongSender = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientA.cookie,
+        'x-csrf-token': clientA.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125969',
+        recipientNumber: '79990001122',
+        text: 'Cross tenant attempt',
+      },
+    });
+    expect(wrongSender.statusCode).toBe(403);
+
+    // Legacy mock simulator routes must be removed (404)
+    const removedMockIncoming = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/settings/mock/incoming',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: {
+        senderNumber: '79998887766',
+        receiverNumber: '79391125969',
+        text: 'Should not exist',
+      },
+    });
+    expect(removedMockIncoming.statusCode).toBe(404);
+
+    // Deliver inbound SMS to Client B via the real inbound webhook endpoint -> only Client B sees it, NOT Client A
+    const [settingsRow] = await db
+      .select()
+      .from(systemSettings)
+      .where(sql`${systemSettings.id} = 1`);
+
+    const inboundHookRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/inbound/${settingsRow.webhookSecret}`,
+      payload: {
+        sms_id: 'hook-in-1001',
+        from_number: '79998887766',
+        to_number: '79391125969',
+        message: 'Входящее для Беты',
+        pdu: 1,
+        date: '2026-05-01 12:00:00',
+      },
+    });
+    expect(inboundHookRes.statusCode).toBe(200);
+
+    const inA = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/incoming',
+      headers: { cookie: clientA.cookie },
+    });
+    const inB = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/incoming',
+      headers: { cookie: clientB.cookie },
+    });
+    expect(inA.json().items).toHaveLength(0);
+    expect(inB.json().items).toHaveLength(1);
+    expect(inB.json().items[0].text).toBe('Входящее для Беты');
+
+    // White-label check on all client responses
+    for (const url of [
+      '/api/auth/me',
+      '/api/client/balance',
+      '/api/client/outgoing',
+      '/api/client/incoming',
+      '/api/client/ledger',
+      '/api/client/campaigns',
+    ]) {
+      const r = await instance!.app.inject({
+        method: 'GET',
+        url,
+        headers: { cookie: clientA.cookie },
+      });
+      expect(r.statusCode).toBe(200);
+      expect(r.body.toLowerCase()).not.toContain('runexis');
+      expect(r.body.toLowerCase()).not.toContain('didapi');
+    }
+
+    // Export CSV white-label check
+    const csvRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/details/export?format=csv',
+      headers: { cookie: clientA.cookie },
+    });
+    expect(csvRes.statusCode).toBe(200);
+    expect(csvRes.body.toLowerCase()).not.toContain('runexis');
+
+    // Admin Settings: test-connection & numbers sync work cleanly without mode field
+    const connRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/settings/test-connection',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(connRes.statusCode).toBe(200);
+    expect(connRes.json().ok).toBe(true);
+    expect(connRes.json().mode).toBeUndefined();
+
+    const syncRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/numbers/sync',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(syncRes.statusCode).toBe(200);
+    expect(syncRes.json().synced).toBe(2);
+    expect(syncRes.json().mode).toBeUndefined();
+
+    // Admin Settings: save password -> verify encrypted in DB and NEVER returned in GET
+    const secretPass = 'TopSecretRunexis999!';
+    const putSettings = await instance!.app.inject({
+      method: 'PUT',
+      url: '/api/admin/settings',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: {
+        runexisEmail: 'partner@finenumbers.com',
+        runexisPassword: secretPass,
+        dlrTtlHours: 24,
+      },
+    });
+    expect(putSettings.statusCode).toBe(200);
+    expect(putSettings.json().runexisPasswordSet).toBe(true);
+    expect(putSettings.json().runexisMode).toBeUndefined();
+    expect(putSettings.json().dlrTtlHours).toBe(24);
+    expect(putSettings.body).not.toContain(secretPass);
+
+    const getSettings = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/settings',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(getSettings.statusCode).toBe(200);
+    expect(getSettings.json().runexisPasswordSet).toBe(true);
+    expect(getSettings.json().runexisMode).toBeUndefined();
+    expect(getSettings.body).not.toContain(secretPass);
+
+    const [rawRow] = await db
+      .select()
+      .from(systemSettings)
+      .where(sql`${systemSettings.id} = 1`);
+    expect(rawRow.runexisPasswordEncrypted).toBeTruthy();
+    expect(rawRow.runexisPasswordEncrypted).not.toContain(secretPass);
+  });
+
+  it('filters out non-SMS numbers during sync, admin listing, and client assignment', async () => {
+    const adminAuth = await loginAsAdmin();
+
+    // Seed a tariff and a client
+    const [tariff] = await db
+      .insert(tariffs)
+      .values({
+        name: 'Базовый',
+        priceRuKopeks: 300,
+        priceIntlKopeks: 900,
+        allowIntl: true,
+        isActive: true,
+      })
+      .returning();
+
+    const [client] = await db
+      .insert(clients)
+      .values({
+        companyName: 'ООО Тест SMS',
+        contactName: 'Иван',
+        tariffId: tariff.id,
+        balanceKopeks: 10000,
+        heldKopeks: 0,
+        isActive: true,
+      })
+      .returning();
+
+    // Pre-insert a stale unassigned landline and an assigned number that will later lose SMS capability
+    await db.insert(runexisNumbers).values([
+      {
+        phoneNumber: '74951112233',
+        regionCode: '495',
+        regionName: 'Москва',
+        cityName: 'Москва',
+        smsIn: false,
+        smsDomOut: false,
+        smsIntOut: false,
+        smsInMass: false,
+      },
+      {
+        phoneNumber: '79300001111',
+        regionCode: '930',
+        regionName: 'Московская область',
+        cityName: 'Москва',
+        smsIn: true,
+        smsDomOut: true,
+        smsIntOut: false,
+        smsInMass: false,
+      },
+    ]);
+    await db.insert(clientNumbers).values({
+      clientId: client.id,
+      phoneNumber: '79300001111',
+    });
+
+    // Configure provider with a mix of SMS-sendable and non-SMS numbers
+    fakeProvider.testNumbers.splice(
+      0,
+      fakeProvider.testNumbers.length,
+      {
+        phoneNumber: '79306007762', // domOut only -> sendable
+        regionCode: '930',
+        regionName: 'Московская область',
+        cityName: 'Москва',
+        blockStatus: 'active',
+        dataStatus: 'ok',
+        rawMeta: {},
+      },
+      {
+        phoneNumber: '79391125968', // intOut only -> sendable
+        regionCode: '939',
+        regionName: 'Московская область',
+        cityName: 'Москва',
+        blockStatus: 'active',
+        dataStatus: 'ok',
+        rawMeta: {},
+      },
+      {
+        phoneNumber: '74951112233', // landline, no SMS -> must be deleted & excluded
+        regionCode: '495',
+        regionName: 'Москва',
+        cityName: 'Москва',
+        blockStatus: 'active',
+        dataStatus: 'ok',
+        rawMeta: {},
+      },
+      {
+        phoneNumber: '74959998877', // inbound-only SMS (no domOut/intOut) -> must NOT be stored or listed
+        regionCode: '495',
+        regionName: 'Москва',
+        cityName: 'Москва',
+        blockStatus: 'active',
+        dataStatus: 'ok',
+        rawMeta: {},
+      },
+      {
+        phoneNumber: '79300001111', // previously assigned, now lost SMS capability -> flags updated, FK intact
+        regionCode: '930',
+        regionName: 'Московская область',
+        cityName: 'Москва',
+        blockStatus: 'active',
+        dataStatus: 'ok',
+        rawMeta: {},
+      },
+    );
+
+    fakeProvider.smsCapabilities.set('79306007762', {
+      in: true,
+      domOut: true,
+      intOut: false,
+      inMass: false,
+    });
+    fakeProvider.smsCapabilities.set('79391125968', {
+      in: false,
+      domOut: false,
+      intOut: true,
+      inMass: false,
+    });
+    fakeProvider.smsCapabilities.set('74951112233', {
+      in: false,
+      domOut: false,
+      intOut: false,
+      inMass: false,
+    });
+    fakeProvider.smsCapabilities.set('74959998877', {
+      in: true,
+      domOut: false,
+      intOut: false,
+      inMass: false,
+    });
+    fakeProvider.smsCapabilities.set('79300001111', {
+      in: false,
+      domOut: false,
+      intOut: false,
+      inMass: false,
+    });
+
+    // 1. Trigger sync via API
+    const syncRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/admin/numbers/sync',
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    });
+    expect(syncRes.statusCode).toBe(200);
+    expect(syncRes.json()).toMatchObject({
+      ok: true,
+      synced: 2,
+      syncedCount: 2,
+      smsEnabledCount: 2,
+      totalScanned: 5,
+    });
+
+    // Verify DB contents: unassigned non-SMS rows deleted / not inserted; assigned row preserved with updated flags
+    const dbRows = await db.select().from(runexisNumbers);
+    const dbPhones = dbRows.map((r) => r.phoneNumber).sort();
+    expect(dbPhones).toEqual(['79300001111', '79306007762', '79391125968']);
+    const lostCapRow = dbRows.find((r) => r.phoneNumber === '79300001111');
+    expect(lostCapRow?.smsDomOut).toBe(false);
+    expect(lostCapRow?.smsIntOut).toBe(false);
+
+    // 2. listAdminNumbers & GET /api/admin/numbers exclude all non-SMS numbers (including the assigned one that lost SMS)
+    const listedViaService = await listAdminNumbers(db);
+    expect(listedViaService.map((n) => n.phoneNumber)).toEqual(['79306007762', '79391125968']);
+
+    const apiListRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/numbers',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(apiListRes.statusCode).toBe(200);
+    expect(apiListRes.json().map((n: { phoneNumber: string }) => n.phoneNumber)).toEqual([
+      '79306007762',
+      '79391125968',
+    ]);
+
+    // 3. setClientNumbers / PUT /api/admin/clients/:id/numbers rejects non-SMS number in DB with 400
+    const badAssignRes = await instance!.app.inject({
+      method: 'PUT',
+      url: `/api/admin/clients/${client.id}/numbers`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: { numbers: ['79300001111'] },
+    });
+    expect(badAssignRes.statusCode).toBe(400);
+
+    await expect(setClientNumbers(db, client.id, ['79300001111'])).rejects.toMatchObject({
+      statusCode: 400,
+    });
+
+    // 4. Assigning SMS-sendable numbers (both domOut-only and intOut-only) succeeds
+    const goodAssignRes = await instance!.app.inject({
+      method: 'PUT',
+      url: `/api/admin/clients/${client.id}/numbers`,
+      headers: {
+        cookie: adminAuth.cookie,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      payload: { numbers: ['79306007762', '79391125968'] },
+    });
+    expect(goodAssignRes.statusCode).toBe(200);
+    expect(goodAssignRes.json().numbers.sort()).toEqual(['79306007762', '79391125968']);
+
+    // And direct syncNumbersFromProvider call returns exact counts
+    const directSync = await syncNumbersFromProvider(db, registry);
+    expect(directSync).toEqual({
+      syncedCount: 2,
+      totalScanned: 5,
+      smsEnabledCount: 2,
+    });
+  });
+});

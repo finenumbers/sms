@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Finenumbers SMS — Личный кабинет</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/fn-icon.svg" />
+    <script type="module" src="/src/client/main.ts"></script>
+  </head>
+  <body data-sidebar-layout class="fn-shell">
+    <aside data-sidebar class="fn-sidebar">
+      <header class="fn-sidebar-header">
+        <a href="#outgoing" class="fn-brand" aria-label="Finenumbers SMS">
+          <img src="/assets/fn-icon.svg" alt="fn" class="fn-logo-icon" />
+          <img src="/assets/fn-wordmark.svg" alt="fine numbers" class="fn-logo-wordmark" />
+        </a>
+      </header>
+
+      <nav class="fn-sidebar-nav" aria-label="Основная навигация">
+        <ul>
+          <li>
+            <a href="#outgoing" data-nav="outgoing" aria-current="page">Исходящие SMS</a>
+          </li>
+          <li>
+            <a href="#incoming" data-nav="incoming">Входящие SMS</a>
+          </li>
+          <li class="fn-nav-divider" role="separator"><hr /></li>
+          <li>
+            <a href="#details" data-nav="details">Детализация</a>
+          </li>
+        </ul>
+      </nav>
+
+      <footer class="fn-sidebar-footer">
+        <div class="fn-sidebar-version" id="app-version">Версия 1.0.0</div>
+        <button type="button" class="fn-btn-yellow fn-btn-block" id="logout-btn">Выйти</button>
+      </footer>
+    </aside>
+
+    <div class="fn-workspace">
+      <header data-topnav class="fn-topnav">
+        <div class="fn-topnav-left">
+          <button
+            type="button"
+            data-sidebar-toggle
+            class="fn-mobile-toggle outline"
+            aria-label="Открыть меню"
+          >
+            ☰
+          </button>
+          <div class="fn-user-meta">
+            <div class="fn-company-name" id="top-company">Загрузка…</div>
+            <div class="fn-user-name" id="top-user"></div>
+          </div>
+        </div>
+        <div class="fn-topnav-right">
+          <span class="fn-held-badge" id="top-held" hidden></span>
+          <div class="fn-balance-pill" id="top-balance" title="Доступный баланс">Баланс: —</div>
+        </div>
+      </header>
+
+      <main class="fn-main">
+        <div id="client-root" class="fn-page-container">
+          <div class="fn-loading-state">Загрузка личного кабинета…</div>
+        </div>
+      </main>
+    </div>
+
+    <dialog id="client-dialog" class="fn-dialog">
+      <header class="fn-dialog-header">
+        <h3 id="client-dialog-title">Сообщение</h3>
+        <button type="button" class="fn-dialog-close" data-close-dialog aria-label="Закрыть">×</button>
+      </header>
+      <div id="client-dialog-body" class="fn-dialog-body"></div>
+      <footer class="fn-dialog-footer">
+        <button type="button" class="outline" data-close-dialog>Закрыть</button>
+      </footer>
+    </dialog>
+
+    <div id="fn-toast-region" class="fn-toast-region" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>

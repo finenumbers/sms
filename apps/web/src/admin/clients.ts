@@ -1,0 +1,516 @@
+import {
+  formatKopeks,
+  rubToKopeks,
+  type AdminClientDto,
+  type AdminNumberDto,
+  type AdminTariffDto,
+} from '@finenumbers/shared';
+import { apiRequest, ApiError } from '../lib/api';
+import { closeDialog, escapeHtml, openDialog, showToast } from '../lib/dom';
+import type { AdminAppContext } from './main';
+
+export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext): () => void {
+  let clients: AdminClientDto[] = [];
+  let tariffs: AdminTariffDto[] = [];
+  let numbers: AdminNumberDto[] = [];
+  let isLoading = true;
+
+  container.innerHTML = `
+    <div class="fn-page-header">
+      <div>
+        <h1 class="fn-page-title">Клиенты</h1>
+        <p class="fn-page-subtitle">Управление клиентскими аккаунтами, тарифами, назначенными номерами и доступом</p>
+      </div>
+      <div class="fn-actions-row">
+        <button type="button" class="outline fn-btn-sm" id="clients-refresh">Обновить</button>
+        <button type="button" class="fn-btn-yellow" id="clients-create-btn">+ Создать клиента</button>
+      </div>
+    </div>
+
+    <article class="card">
+      <div class="fn-table-wrap">
+        <table class="fn-table">
+          <thead>
+            <tr>
+              <th>Компания / Пользователь</th>
+              <th>Тариф</th>
+              <th>Назначенные номера</th>
+              <th>Баланс / Резерв</th>
+              <th>Статус</th>
+              <th>Действия</th>
+            </tr>
+          </thead>
+          <tbody id="admin-clients-tbody">
+            <tr><td colspan="6" class="fn-loading-state">Загрузка клиентов…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+  `;
+
+  const tbody = container.querySelector<HTMLElement>('#admin-clients-tbody')!;
+  const refreshBtn = container.querySelector<HTMLButtonElement>('#clients-refresh')!;
+  const createBtn = container.querySelector<HTMLButtonElement>('#clients-create-btn')!;
+
+  const fetchAll = async () => {
+    isLoading = true;
+    try {
+      const [clientsRes, tariffsRes, numbersRes] = await Promise.all([
+        apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>('/api/admin/clients'),
+        apiRequest<AdminTariffDto[] | { items: AdminTariffDto[] }>('/api/admin/tariffs'),
+        apiRequest<AdminNumberDto[] | { items: AdminNumberDto[] }>('/api/admin/numbers'),
+      ]);
+      clients = Array.isArray(clientsRes) ? clientsRes : clientsRes.items ?? [];
+      tariffs = Array.isArray(tariffsRes) ? tariffsRes : tariffsRes.items ?? [];
+      numbers = Array.isArray(numbersRes) ? numbersRes : numbersRes.items ?? [];
+      isLoading = false;
+      renderTable();
+    } catch (err) {
+      isLoading = false;
+      tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить клиентов</td></tr>`;
+      console.error(err);
+    }
+  };
+
+  const renderTable = () => {
+    if (clients.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Клиентов пока нет. Нажмите «+ Создать клиента».</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = clients
+      .map((c) => {
+        const userInfo = c.users
+          .map((u) => `${escapeHtml(u.fullName || u.email)} (${escapeHtml(u.email)})`)
+          .join('<br/>');
+        const numPills =
+          c.numbers.length > 0
+            ? `<div class="fn-number-pills">${c.numbers
+                .map((n) => `<span class="fn-number-pill">${escapeHtml(n)}</span>`)
+                .join('')}</div>`
+            : `<span class="fn-field-hint">Не назначены</span>`;
+
+        return `
+          <tr>
+            <td>
+              <div style="font-weight:600">${escapeHtml(c.companyName)}</div>
+              <div class="fn-field-hint">${escapeHtml(c.contactName)}</div>
+              ${userInfo ? `<div class="fn-field-hint" style="margin-top:3px">${userInfo}</div>` : ''}
+            </td>
+            <td>
+              <div style="font-weight:500">${escapeHtml(c.tariffName)}</div>
+              <div class="fn-field-hint tabular">${escapeHtml(formatKopeks(c.priceRuKopeks))}/PDU</div>
+            </td>
+            <td>${numPills}</td>
+            <td class="tabular">
+              <div style="font-weight:600">${escapeHtml(formatKopeks(c.balanceKopeks))}</div>
+              <div class="fn-field-hint">Доступно: ${escapeHtml(formatKopeks(c.availableKopeks))}</div>
+              ${
+                c.heldKopeks > 0
+                  ? `<div class="fn-field-hint" style="color:var(--fn-warning)">В резерве: ${escapeHtml(formatKopeks(c.heldKopeks))}</div>`
+                  : ''
+              }
+            </td>
+            <td>
+              ${
+                c.isActive
+                  ? `<span class="fn-status" data-variant="success">Активен</span>`
+                  : `<span class="fn-status" data-variant="danger">Заблокирован</span>`
+              }
+            </td>
+            <td>
+              <div class="fn-actions-row">
+                <button type="button" class="fn-btn-yellow fn-btn-sm" data-action="topup" data-id="${c.id}">Пополнить</button>
+                <button type="button" class="outline fn-btn-sm" data-action="numbers" data-id="${c.id}">Номера</button>
+                <button type="button" class="outline fn-btn-sm" data-action="edit" data-id="${c.id}">Изм.</button>
+                <button type="button" class="outline fn-btn-sm" data-action="password" data-id="${c.id}">Пароль</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    tbody.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.dataset.id);
+        const client = clients.find((c) => c.id === id);
+        if (!client) return;
+        const action = btn.dataset.action;
+        if (action === 'edit') openEditDialog(client);
+        else if (action === 'numbers') openNumbersDialog(client);
+        else if (action === 'topup') openTopupDialog(client);
+        else if (action === 'password') openPasswordDialog(client);
+      });
+    });
+  };
+
+  const openCreateDialog = () => {
+    if (isLoading) {
+      showToast('Загрузка списка тарифов и SMS-номеров, подождите…', 'info');
+      return;
+    }
+
+    const activeTariffs = tariffs.filter((t) => t.isActive);
+    const freeNumbers = numbers.filter((n) => n.assignedClientId === null);
+
+    if (activeTariffs.length === 0) {
+      showToast('Сначала создайте хотя бы один активный тариф в разделе «Тарифы»', 'warning');
+      return;
+    }
+
+    const dialog = openDialog(
+      'admin-dialog',
+      'Создание клиента',
+      `
+        <form id="create-client-form" class="fn-form-stack">
+          <div class="fn-form-grid-2">
+            <label class="fn-field">
+              <span>Компания *</span>
+              <input type="text" name="companyName" required placeholder="ООО Ромашка" />
+            </label>
+            <label class="fn-field">
+              <span>Контактное лицо *</span>
+              <input type="text" name="contactName" required placeholder="Иван Петров" />
+            </label>
+          </div>
+          <div class="fn-form-grid-2">
+            <label class="fn-field">
+              <span>Email для входа *</span>
+              <input type="email" name="email" required placeholder="client@company.ru" />
+            </label>
+            <label class="fn-field">
+              <span>Пароль (мин. 8 симв.) *</span>
+              <input type="password" name="password" required minlength="8" placeholder="••••••••" />
+            </label>
+          </div>
+          <div class="fn-form-grid-2">
+            <label class="fn-field">
+              <span>Тариф *</span>
+              <select name="tariffId" required>
+                ${activeTariffs
+                  .map(
+                    (t) =>
+                      `<option value="${t.id}">${escapeHtml(t.name)} (${escapeHtml(formatKopeks(t.priceRuKopeks))}/PDU)</option>`,
+                  )
+                  .join('')}
+              </select>
+            </label>
+            <label class="fn-field">
+              <span>Стартовый баланс (₽)</span>
+              <input type="text" name="initialBalanceRub" value="0" placeholder="1000" />
+            </label>
+          </div>
+          <label class="fn-field">
+            <span>Комментарий к стартовому балансу</span>
+            <input type="text" name="initialBalanceComment" placeholder="Первичное пополнение" />
+          </label>
+          <div class="fn-field">
+            <span>Назначить свободные SMS-номера</span>
+            ${
+              freeNumbers.length === 0
+                ? `<div class="fn-field-hint">Нет свободных номеров с поддержкой исходящих SMS. Синхронизируйте их в разделе «Номера».</div>`
+                : `<div style="max-height:140px;overflow-y:auto;border:1px solid var(--fn-border);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px">
+                    ${freeNumbers
+                      .map(
+                        (n) => `
+                          <label class="fn-checkbox-label">
+                            <input type="checkbox" name="numbers" value="${escapeHtml(n.phoneNumber)}" />
+                            <span class="tabular">${escapeHtml(n.phoneNumber)}</span>
+                            <span class="fn-field-hint">
+                              ${escapeHtml(n.cityName || n.regionName || '')}
+                              · SMS: ${n.smsDomOut ? 'РФ ✓' : 'РФ ✗'} / ${n.smsIntOut ? 'МН ✓' : 'МН ✗'}
+                            </span>
+                          </label>
+                        `,
+                      )
+                      .join('')}
+                  </div>`
+            }
+          </div>
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="submit" class="fn-btn-yellow">Создать</button>
+          </div>
+        </form>
+      `,
+    );
+
+    const form = dialog?.querySelector<HTMLFormElement>('#create-client-form');
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const selectedNums = fd.getAll('numbers').map(String);
+      const rubRaw = String(fd.get('initialBalanceRub') ?? '0').trim() || '0';
+
+      let initialBalanceKopeks = 0;
+      try {
+        initialBalanceKopeks = rubToKopeks(rubRaw);
+      } catch {
+        showToast('Некорректная сумма стартового баланса', 'danger');
+        return;
+      }
+
+      try {
+        await apiRequest('/api/admin/clients', {
+          method: 'POST',
+          body: {
+            companyName: String(fd.get('companyName') ?? '').trim(),
+            contactName: String(fd.get('contactName') ?? '').trim(),
+            fullName: String(fd.get('contactName') ?? '').trim(),
+            email: String(fd.get('email') ?? '').trim(),
+            password: String(fd.get('password') ?? ''),
+            tariffId: Number(fd.get('tariffId')),
+            numbers: selectedNums,
+            initialBalanceKopeks,
+            initialBalanceComment: String(fd.get('initialBalanceComment') ?? '').trim() || undefined,
+          },
+        });
+        closeDialog('admin-dialog');
+        showToast('Клиент создан', 'success');
+        await fetchAll();
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка создания клиента', 'danger');
+      }
+    });
+  };
+
+  const openEditDialog = (client: AdminClientDto) => {
+    const dialog = openDialog(
+      'admin-dialog',
+      `Редактировать: ${client.companyName}`,
+      `
+        <form id="edit-client-form" class="fn-form-stack">
+          <label class="fn-field">
+            <span>Компания</span>
+            <input type="text" name="companyName" value="${escapeHtml(client.companyName)}" required />
+          </label>
+          <label class="fn-field">
+            <span>Контактное лицо</span>
+            <input type="text" name="contactName" value="${escapeHtml(client.contactName)}" required />
+          </label>
+          <label class="fn-field">
+            <span>Тариф</span>
+            <select name="tariffId" required>
+              ${tariffs
+                .map(
+                  (t) =>
+                    `<option value="${t.id}" ${t.id === client.tariffId ? 'selected' : ''}>${escapeHtml(t.name)} (${escapeHtml(formatKopeks(t.priceRuKopeks))}/PDU)</option>`,
+                )
+                .join('')}
+            </select>
+          </label>
+          <label class="fn-checkbox-label">
+            <input type="checkbox" name="isActive" ${client.isActive ? 'checked' : ''} />
+            <span>Клиент активен (может входить и отправлять SMS)</span>
+          </label>
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="submit" class="fn-btn-yellow">Сохранить</button>
+          </div>
+        </form>
+      `,
+    );
+
+    const form = dialog?.querySelector<HTMLFormElement>('#edit-client-form');
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      try {
+        await apiRequest(`/api/admin/clients/${client.id}`, {
+          method: 'PATCH',
+          body: {
+            companyName: String(fd.get('companyName') ?? '').trim(),
+            contactName: String(fd.get('contactName') ?? '').trim(),
+            tariffId: Number(fd.get('tariffId')),
+            isActive: fd.get('isActive') === 'on',
+          },
+        });
+        closeDialog('admin-dialog');
+        showToast('Данные клиента обновлены', 'success');
+        await fetchAll();
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка обновления клиента', 'danger');
+      }
+    });
+  };
+
+  const openNumbersDialog = (client: AdminClientDto) => {
+    const eligible = numbers.filter(
+      (n) => n.assignedClientId === null || n.assignedClientId === client.id,
+    );
+    const assignedSet = new Set(client.numbers);
+
+    const dialog = openDialog(
+      'admin-dialog',
+      `Номера клиента: ${client.companyName}`,
+      `
+        <form id="assign-numbers-form" class="fn-form-stack">
+          <p class="fn-card-desc">Выберите SMS-номера, привязанные к этому клиенту. Доступны только номера с поддержкой исходящих SMS; один номер может принадлежать только одному активному клиенту.</p>
+          ${
+            isLoading
+              ? `<div class="fn-loading-state">Загрузка доступных SMS-номеров…</div>`
+              : eligible.length === 0
+                ? `<div class="fn-alert" data-variant="warning">Нет доступных номеров с поддержкой отправки SMS. Синхронизируйте номера в разделе «Номера».</div>`
+                : `<div style="max-height:260px;overflow-y:auto;border:1px solid var(--fn-border);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px">
+                    ${eligible
+                      .map(
+                        (n) => `
+                          <label class="fn-checkbox-label">
+                            <input type="checkbox" name="numbers" value="${escapeHtml(n.phoneNumber)}" ${
+                              assignedSet.has(n.phoneNumber) ? 'checked' : ''
+                            } />
+                            <span class="tabular" style="font-weight:600">${escapeHtml(n.phoneNumber)}</span>
+                            <span class="fn-field-hint">
+                              ${escapeHtml(n.cityName || n.regionName || '')}
+                              · SMS: ${n.smsDomOut ? 'РФ ✓' : 'РФ ✗'} / ${n.smsIntOut ? 'МН ✓' : 'МН ✗'} / ${n.smsIn ? 'Вх ✓' : 'Вх ✗'}
+                            </span>
+                          </label>
+                        `,
+                      )
+                      .join('')}
+                  </div>`
+          }
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="submit" class="fn-btn-yellow">Сохранить номера</button>
+          </div>
+        </form>
+      `,
+    );
+
+    const form = dialog?.querySelector<HTMLFormElement>('#assign-numbers-form');
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const selected = fd.getAll('numbers').map(String);
+      try {
+        await apiRequest(`/api/admin/clients/${client.id}/numbers`, {
+          method: 'PUT',
+          body: { numbers: selected },
+        });
+        closeDialog('admin-dialog');
+        showToast('Привязка номеров обновлена', 'success');
+        await fetchAll();
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка привязки номеров', 'danger');
+      }
+    });
+  };
+
+  const openTopupDialog = (client: AdminClientDto) => {
+    const dialog = openDialog(
+      'admin-dialog',
+      `Пополнение баланса: ${client.companyName}`,
+      `
+        <form id="quick-topup-form" class="fn-form-stack">
+          <div class="fn-field-hint">Текущий баланс: <strong>${escapeHtml(formatKopeks(client.balanceKopeks))}</strong></div>
+          <label class="fn-field">
+            <span>Сумма пополнения (₽) *</span>
+            <input type="text" name="amountRub" required placeholder="1000" />
+          </label>
+          <label class="fn-field">
+            <span>Комментарий (обязательно) *</span>
+            <input type="text" name="comment" required placeholder="Оплата по счёту №123" />
+          </label>
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="submit" class="fn-btn-yellow">Пополнить</button>
+          </div>
+        </form>
+      `,
+    );
+
+    const form = dialog?.querySelector<HTMLFormElement>('#quick-topup-form');
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      let amountKopeks = 0;
+      try {
+        amountKopeks = rubToKopeks(String(fd.get('amountRub') ?? '').trim());
+      } catch {
+        showToast('Некорректная сумма', 'danger');
+        return;
+      }
+      if (amountKopeks <= 0) {
+        showToast('Сумма пополнения должна быть больше 0', 'danger');
+        return;
+      }
+      try {
+        await apiRequest('/api/admin/billing/adjust', {
+          method: 'POST',
+          body: {
+            clientId: client.id,
+            txType: 'topup',
+            amountKopeks,
+            comment: String(fd.get('comment') ?? '').trim(),
+          },
+        });
+        closeDialog('admin-dialog');
+        showToast(`Баланс пополнен на ${formatKopeks(amountKopeks)}`, 'success');
+        await fetchAll();
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка пополнения баланса', 'danger');
+      }
+    });
+  };
+
+  const openPasswordDialog = (client: AdminClientDto) => {
+    const dialog = openDialog(
+      'admin-dialog',
+      `Сброс пароля: ${client.companyName}`,
+      `
+        <form id="reset-password-form" class="fn-form-stack">
+          ${
+            client.users.length > 1
+              ? `<label class="fn-field">
+                  <span>Пользователь</span>
+                  <select name="userId">
+                    ${client.users
+                      .map((u) => `<option value="${u.id}">${escapeHtml(u.email)}</option>`)
+                      .join('')}
+                  </select>
+                </label>`
+              : `<input type="hidden" name="userId" value="${client.users[0]?.id ?? ''}" />`
+          }
+          <label class="fn-field">
+            <span>Новый пароль (мин. 8 символов) *</span>
+            <input type="password" name="password" required minlength="8" placeholder="Новый пароль" />
+          </label>
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="submit" class="fn-btn-yellow">Сбросить пароль</button>
+          </div>
+        </form>
+      `,
+    );
+
+    const form = dialog?.querySelector<HTMLFormElement>('#reset-password-form');
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const userIdRaw = String(fd.get('userId') ?? '');
+      const password = String(fd.get('password') ?? '');
+      try {
+        await apiRequest(`/api/admin/clients/${client.id}/reset-password`, {
+          method: 'POST',
+          body: {
+            userId: userIdRaw ? Number(userIdRaw) : undefined,
+            password,
+          },
+        });
+        closeDialog('admin-dialog');
+        showToast('Пароль успешно обновлён', 'success');
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка сброса пароля', 'danger');
+      }
+    });
+  };
+
+  refreshBtn.addEventListener('click', () => void fetchAll());
+  createBtn.addEventListener('click', openCreateDialog);
+
+  void fetchAll();
+
+  return () => {};
+}

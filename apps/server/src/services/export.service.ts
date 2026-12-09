@@ -1,0 +1,162 @@
+import ExcelJS from 'exceljs';
+
+export interface ExportOutgoingRow {
+  createdAt: string;
+  campaignName: string | null;
+  senderNumber: string;
+  recipientNumber: string;
+  text: string;
+  pdu: number;
+  status: string;
+  billingStatus: string;
+  heldKopeks: number;
+  chargedKopeks: number;
+  errorMessage: string | null;
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  queued: 'В очереди',
+  sending: 'Отправляется',
+  sent: 'Отправлено',
+  delivered: 'Доставлено',
+  failed: 'Ошибка',
+  expired: 'Истёк срок',
+};
+
+const BILLING_LABELS: Record<string, string> = {
+  held: 'В резерве',
+  captured: 'Списано',
+  released: 'Возвращено',
+};
+
+function formatRubPlain(kopeks: number): string {
+  return (kopeks / 100).toFixed(2).replace('.', ',');
+}
+
+function formatDateRu(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(
+    d.getHours(),
+  )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export async function generateCampaignTemplateXlsx(): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Finenumbers SMS';
+  const ws = wb.addWorksheet('Рассылка');
+
+  ws.columns = [
+    { header: 'phone', key: 'phone', width: 18 },
+    { header: 'name', key: 'name', width: 22 },
+    { header: 'order_id', key: 'order_id', width: 16 },
+    { header: 'code', key: 'code', width: 12 },
+  ];
+
+  ws.getRow(1).font = { bold: true };
+  ws.addRows([
+    { phone: '79991112233', name: 'Алексей', order_id: 'FN-1042', code: '4821' },
+    { phone: '+7 (999) 222-33-44', name: 'Мария', order_id: 'FN-1043', code: '7390' },
+    { phone: '89993334455', name: 'Дмитрий', order_id: 'FN-1044', code: '1594' },
+  ]);
+
+  const raw = await wb.xlsx.writeBuffer();
+  return Buffer.from(raw);
+}
+
+export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Finenumbers SMS';
+  const ws = wb.addWorksheet('Детализация SMS');
+
+  ws.columns = [
+    { header: 'Дата и время', key: 'createdAt', width: 20 },
+    { header: 'Тип / Рассылка', key: 'campaign', width: 26 },
+    { header: 'Отправитель', key: 'sender', width: 16 },
+    { header: 'Получатель', key: 'recipient', width: 16 },
+    { header: 'Текст', key: 'text', width: 48 },
+    { header: 'PDU', key: 'pdu', width: 8 },
+    { header: 'Статус доставки', key: 'status', width: 18 },
+    { header: 'Финансовый статус', key: 'billingStatus', width: 18 },
+    { header: 'Сумма (₽)', key: 'amountRub', width: 14 },
+    { header: 'Примечание', key: 'error', width: 32 },
+  ];
+
+  ws.getRow(1).font = { bold: true };
+
+  for (const r of rows) {
+    const amountKopeks =
+      r.billingStatus === 'captured'
+        ? r.chargedKopeks
+        : r.billingStatus === 'held'
+          ? r.heldKopeks
+          : 0;
+    ws.addRow({
+      createdAt: formatDateRu(r.createdAt),
+      campaign: r.campaignName ?? 'Одиночное SMS',
+      sender: r.senderNumber,
+      recipient: r.recipientNumber,
+      text: r.text,
+      pdu: r.pdu,
+      status: STATUS_LABELS[r.status] ?? r.status,
+      billingStatus: BILLING_LABELS[r.billingStatus] ?? r.billingStatus,
+      amountRub: Number((amountKopeks / 100).toFixed(2)),
+      error: r.errorMessage ?? '',
+    });
+  }
+
+  const raw = await wb.xlsx.writeBuffer();
+  return Buffer.from(raw);
+}
+
+function escapeCsvField(value: string): string {
+  const needsQuotes = /[;"\r\n]/.test(value);
+  const escaped = value.replace(/"/g, '""');
+  return needsQuotes ? `"${escaped}"` : escaped;
+}
+
+export function exportOutgoingDetailsCsv(rows: ExportOutgoingRow[]): string {
+  const header = [
+    'Дата и время',
+    'Тип / Рассылка',
+    'Отправитель',
+    'Получатель',
+    'Текст',
+    'PDU',
+    'Статус доставки',
+    'Финансовый статус',
+    'Сумма (₽)',
+    'Примечание',
+  ];
+
+  const lines = [header.map(escapeCsvField).join(';')];
+
+  for (const r of rows) {
+    const amountKopeks =
+      r.billingStatus === 'captured'
+        ? r.chargedKopeks
+        : r.billingStatus === 'held'
+          ? r.heldKopeks
+          : 0;
+
+    lines.push(
+      [
+        formatDateRu(r.createdAt),
+        r.campaignName ?? 'Одиночное SMS',
+        r.senderNumber,
+        r.recipientNumber,
+        r.text,
+        String(r.pdu),
+        STATUS_LABELS[r.status] ?? r.status,
+        BILLING_LABELS[r.billingStatus] ?? r.billingStatus,
+        formatRubPlain(amountKopeks),
+        r.errorMessage ?? '',
+      ]
+        .map(escapeCsvField)
+        .join(';'),
+    );
+  }
+
+  return '\uFEFF' + lines.join('\r\n');
+}

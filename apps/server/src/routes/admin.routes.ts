@@ -1,0 +1,744 @@
+import type {
+  AdminBillingSummaryDto,
+  AdminClientDto,
+  AdminLedgerTransactionDto,
+  AdminTariffDto,
+  PaginatedResponse,
+  ProviderWebhookLogDto,
+  TestConnectionResponse,
+} from '@finenumbers/shared';
+import { and, desc, eq, gte, isNull, sql } from 'drizzle-orm';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import type { Database } from '../db/client.js';
+import {
+  admins,
+  balanceTransactions,
+  clientNumbers,
+  clients,
+  clientUsers,
+  providerWebhookLogs,
+  tariffs,
+} from '../db/schema.js';
+import type { ProviderRegistry } from '../integrations/runexis/factory.js';
+import { hashPassword } from '../lib/crypto.js';
+import { badRequest, conflict, notFound, unauthorized } from '../lib/errors.js';
+import {
+  ADMIN_SESSION_COOKIE,
+  assertCsrf,
+  getAdminAuthContext,
+  type AdminAuthContext,
+} from '../services/auth.service.js';
+import { manualBalanceOperation } from '../services/billing.service.js';
+import {
+  listAdminNumbers,
+  setClientNumbers,
+  syncNumbersFromProvider,
+} from '../services/numbers.service.js';
+import {
+  buildWebhookUrls,
+  getAdminSettings,
+  getRawSettings,
+  regenerateWebhookSecret,
+  updateAdminSettings,
+} from '../services/settings.service.js';
+import {
+  expireStaleHolds,
+  syncStatisticsFromProvider,
+} from '../services/sms.service.js';
+import type { WorkerRuntime } from '../workers/boss.js';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    adminAuth?: AdminAuthContext;
+  }
+}
+
+const createTariffSchema = z.object({
+  name: z.string().trim().min(1, 'Введите название тарифа').max(255),
+  priceRuKopeks: z.number().int().min(0, 'Цена должна быть >= 0'),
+  priceIntlKopeks: z.number().int().min(0).nullable().optional(),
+  allowIntl: z.boolean().optional().default(false),
+  isActive: z.boolean().optional().default(true),
+});
+
+const updateTariffSchema = z.object({
+  name: z.string().trim().min(1).max(255).optional(),
+  priceRuKopeks: z.number().int().min(0).optional(),
+  priceIntlKopeks: z.number().int().min(0).nullable().optional(),
+  allowIntl: z.boolean().optional(),
+  isActive: z.boolean().optional(),
+});
+
+const createClientSchema = z.object({
+  companyName: z.string().trim().min(1, 'Введите название компании').max(255),
+  contactName: z.string().trim().min(1, 'Введите контактное лицо').max(255),
+  tariffId: z.coerce.number().int().positive('Выберите тариф'),
+  email: z.string().trim().email('Введите корректный email'),
+  password: z.string().min(8, 'Пароль должен содержать минимум 8 символов'),
+  fullName: z.string().trim().max(255).optional(),
+  numbers: z.array(z.string()).optional(),
+  initialBalanceKopeks: z.number().int().min(0).optional().default(0),
+  initialBalanceComment: z.string().trim().max(500).optional(),
+});
+
+const updateClientSchema = z.object({
+  companyName: z.string().trim().min(1).max(255).optional(),
+  contactName: z.string().trim().min(1).max(255).optional(),
+  tariffId: z.coerce.number().int().positive().optional(),
+  isActive: z.boolean().optional(),
+});
+
+const resetPasswordSchema = z.object({
+  userId: z.coerce.number().int().positive().optional(),
+  password: z.string().min(8, 'Пароль должен содержать минимум 8 символов').optional(),
+  newPassword: z.string().min(8, 'Пароль должен содержать минимум 8 символов').optional(),
+});
+
+const assignNumbersSchema = z.object({
+  numbers: z.array(z.string()).optional(),
+  phoneNumbers: z.array(z.string()).optional(),
+});
+
+const billingAdjustSchema = z.object({
+  clientId: z.coerce.number().int().positive('Выберите клиента'),
+  txType: z.enum(['topup', 'adjustment']),
+  amountKopeks: z.number().int(),
+  comment: z.string().trim().min(1, 'Комментарий обязателен').max(500),
+});
+
+const updateSettingsSchema = z.object({
+  runexisBaseUrl: z.string().optional(),
+  runexisEmail: z.string().optional(),
+  runexisPassword: z.string().optional(),
+  clearRunexisPassword: z.boolean().optional(),
+  dlrTtlHours: z.coerce.number().int().min(1).max(168).optional(),
+  sendRatePerSec: z.coerce.number().int().min(1).max(100).optional(),
+  maxXlsxRows: z.coerce.number().int().min(10).max(100000).optional(),
+  maxSmsPdu: z.coerce.number().int().min(1).max(20).optional(),
+  pollIntervalSec: z.coerce.number().int().min(5).max(300).optional(),
+  numbersSyncIntervalMin: z.coerce.number().int().min(5).max(1440).optional(),
+  publicBaseUrl: z.string().optional(),
+});
+
+function parseIdParam(raw: string, label = 'ID'): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw badRequest(`Некорректный ${label}`);
+  }
+  return n;
+}
+
+function parsePositiveInt(val: unknown, fallback: number): number {
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+async function buildAdminClientList(db: Database, singleClientId?: number): Promise<AdminClientDto[]> {
+  const baseQuery = db
+    .select({
+      client: clients,
+      tariff: tariffs,
+    })
+    .from(clients)
+    .innerJoin(tariffs, eq(clients.tariffId, tariffs.id));
+
+  const clientRows =
+    singleClientId !== undefined
+      ? await baseQuery.where(eq(clients.id, singleClientId))
+      : await baseQuery.orderBy(desc(clients.createdAt));
+
+  if (clientRows.length === 0) return [];
+
+  const allUsers = await db.select().from(clientUsers);
+  const activeNums = await db
+    .select()
+    .from(clientNumbers)
+    .where(isNull(clientNumbers.unassignedAt));
+
+  const usersByClient = new Map<number, typeof allUsers>();
+  for (const u of allUsers) {
+    const list = usersByClient.get(u.clientId) ?? [];
+    list.push(u);
+    usersByClient.set(u.clientId, list);
+  }
+
+  const numsByClient = new Map<number, string[]>();
+  for (const n of activeNums) {
+    const list = numsByClient.get(n.clientId) ?? [];
+    list.push(n.phoneNumber);
+    numsByClient.set(n.clientId, list);
+  }
+
+  return clientRows.map(({ client, tariff }) => {
+    const balanceKopeks = Number(client.balanceKopeks);
+    const heldKopeks = Number(client.heldKopeks);
+    const users = (usersByClient.get(client.id) ?? []).map((u) => ({
+      id: u.id,
+      email: u.email,
+      fullName: u.fullName,
+      isActive: u.isActive,
+      lastLoginAt: u.lastLoginAt?.toISOString() ?? null,
+    }));
+
+    return {
+      id: client.id,
+      companyName: client.companyName,
+      contactName: client.contactName,
+      tariffId: tariff.id,
+      tariffName: tariff.name,
+      priceRuKopeks: tariff.priceRuKopeks,
+      priceIntlKopeks: tariff.priceIntlKopeks,
+      allowIntl: tariff.allowIntl,
+      balanceKopeks,
+      heldKopeks,
+      availableKopeks: balanceKopeks - heldKopeks,
+      isActive: client.isActive,
+      numbers: numsByClient.get(client.id) ?? [],
+      users,
+      createdAt: client.createdAt.toISOString(),
+      updatedAt: client.updatedAt.toISOString(),
+    };
+  });
+}
+
+export function registerAdminRoutes(
+  app: FastifyInstance,
+  db: Database,
+  registry: ProviderRegistry,
+  workers: WorkerRuntime,
+): void {
+  app.register(async (adminScope) => {
+    adminScope.addHook('preHandler', async (request: FastifyRequest) => {
+      const rawToken = request.cookies[ADMIN_SESSION_COOKIE];
+      const ctx = await getAdminAuthContext(db, rawToken);
+      if (!ctx) {
+        throw unauthorized('Требуется авторизация администратора');
+      }
+      assertCsrf(request, ctx.csrfToken);
+      request.adminAuth = ctx;
+    });
+
+    // ---- Clients ----
+    adminScope.get('/api/admin/clients', async (): Promise<AdminClientDto[]> => {
+      return buildAdminClientList(db);
+    });
+
+    adminScope.post('/api/admin/clients', async (request, reply) => {
+      const parsed = createClientSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные клиента');
+      }
+
+      const data = parsed.data;
+      const adminId = request.adminAuth!.admin.id;
+      const emailNorm = data.email.toLowerCase();
+
+      const [existingEmail] = await db
+        .select({ id: clientUsers.id })
+        .from(clientUsers)
+        .where(eq(clientUsers.email, emailNorm))
+        .limit(1);
+      if (existingEmail) {
+        throw conflict('Пользователь с таким email уже существует');
+      }
+
+      const [tariff] = await db
+        .select()
+        .from(tariffs)
+        .where(eq(tariffs.id, data.tariffId))
+        .limit(1);
+      if (!tariff) {
+        throw badRequest('Выбранный тариф не найден');
+      }
+
+      const passwordHash = await hashPassword(data.password);
+
+      const clientId = await db.transaction(async (tx) => {
+        const [createdClient] = await tx
+          .insert(clients)
+          .values({
+            companyName: data.companyName,
+            contactName: data.contactName,
+            tariffId: data.tariffId,
+            balanceKopeks: data.initialBalanceKopeks,
+            heldKopeks: 0,
+            isActive: true,
+          })
+          .returning();
+
+        await tx.insert(clientUsers).values({
+          clientId: createdClient.id,
+          email: emailNorm,
+          passwordHash,
+          fullName: data.fullName?.trim() || data.contactName,
+          isActive: true,
+        });
+
+        if (data.initialBalanceKopeks > 0) {
+          await tx.insert(balanceTransactions).values({
+            clientId: createdClient.id,
+            txType: 'topup',
+            amountKopeks: data.initialBalanceKopeks,
+            balanceAfterKopeks: data.initialBalanceKopeks,
+            heldAfterKopeks: 0,
+            comment: data.initialBalanceComment || 'Стартовое пополнение баланса',
+            createdByAdminId: adminId,
+          });
+        }
+
+        return createdClient.id;
+      });
+
+      if (data.numbers && data.numbers.length > 0) {
+        await setClientNumbers(db, clientId, data.numbers);
+      }
+
+      const [dto] = await buildAdminClientList(db, clientId);
+      reply.code(201).send(dto);
+    });
+
+    adminScope.patch('/api/admin/clients/:id', async (request) => {
+      const id = parseIdParam((request.params as { id: string }).id, 'ID клиента');
+      const parsed = updateClientSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные клиента');
+      }
+
+      const [existing] = await db.select().from(clients).where(eq(clients.id, id)).limit(1);
+      if (!existing) throw notFound('Клиент не найден');
+
+      if (parsed.data.tariffId !== undefined) {
+        const [t] = await db
+          .select({ id: tariffs.id })
+          .from(tariffs)
+          .where(eq(tariffs.id, parsed.data.tariffId))
+          .limit(1);
+        if (!t) throw badRequest('Тариф не найден');
+      }
+
+      await db
+        .update(clients)
+        .set({
+          ...parsed.data,
+          updatedAt: new Date(),
+        })
+        .where(eq(clients.id, id));
+
+      const [dto] = await buildAdminClientList(db, id);
+      return dto;
+    });
+
+    adminScope.post('/api/admin/clients/:id/reset-password', async (request) => {
+      const clientId = parseIdParam((request.params as { id: string }).id, 'ID клиента');
+      const parsed = resetPasswordSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректный пароль');
+      }
+
+      const rawPassword = parsed.data.password ?? parsed.data.newPassword;
+      if (!rawPassword || rawPassword.length < 8) {
+        throw badRequest('Пароль должен содержать минимум 8 символов');
+      }
+
+      const users = await db
+        .select()
+        .from(clientUsers)
+        .where(eq(clientUsers.clientId, clientId));
+
+      if (users.length === 0) {
+        throw notFound('У клиента нет пользователей');
+      }
+
+      const targetUser = parsed.data.userId
+        ? users.find((u) => u.id === parsed.data.userId)
+        : users[0];
+
+      if (!targetUser) {
+        throw notFound('Пользователь не найден');
+      }
+
+      const passwordHash = await hashPassword(rawPassword);
+      await db
+        .update(clientUsers)
+        .set({ passwordHash })
+        .where(eq(clientUsers.id, targetUser.id));
+
+      return { ok: true, userId: targetUser.id };
+    });
+
+    adminScope.put('/api/admin/clients/:id/numbers', async (request) => {
+      const clientId = parseIdParam((request.params as { id: string }).id, 'ID клиента');
+      const [existing] = await db
+        .select({ id: clients.id })
+        .from(clients)
+        .where(eq(clients.id, clientId))
+        .limit(1);
+      if (!existing) throw notFound('Клиент не найден');
+
+      const parsed = assignNumbersSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw badRequest('Некорректный список номеров');
+      }
+      const list = parsed.data.numbers ?? parsed.data.phoneNumbers ?? [];
+      const assigned = await setClientNumbers(db, clientId, list);
+      return { ok: true, numbers: assigned };
+    });
+
+    // ---- Tariffs ----
+    adminScope.get('/api/admin/tariffs', async (): Promise<AdminTariffDto[]> => {
+      const allTariffs = await db.select().from(tariffs).orderBy(tariffs.id);
+      const counts = await db
+        .select({
+          tariffId: clients.tariffId,
+          count: sql<number>`count(*)::int`,
+        })
+        .from(clients)
+        .groupBy(clients.tariffId);
+
+      const countMap = new Map(counts.map((c) => [c.tariffId, Number(c.count)]));
+
+      return allTariffs.map((t) => ({
+        id: t.id,
+        name: t.name,
+        priceRuKopeks: t.priceRuKopeks,
+        priceIntlKopeks: t.priceIntlKopeks,
+        allowIntl: t.allowIntl,
+        isActive: t.isActive,
+        clientsCount: countMap.get(t.id) ?? 0,
+        createdAt: t.createdAt.toISOString(),
+        updatedAt: t.updatedAt.toISOString(),
+      }));
+    });
+
+    adminScope.post('/api/admin/tariffs', async (request, reply) => {
+      const parsed = createTariffSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные тарифа');
+      }
+
+      const [created] = await db
+        .insert(tariffs)
+        .values({
+          name: parsed.data.name,
+          priceRuKopeks: parsed.data.priceRuKopeks,
+          priceIntlKopeks: parsed.data.allowIntl ? (parsed.data.priceIntlKopeks ?? null) : null,
+          allowIntl: parsed.data.allowIntl,
+          isActive: parsed.data.isActive,
+        })
+        .returning();
+
+      reply.code(201).send({
+        id: created.id,
+        name: created.name,
+        priceRuKopeks: created.priceRuKopeks,
+        priceIntlKopeks: created.priceIntlKopeks,
+        allowIntl: created.allowIntl,
+        isActive: created.isActive,
+        clientsCount: 0,
+        createdAt: created.createdAt.toISOString(),
+        updatedAt: created.updatedAt.toISOString(),
+      } satisfies AdminTariffDto);
+    });
+
+    adminScope.patch('/api/admin/tariffs/:id', async (request) => {
+      const id = parseIdParam((request.params as { id: string }).id, 'ID тарифа');
+      const parsed = updateTariffSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные данные тарифа');
+      }
+
+      const [existing] = await db.select().from(tariffs).where(eq(tariffs.id, id)).limit(1);
+      if (!existing) throw notFound('Тариф не найден');
+
+      const [updated] = await db
+        .update(tariffs)
+        .set({
+          ...parsed.data,
+          updatedAt: new Date(),
+        })
+        .where(eq(tariffs.id, id))
+        .returning();
+
+      return {
+        id: updated.id,
+        name: updated.name,
+        priceRuKopeks: updated.priceRuKopeks,
+        priceIntlKopeks: updated.priceIntlKopeks,
+        allowIntl: updated.allowIntl,
+        isActive: updated.isActive,
+        createdAt: updated.createdAt.toISOString(),
+        updatedAt: updated.updatedAt.toISOString(),
+      } satisfies AdminTariffDto;
+    });
+
+    // ---- Numbers (STRICTLY READ-ONLY sync & listing, outgoing SMS-capable only) ----
+    adminScope.get('/api/admin/numbers', async (request) => {
+      const q = request.query as { status?: string; search?: string };
+      const status =
+        q.status && ['all', 'free', 'assigned'].includes(q.status)
+          ? (q.status as 'all' | 'free' | 'assigned')
+          : 'all';
+      return listAdminNumbers(db, { status, search: q.search });
+    });
+
+    adminScope.post('/api/admin/numbers/sync', async () => {
+      const res = await syncNumbersFromProvider(db, registry);
+      return {
+        ok: true,
+        synced: res.syncedCount,
+        syncedCount: res.syncedCount,
+        count: res.syncedCount,
+        totalScanned: res.totalScanned,
+        smsEnabledCount: res.smsEnabledCount,
+      };
+    });
+
+    // ---- Billing ----
+    adminScope.get('/api/admin/billing/summary', async (): Promise<AdminBillingSummaryDto> => {
+      const [balRow] = await db
+        .select({
+          totalBalance: sql<string>`COALESCE(SUM(${clients.balanceKopeks}), 0)::text`,
+          totalHeld: sql<string>`COALESCE(SUM(${clients.heldKopeks}), 0)::text`,
+        })
+        .from(clients);
+
+      const now = new Date();
+      const startOfToday = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+      );
+      const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+
+      const [capturedTodayRow] = await db
+        .select({
+          total: sql<string>`COALESCE(SUM(ABS(${balanceTransactions.amountKopeks})), 0)::text`,
+        })
+        .from(balanceTransactions)
+        .where(
+          and(
+            eq(balanceTransactions.txType, 'capture'),
+            gte(balanceTransactions.createdAt, startOfToday),
+          ),
+        );
+
+      const [capturedMonthRow] = await db
+        .select({
+          total: sql<string>`COALESCE(SUM(ABS(${balanceTransactions.amountKopeks})), 0)::text`,
+        })
+        .from(balanceTransactions)
+        .where(
+          and(
+            eq(balanceTransactions.txType, 'capture'),
+            gte(balanceTransactions.createdAt, startOfMonth),
+          ),
+        );
+
+      const [topupsMonthRow] = await db
+        .select({
+          total: sql<string>`COALESCE(SUM(${balanceTransactions.amountKopeks}), 0)::text`,
+        })
+        .from(balanceTransactions)
+        .where(
+          and(
+            eq(balanceTransactions.txType, 'topup'),
+            gte(balanceTransactions.createdAt, startOfMonth),
+          ),
+        );
+
+      const totalBalanceKopeks = Number(balRow?.totalBalance ?? 0);
+      const totalHeldKopeks = Number(balRow?.totalHeld ?? 0);
+
+      return {
+        totalBalanceKopeks,
+        totalHeldKopeks,
+        totalAvailableKopeks: totalBalanceKopeks - totalHeldKopeks,
+        capturedTodayKopeks: Number(capturedTodayRow?.total ?? 0),
+        capturedMonthKopeks: Number(capturedMonthRow?.total ?? 0),
+        topupsMonthKopeks: Number(topupsMonthRow?.total ?? 0),
+      };
+    });
+
+    adminScope.get(
+      '/api/admin/billing/transactions',
+      async (request): Promise<PaginatedResponse<AdminLedgerTransactionDto>> => {
+        const q = request.query as Record<string, string | undefined>;
+        const page = parsePositiveInt(q.page, 1);
+        const limit = Math.min(200, parsePositiveInt(q.limit, 30));
+        const offset = (page - 1) * limit;
+
+        const conditions = [];
+        if (q.clientId) {
+          const cid = Number(q.clientId);
+          if (Number.isInteger(cid) && cid > 0) {
+            conditions.push(eq(balanceTransactions.clientId, cid));
+          }
+        }
+        if (
+          q.txType &&
+          ['topup', 'adjustment', 'hold', 'hold_adjust', 'capture', 'release'].includes(q.txType)
+        ) {
+          conditions.push(
+            eq(
+              balanceTransactions.txType,
+              q.txType as 'topup' | 'adjustment' | 'hold' | 'hold_adjust' | 'capture' | 'release',
+            ),
+          );
+        }
+
+        const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+        const [countRes] = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(balanceTransactions)
+          .where(whereClause);
+
+        const rows = await db
+          .select({
+            tx: balanceTransactions,
+            clientCompanyName: clients.companyName,
+            adminName: admins.fullName,
+          })
+          .from(balanceTransactions)
+          .innerJoin(clients, eq(balanceTransactions.clientId, clients.id))
+          .leftJoin(admins, eq(balanceTransactions.createdByAdminId, admins.id))
+          .where(whereClause)
+          .orderBy(desc(balanceTransactions.createdAt), desc(balanceTransactions.id))
+          .limit(limit)
+          .offset(offset);
+
+        return {
+          items: rows.map((r) => ({
+            id: r.tx.id,
+            clientId: r.tx.clientId,
+            clientCompanyName: r.clientCompanyName,
+            outgoingMessageId: r.tx.outgoingMessageId,
+            txType: r.tx.txType,
+            amountKopeks: Number(r.tx.amountKopeks),
+            balanceAfterKopeks: Number(r.tx.balanceAfterKopeks),
+            heldAfterKopeks: Number(r.tx.heldAfterKopeks),
+            comment: r.tx.comment || null,
+            createdByAdminId: r.tx.createdByAdminId,
+            createdByAdminName: r.adminName ?? null,
+            createdAt: r.tx.createdAt.toISOString(),
+          })),
+          total: countRes?.count ?? 0,
+          page,
+          limit,
+        };
+      },
+    );
+
+    adminScope.post('/api/admin/billing/adjust', async (request) => {
+      const parsed = billingAdjustSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные параметры операции');
+      }
+
+      return manualBalanceOperation(db, {
+        clientId: parsed.data.clientId,
+        adminId: request.adminAuth!.admin.id,
+        txType: parsed.data.txType,
+        amountKopeks: parsed.data.amountKopeks,
+        comment: parsed.data.comment,
+      });
+    });
+
+    // ---- Dynamic Settings & Diagnostics ----
+    adminScope.get('/api/admin/settings', async () => {
+      return getAdminSettings(db, registry, true);
+    });
+
+    adminScope.put('/api/admin/settings', async (request) => {
+      const parsed = updateSettingsSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректные параметры настроек');
+      }
+      return updateAdminSettings(db, parsed.data, registry);
+    });
+
+    adminScope.post(
+      '/api/admin/settings/test-connection',
+      async (): Promise<TestConnectionResponse> => {
+        const settings = await getRawSettings(db);
+        const provider = registry.getClient(settings);
+        try {
+          const info = await provider.testConnection();
+          return {
+            ok: true,
+            accountEmail: info.email,
+            accountName: info.name,
+            tokenExpiresAt: info.tokenExpire ?? null,
+            message: `Успешное подключение к Runexis (${info.email})`,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            message: err instanceof Error ? err.message : 'Ошибка подключения к Runexis DIDAPI',
+          };
+        }
+      },
+    );
+
+    adminScope.post('/api/admin/settings/apply-webhooks', async () => {
+      const settings = await getRawSettings(db);
+      const { dlrWebhookUrl, inboundWebhookUrl } = buildWebhookUrls(
+        settings.publicBaseUrl,
+        settings.webhookSecret,
+      );
+      if (!dlrWebhookUrl || !inboundWebhookUrl) {
+        throw badRequest('Укажите публичный URL сервиса (Public Base URL) перед применением вебхуков');
+      }
+
+      const provider = registry.getClient(settings);
+      await provider.setGlobalDlrUrl(dlrWebhookUrl);
+      await provider.setGlobalHookUrl(inboundWebhookUrl);
+
+      return {
+        ok: true,
+        dlrWebhookUrl,
+        inboundWebhookUrl,
+      };
+    });
+
+    adminScope.post('/api/admin/settings/regenerate-webhook-secret', async () => {
+      return regenerateWebhookSecret(db);
+    });
+
+    adminScope.post('/api/admin/settings/sync-statistics', async () => {
+      const res = await syncStatisticsFromProvider(db, registry);
+      return { ok: true, ...res };
+    });
+
+    adminScope.post('/api/admin/settings/expire-holds', async () => {
+      const res = await expireStaleHolds(db);
+      return {
+        ok: true,
+        expired: res.expiredCount,
+        released: res.expiredCount,
+      };
+    });
+
+    adminScope.get('/api/admin/settings/webhook-logs', async (): Promise<ProviderWebhookLogDto[]> => {
+      const rows = await db
+        .select()
+        .from(providerWebhookLogs)
+        .orderBy(desc(providerWebhookLogs.receivedAt))
+        .limit(100);
+
+      return rows.map((r) => ({
+        id: r.id,
+        hookType: r.hookType,
+        method: r.method,
+        headers: (r.headers ?? {}) as Record<string, unknown>,
+        payload: r.parsedPayload ?? r.rawBody,
+        parsedOk: r.processed,
+        processingError: r.processNote,
+        createdAt: r.receivedAt.toISOString(),
+      }));
+    });
+
+    adminScope.get('/api/admin/settings/queue-health', async () => {
+      return workers.getQueueHealth();
+    });
+  });
+}

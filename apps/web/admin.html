@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Finenumbers SMS — Панель администратора</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/fn-icon.svg" />
+    <script type="module" src="/src/admin/main.ts"></script>
+  </head>
+  <body data-sidebar-layout class="fn-shell">
+    <aside data-sidebar class="fn-sidebar">
+      <header class="fn-sidebar-header">
+        <a href="#clients" class="fn-brand" aria-label="Finenumbers Admin">
+          <img src="/assets/fn-icon.svg" alt="fn" class="fn-logo-icon" />
+          <img src="/assets/fn-wordmark.svg" alt="fine numbers" class="fn-logo-wordmark" />
+        </a>
+        <span class="fn-admin-pill">ADMIN</span>
+      </header>
+
+      <nav class="fn-sidebar-nav" aria-label="Навигация администратора">
+        <ul>
+          <li><a href="#clients" data-nav="clients" aria-current="page">Клиенты</a></li>
+          <li><a href="#tariffs" data-nav="tariffs">Тарифы</a></li>
+          <li><a href="#numbers" data-nav="numbers">Номера</a></li>
+          <li><a href="#billing" data-nav="billing">Биллинг</a></li>
+          <li class="fn-nav-divider" role="separator"><hr /></li>
+          <li><a href="#settings" data-nav="settings">Настройки</a></li>
+        </ul>
+      </nav>
+
+      <footer class="fn-sidebar-footer">
+        <div class="fn-sidebar-version" id="admin-version">Панель управления</div>
+        <button type="button" class="fn-btn-yellow fn-btn-block" id="admin-logout-btn">Выйти</button>
+      </footer>
+    </aside>
+
+    <div class="fn-workspace">
+      <header data-topnav class="fn-topnav">
+        <div class="fn-topnav-left">
+          <button
+            type="button"
+            data-sidebar-toggle
+            class="fn-mobile-toggle outline"
+            aria-label="Открыть меню"
+          >
+            ☰
+          </button>
+          <div class="fn-user-meta">
+            <div class="fn-company-name">Администрирование Finenumbers SMS</div>
+            <div class="fn-user-name" id="admin-user-name">Загрузка…</div>
+          </div>
+        </div>
+        <div class="fn-topnav-right"></div>
+      </header>
+
+      <main class="fn-main">
+        <div id="admin-root" class="fn-page-container">
+          <div class="fn-loading-state">Загрузка панели администратора…</div>
+        </div>
+      </main>
+    </div>
+
+    <dialog id="admin-dialog" class="fn-dialog">
+      <header class="fn-dialog-header">
+        <h3 id="admin-dialog-title">Действие</h3>
+        <button type="button" class="fn-dialog-close" data-close-dialog aria-label="Закрыть">×</button>
+      </header>
+      <div id="admin-dialog-body" class="fn-dialog-body"></div>
+    </dialog>
+
+    <div id="fn-toast-region" class="fn-toast-region" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>

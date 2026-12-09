@@ -1,0 +1,187 @@
+import type { ClientIncomingMessageDto, PaginatedResponse } from '@finenumbers/shared';
+import { apiRequest, buildQuery } from '../lib/api';
+import { escapeHtml, formatDateTime, openDialog } from '../lib/dom';
+import type { ClientAppContext } from './main';
+
+export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): () => void {
+  const numbers = ctx.me.numbers;
+  let page = 1;
+  const limit = 25;
+
+  container.innerHTML = `
+    <div class="fn-page-header">
+      <div>
+        <h1 class="fn-page-title">Входящие SMS</h1>
+        <p class="fn-page-subtitle">Входящие сообщения на ваши назначенные номера (тарификация 0,00 ₽)</p>
+      </div>
+      <button type="button" class="outline fn-btn-sm" id="incoming-refresh-btn">Обновить</button>
+    </div>
+
+    <article class="card">
+      <div class="fn-filter-bar">
+        <label class="fn-field">
+          <span>С даты</span>
+          <input type="date" id="inc-from" />
+        </label>
+        <label class="fn-field">
+          <span>По дату</span>
+          <input type="date" id="inc-to" />
+        </label>
+        <label class="fn-field">
+          <span>На номер</span>
+          <select id="inc-receiver">
+            <option value="">Все номера</option>
+            ${numbers
+              .map(
+                (n) => `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(n.phoneNumber)}</option>`,
+              )
+              .join('')}
+          </select>
+        </label>
+        <label class="fn-field" style="flex:1 1 240px;max-width:380px">
+          <span>Поиск (отправитель или текст)</span>
+          <input type="search" id="inc-search" placeholder="Номер или фрагмент текста…" />
+        </label>
+        <button type="button" class="fn-btn-dark" id="inc-apply-btn">Применить</button>
+      </div>
+
+      <div class="fn-table-wrap">
+        <table class="fn-table">
+          <thead>
+            <tr>
+              <th>Дата и время</th>
+              <th>От кого</th>
+              <th>На номер</th>
+              <th>Текст сообщения</th>
+            </tr>
+          </thead>
+          <tbody id="incoming-tbody">
+            <tr><td colspan="4" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="fn-pagination" id="incoming-pagination" hidden>
+        <span id="incoming-page-info"></span>
+        <div class="fn-actions-row">
+          <button type="button" class="outline fn-btn-sm" id="inc-prev">← Назад</button>
+          <button type="button" class="outline fn-btn-sm" id="inc-next">Вперёд →</button>
+        </div>
+      </div>
+    </article>
+  `;
+
+  const fromInput = container.querySelector<HTMLInputElement>('#inc-from')!;
+  const toInput = container.querySelector<HTMLInputElement>('#inc-to')!;
+  const receiverSelect = container.querySelector<HTMLSelectElement>('#inc-receiver')!;
+  const searchInput = container.querySelector<HTMLInputElement>('#inc-search')!;
+  const applyBtn = container.querySelector<HTMLButtonElement>('#inc-apply-btn')!;
+  const refreshBtn = container.querySelector<HTMLButtonElement>('#incoming-refresh-btn')!;
+  const tbody = container.querySelector<HTMLElement>('#incoming-tbody')!;
+  const pagination = container.querySelector<HTMLElement>('#incoming-pagination')!;
+  const pageInfo = container.querySelector<HTMLElement>('#incoming-page-info')!;
+  const prevBtn = container.querySelector<HTMLButtonElement>('#inc-prev')!;
+  const nextBtn = container.querySelector<HTMLButtonElement>('#inc-next')!;
+
+  const loadData = async () => {
+    try {
+      const qs = buildQuery({
+        from: fromInput.value,
+        to: toInput.value,
+        receiver: receiverSelect.value,
+        search: searchInput.value.trim(),
+        page,
+        limit,
+      });
+      const res = await apiRequest<PaginatedResponse<ClientIncomingMessageDto>>(
+        `/api/client/incoming${qs}`,
+      );
+
+      if (res.items.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="4" class="fn-empty-state">Входящих SMS за выбранный период нет</td></tr>`;
+        pagination.hidden = true;
+        return;
+      }
+
+      tbody.innerHTML = res.items
+        .map(
+          (msg) => `
+            <tr>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.receivedAt))}</td>
+              <td class="tabular">${escapeHtml(msg.senderNumber)}</td>
+              <td class="tabular">${escapeHtml(msg.receiverNumber)}</td>
+              <td>
+                <span class="fn-text-clickable" data-inc-id="${msg.id}" style="display:inline-block;white-space:pre-wrap;word-break:break-word">${escapeHtml(msg.text)}</span>
+              </td>
+            </tr>
+          `,
+        )
+        .join('');
+
+      tbody.querySelectorAll<HTMLElement>('[data-inc-id]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const id = Number(el.dataset.incId);
+          const found = res.items.find((item) => item.id === id);
+          if (!found) return;
+          openDialog(
+            'client-dialog',
+            `Входящее SMS от ${found.senderNumber}`,
+            `
+              <div class="fn-form-stack">
+                <div class="fn-actions-row">
+                  <span><strong>От:</strong> ${escapeHtml(found.senderNumber)}</span>
+                  <span><strong>На номер:</strong> ${escapeHtml(found.receiverNumber)}</span>
+                </div>
+                <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
+                <div class="fn-field-hint">Получено: ${escapeHtml(formatDateTime(found.receivedAt))}</div>
+              </div>
+            `,
+          );
+        });
+      });
+
+      const totalPages = Math.max(1, Math.ceil(res.total / res.limit));
+      pagination.hidden = res.total <= res.limit && page === 1;
+      pageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
+      prevBtn.disabled = res.page <= 1;
+      nextBtn.disabled = res.page >= totalPages;
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="4" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
+      console.error(err);
+    }
+  };
+
+  applyBtn.addEventListener('click', () => {
+    page = 1;
+    void loadData();
+  });
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      page = 1;
+      void loadData();
+    }
+  });
+  refreshBtn.addEventListener('click', () => void loadData());
+  prevBtn.addEventListener('click', () => {
+    if (page > 1) {
+      page -= 1;
+      void loadData();
+    }
+  });
+  nextBtn.addEventListener('click', () => {
+    page += 1;
+    void loadData();
+  });
+
+  void loadData();
+
+  const timer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      void loadData();
+    }
+  }, 10_000);
+
+  return () => {
+    window.clearInterval(timer);
+  };
+}

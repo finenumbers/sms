@@ -1,0 +1,341 @@
+import type { AdminNumberDto } from '@finenumbers/shared';
+import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import type { Database } from '../db/client.js';
+import { clientNumbers, clients, runexisNumbers } from '../db/schema.js';
+import { getProviderRegistry, type ProviderRegistry } from '../integrations/runexis/factory.js';
+import { badRequest, conflict } from '../lib/errors.js';
+import { getRawSettings, touchSyncTimestamp } from './settings.service.js';
+
+export function canSendSms(flags: { smsDomOut: boolean; smsIntOut: boolean }): boolean {
+  return flags.smsDomOut === true || flags.smsIntOut === true;
+}
+
+/**
+ * Strictly READ-ONLY synchronization of numbers from Runexis DIDAPI.
+ * Never buys, books, allocates, or refuses numbers.
+ * Only stores numbers capable of sending outgoing SMS (smsDomOut || smsIntOut).
+ */
+export async function syncNumbersFromProvider(
+  db: Database,
+  registry: ProviderRegistry = getProviderRegistry(),
+): Promise<{ syncedCount: number; totalScanned: number; smsEnabledCount: number }> {
+  const settings = await getRawSettings(db);
+  const provider = registry.getClient(settings);
+
+  const remoteNumbers = await provider.listActiveNumbers();
+  const now = new Date();
+  let smsEnabledCount = 0;
+
+  const referencedRows = await db
+    .select({ phoneNumber: clientNumbers.phoneNumber })
+    .from(clientNumbers);
+  const referencedPhones = new Set(referencedRows.map((r) => r.phoneNumber));
+
+  const existingRows = await db
+    .select({
+      phoneNumber: runexisNumbers.phoneNumber,
+      smsDomOut: runexisNumbers.smsDomOut,
+      smsIntOut: runexisNumbers.smsIntOut,
+    })
+    .from(runexisNumbers);
+  const existingMap = new Map(existingRows.map((r) => [r.phoneNumber, r]));
+
+  const concurrency = 5;
+  for (let i = 0; i < remoteNumbers.length; i += concurrency) {
+    const chunk = remoteNumbers.slice(i, i + concurrency);
+    await Promise.all(
+      chunk.map(async (item) => {
+        let smsAccount = null;
+        try {
+          smsAccount = await provider.getNumberSmsAccount(item.phoneNumber);
+        } catch {
+          smsAccount = null;
+        }
+
+        const smsIn = smsAccount?.in ?? false;
+        const smsDomOut = smsAccount?.domOut ?? false;
+        const smsIntOut = smsAccount?.intOut ?? false;
+        const smsInMass = smsAccount?.inMass ?? false;
+        const sendable = canSendSms({ smsDomOut, smsIntOut });
+
+        if (sendable) {
+          smsEnabledCount += 1;
+          await db
+            .insert(runexisNumbers)
+            .values({
+              phoneNumber: item.phoneNumber,
+              regionCode: item.regionCode,
+              regionName: item.regionName,
+              cityName: item.cityName,
+              blockStatus: item.blockStatus,
+              dataStatus: item.dataStatus,
+              smsIn,
+              smsDomOut,
+              smsIntOut,
+              smsInMass,
+              rawMeta: {
+                ...item.rawMeta,
+                smsAccount,
+              },
+              lastSyncedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: runexisNumbers.phoneNumber,
+              set: {
+                regionCode: item.regionCode,
+                regionName: item.regionName,
+                cityName: item.cityName,
+                blockStatus: item.blockStatus,
+                dataStatus: item.dataStatus,
+                smsIn,
+                smsDomOut,
+                smsIntOut,
+                smsInMass,
+                rawMeta: {
+                  ...item.rawMeta,
+                  smsAccount,
+                },
+                lastSyncedAt: now,
+              },
+            });
+          return;
+        }
+
+        const existing = existingMap.get(item.phoneNumber);
+        if (existing && (referencedPhones.has(item.phoneNumber) || canSendSms(existing))) {
+          await db
+            .update(runexisNumbers)
+            .set({
+              regionCode: item.regionCode,
+              regionName: item.regionName,
+              cityName: item.cityName,
+              blockStatus: item.blockStatus,
+              dataStatus: item.dataStatus,
+              smsIn,
+              smsDomOut,
+              smsIntOut,
+              smsInMass,
+              rawMeta: {
+                ...item.rawMeta,
+                smsAccount,
+              },
+              lastSyncedAt: now,
+            })
+            .where(eq(runexisNumbers.phoneNumber, item.phoneNumber));
+        }
+      }),
+    );
+  }
+
+  await db
+    .delete(runexisNumbers)
+    .where(
+      and(
+        eq(runexisNumbers.smsDomOut, false),
+        eq(runexisNumbers.smsIntOut, false),
+        sql`NOT EXISTS (SELECT 1 FROM ${clientNumbers} WHERE ${clientNumbers.phoneNumber} = ${runexisNumbers.phoneNumber})`,
+      ),
+    );
+
+  await touchSyncTimestamp(db, 'lastNumbersSyncAt');
+
+  return {
+    syncedCount: smsEnabledCount,
+    totalScanned: remoteNumbers.length,
+    smsEnabledCount,
+  };
+}
+
+export async function listAdminNumbers(
+  db: Database,
+  filters: {
+    status?: 'all' | 'free' | 'assigned';
+    search?: string;
+  } = {},
+): Promise<AdminNumberDto[]> {
+  const allNums = await db
+    .select()
+    .from(runexisNumbers)
+    .where(or(eq(runexisNumbers.smsDomOut, true), eq(runexisNumbers.smsIntOut, true)));
+  const activeAssignments = await db
+    .select({
+      phoneNumber: clientNumbers.phoneNumber,
+      clientId: clientNumbers.clientId,
+      assignedAt: clientNumbers.assignedAt,
+      companyName: clients.companyName,
+    })
+    .from(clientNumbers)
+    .innerJoin(clients, eq(clientNumbers.clientId, clients.id))
+    .where(isNull(clientNumbers.unassignedAt));
+
+  const assignMap = new Map(activeAssignments.map((a) => [a.phoneNumber, a]));
+
+  let result: AdminNumberDto[] = allNums
+    .filter((n) => canSendSms(n))
+    .map((n) => {
+      const assigned = assignMap.get(n.phoneNumber);
+      return {
+        phoneNumber: n.phoneNumber,
+        regionCode: n.regionCode || null,
+        regionName: n.regionName || null,
+        cityName: n.cityName || null,
+        blockStatus: n.blockStatus || null,
+        dataStatus: n.dataStatus || null,
+        smsIn: n.smsIn,
+        smsDomOut: n.smsDomOut,
+        smsIntOut: n.smsIntOut,
+        smsInMass: n.smsInMass,
+        assignedClientId: assigned?.clientId ?? null,
+        assignedClientName: assigned?.companyName ?? null,
+        lastSyncedAt: n.lastSyncedAt.toISOString(),
+      };
+    });
+
+  if (filters.status === 'free') {
+    result = result.filter((n) => n.assignedClientId === null);
+  } else if (filters.status === 'assigned') {
+    result = result.filter((n) => n.assignedClientId !== null);
+  }
+
+  if (filters.search && filters.search.trim().length > 0) {
+    const q = filters.search.trim().toLowerCase();
+    result = result.filter(
+      (n) =>
+        n.phoneNumber.toLowerCase().includes(q) ||
+        (n.cityName?.toLowerCase().includes(q) ?? false) ||
+        (n.regionName?.toLowerCase().includes(q) ?? false) ||
+        (n.assignedClientName?.toLowerCase().includes(q) ?? false),
+    );
+  }
+
+  result.sort((a, b) => a.phoneNumber.localeCompare(b.phoneNumber));
+  return result;
+}
+
+export async function setClientNumbers(
+  db: Database,
+  clientId: number,
+  phoneNumbers: string[],
+): Promise<string[]> {
+  const uniquePhones = Array.from(
+    new Set(phoneNumbers.map((p) => p.replace(/\D/g, '')).filter((p) => p.length >= 10)),
+  );
+
+  return db.transaction(async (tx) => {
+    if (uniquePhones.length > 0) {
+      const existingNums = await tx
+        .select({
+          phoneNumber: runexisNumbers.phoneNumber,
+          smsDomOut: runexisNumbers.smsDomOut,
+          smsIntOut: runexisNumbers.smsIntOut,
+        })
+        .from(runexisNumbers)
+        .where(inArray(runexisNumbers.phoneNumber, uniquePhones));
+
+      const existingMap = new Map(existingNums.map((r) => [r.phoneNumber, r]));
+      const missing = uniquePhones.filter((p) => !existingMap.has(p));
+      if (missing.length > 0) {
+        throw badRequest(`Номера не найдены в справочнике: ${missing.join(', ')}`);
+      }
+
+      const nonSms = uniquePhones.filter((p) => !canSendSms(existingMap.get(p)!));
+      if (nonSms.length > 0) {
+        throw badRequest(
+          `Номера не поддерживают отправку исходящих SMS: ${nonSms.join(', ')}`,
+        );
+      }
+
+      const conflicting = await tx
+        .select({
+          phoneNumber: clientNumbers.phoneNumber,
+          clientId: clientNumbers.clientId,
+        })
+        .from(clientNumbers)
+        .where(
+          and(
+            inArray(clientNumbers.phoneNumber, uniquePhones),
+            isNull(clientNumbers.unassignedAt),
+            ne(clientNumbers.clientId, clientId),
+          ),
+        );
+
+      if (conflicting.length > 0) {
+        throw conflict(
+          `Номера уже назначены другому клиенту: ${conflicting.map((c) => c.phoneNumber).join(', ')}`,
+        );
+      }
+    }
+
+    const currentActive = await tx
+      .select()
+      .from(clientNumbers)
+      .where(and(eq(clientNumbers.clientId, clientId), isNull(clientNumbers.unassignedAt)));
+
+    const currentSet = new Set(currentActive.map((r) => r.phoneNumber));
+    const targetSet = new Set(uniquePhones);
+
+    const toUnassign = currentActive.filter((r) => !targetSet.has(r.phoneNumber));
+    const toAssign = uniquePhones.filter((p) => !currentSet.has(p));
+
+    if (toUnassign.length > 0) {
+      await tx
+        .update(clientNumbers)
+        .set({ unassignedAt: new Date() })
+        .where(
+          inArray(
+            clientNumbers.id,
+            toUnassign.map((r) => r.id),
+          ),
+        );
+    }
+
+    for (const phone of toAssign) {
+      await tx.insert(clientNumbers).values({
+        clientId,
+        phoneNumber: phone,
+      });
+    }
+
+    return uniquePhones;
+  });
+}
+
+export async function getClientActiveNumber(
+  db: Database,
+  clientId: number,
+  phoneNumber: string,
+) {
+  const cleaned = phoneNumber.replace(/\D/g, '');
+  const rows = await db
+    .select({
+      phoneNumber: runexisNumbers.phoneNumber,
+      smsIn: runexisNumbers.smsIn,
+      smsDomOut: runexisNumbers.smsDomOut,
+      smsIntOut: runexisNumbers.smsIntOut,
+    })
+    .from(clientNumbers)
+    .innerJoin(runexisNumbers, eq(clientNumbers.phoneNumber, runexisNumbers.phoneNumber))
+    .where(
+      and(
+        eq(clientNumbers.clientId, clientId),
+        eq(clientNumbers.phoneNumber, cleaned),
+        isNull(clientNumbers.unassignedAt),
+      ),
+    )
+    .limit(1);
+
+  return rows[0] ?? null;
+}
+
+export async function findActiveClientIdByPhoneNumber(
+  db: Database,
+  phoneNumber: string,
+): Promise<number | null> {
+  const cleaned = phoneNumber.replace(/\D/g, '');
+  const rows = await db
+    .select({ clientId: clientNumbers.clientId })
+    .from(clientNumbers)
+    .where(and(eq(clientNumbers.phoneNumber, cleaned), isNull(clientNumbers.unassignedAt)))
+    .limit(1);
+  return rows[0]?.clientId ?? null;
+}

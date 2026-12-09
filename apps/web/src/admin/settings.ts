@@ -1,0 +1,519 @@
+import type {
+  ProviderWebhookLogDto,
+  QueueHealthDto,
+  SystemSettingsDto,
+  TestConnectionResponse,
+} from '@finenumbers/shared';
+import { apiRequest, ApiError } from '../lib/api';
+import { escapeHtml, formatDateTime, openDialog, showToast } from '../lib/dom';
+import type { AdminAppContext } from './main';
+
+export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext): () => void {
+  let settings: SystemSettingsDto | null = null;
+
+  container.innerHTML = `
+    <div class="fn-page-header">
+      <div>
+        <h1 class="fn-page-title">Настройки системы и шлюза Runexis</h1>
+        <p class="fn-page-subtitle">Доступ к API Runexis, параметры биллинга, синхронизация, вебхуки и диагностика</p>
+      </div>
+      <button type="button" class="outline fn-btn-sm" id="settings-reload-btn">Обновить всё</button>
+    </div>
+
+    <div class="fn-form-stack">
+      <!-- Card 1: Runexis API Access -->
+      <article class="card fn-form-stack">
+        <div class="fn-card-header" style="margin-bottom:0">
+          <div>
+            <h2 class="fn-card-title">1. Доступ к API Runexis</h2>
+            <p class="fn-card-desc">Учётные данные хранятся в БД (пароль зашифрован AES-256-GCM и никогда не возвращается в открытом виде)</p>
+          </div>
+          <span id="set-pass-status"></span>
+        </div>
+
+        <form id="form-runexis-access" class="fn-form-stack">
+          <div class="fn-form-grid-3">
+            <label class="fn-field">
+              <span>Base URL</span>
+              <input type="url" id="set-base-url" name="runexisBaseUrl" placeholder="https://didapi.runexis.ru" />
+            </label>
+            <label class="fn-field">
+              <span>Email аккаунта Runexis</span>
+              <input type="email" id="set-email" name="runexisEmail" placeholder="api@company.ru" />
+            </label>
+            <label class="fn-field">
+              <span>Новый пароль (оставьте пустым, чтобы не менять)</span>
+              <input type="password" id="set-password" name="runexisPassword" autocomplete="new-password" placeholder="••••••••" />
+            </label>
+          </div>
+
+          <div id="test-conn-result" class="fn-alert" hidden></div>
+
+          <div class="fn-actions-row">
+            <button type="submit" class="fn-btn-yellow" id="save-access-btn">Сохранить доступ</button>
+            <button type="button" class="outline" id="test-conn-btn">Проверить подключение</button>
+          </div>
+        </form>
+      </article>
+
+      <!-- Card 2: Billing & Limits -->
+      <article class="card fn-form-stack">
+        <div class="fn-card-header" style="margin-bottom:0">
+          <div>
+            <h2 class="fn-card-title">2. Биллинг и лимиты отправки</h2>
+            <p class="fn-card-desc">Изменения применяются немедленно ко всем новым отправкам и фоновым задачам</p>
+          </div>
+        </div>
+
+        <form id="form-billing-limits" class="fn-form-stack">
+          <div class="fn-form-grid-4">
+            <label class="fn-field">
+              <span>TTL возврата холда (часов, 1–168)</span>
+              <input type="number" id="set-ttl" name="dlrTtlHours" min="1" max="168" required />
+              <span class="fn-field-hint">Через сколько часов холд вернётся, если нет delivered</span>
+            </label>
+            <label class="fn-field">
+              <span>Скорость отправки (SMS/сек, 1–100)</span>
+              <input type="number" id="set-rate" name="sendRatePerSec" min="1" max="100" required />
+              <span class="fn-field-hint">Лимит нагрузки на шлюз при рассылках</span>
+            </label>
+            <label class="fn-field">
+              <span>Макс. строк в XLSX (10–100000)</span>
+              <input type="number" id="set-max-rows" name="maxXlsxRows" min="10" max="100000" required />
+            </label>
+            <label class="fn-field">
+              <span>Макс. PDU в одном SMS (1–20)</span>
+              <input type="number" id="set-max-pdu" name="maxSmsPdu" min="1" max="20" required />
+            </label>
+          </div>
+
+          <div class="fn-actions-row">
+            <button type="submit" class="fn-btn-yellow" id="save-limits-btn">Сохранить лимиты</button>
+          </div>
+        </form>
+      </article>
+
+      <!-- Card 3: Sync & Webhooks -->
+      <article class="card fn-form-stack">
+        <div class="fn-card-header" style="margin-bottom:0">
+          <div>
+            <h2 class="fn-card-title">3. Синхронизация и вебхуки</h2>
+            <p class="fn-card-desc">Гибридное получение статусов доставки и входящих SMS (вебхуки + фоновый поллинг)</p>
+          </div>
+        </div>
+
+        <form id="form-sync-webhooks" class="fn-form-stack">
+          <div class="fn-form-grid-3">
+            <label class="fn-field">
+              <span>Интервал поллинга статистики (сек, 5–300)</span>
+              <input type="number" id="set-poll-sec" name="pollIntervalSec" min="5" max="300" required />
+            </label>
+            <label class="fn-field">
+              <span>Автосинхронизация номеров (мин, 5–1440)</span>
+              <input type="number" id="set-num-min" name="numbersSyncIntervalMin" min="5" max="1440" required />
+            </label>
+            <label class="fn-field">
+              <span>Публичный URL сервиса</span>
+              <input type="url" id="set-public-url" name="publicBaseUrl" placeholder="https://sms.finenumbers.com" />
+            </label>
+          </div>
+
+          <div class="fn-form-grid-2">
+            <div class="fn-field">
+              <span>URL вебхука статусов доставки (dlr-url)</span>
+              <div class="fn-code-row">
+                <code id="set-dlr-url">—</code>
+              </div>
+              <span class="fn-field-hint" id="set-runexis-dlr">В Runexis: —</span>
+            </div>
+            <div class="fn-field">
+              <span>URL вебхука входящих SMS (hook-url)</span>
+              <div class="fn-code-row">
+                <code id="set-inbound-url">—</code>
+              </div>
+              <span class="fn-field-hint" id="set-runexis-hook">В Runexis: —</span>
+            </div>
+          </div>
+
+          <div class="fn-actions-row">
+            <button type="submit" class="fn-btn-yellow" id="save-sync-btn">Сохранить синхронизацию</button>
+            <button type="button" class="outline" id="apply-webhooks-btn">Применить вебхуки в Runexis</button>
+            <button type="button" class="outline" id="regen-secret-btn">Перегенерировать секрет</button>
+          </div>
+        </form>
+
+        <hr style="border:0;border-top:1px solid var(--fn-border);margin:4px 0" />
+
+        <div class="fn-actions-row">
+          <button type="button" class="fn-btn-dark fn-btn-sm" id="manual-sync-numbers">Синхронизировать номера</button>
+          <button type="button" class="fn-btn-dark fn-btn-sm" id="manual-sync-stats">Синхронизировать статистику и входящие</button>
+          <button type="button" class="outline fn-btn-sm" id="manual-expire-holds">Проверить просроченные холды</button>
+        </div>
+      </article>
+
+      <!-- Card 4: Monitoring -->
+      <article class="card fn-form-stack">
+        <div class="fn-card-header" style="margin-bottom:0">
+          <div>
+            <h2 class="fn-card-title">4. Мониторинг</h2>
+            <p class="fn-card-desc">Состояние фоновых очередей pg-boss и сырые логи вебхуков Runexis</p>
+          </div>
+        </div>
+
+        <div>
+          <h3 class="fn-card-title" style="margin-bottom:8px">Очередь фоновых задач (pg-boss)</h3>
+          <div class="fn-table-wrap">
+            <table class="fn-table">
+              <thead>
+                <tr>
+                  <th>Очередь</th>
+                  <th>Ожидают</th>
+                  <th>Активных</th>
+                  <th>Завершено</th>
+                  <th>Ошибок</th>
+                </tr>
+              </thead>
+              <tbody id="queue-health-tbody">
+                <tr><td colspan="5" class="fn-loading-state">Загрузка…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div>
+          <div class="fn-card-header" style="margin-bottom:8px">
+            <h3 class="fn-card-title">Последние сырые вебхуки (provider_webhook_logs)</h3>
+            <button type="button" class="outline fn-btn-sm" id="webhook-logs-refresh">Обновить логи</button>
+          </div>
+          <div class="fn-table-wrap">
+            <table class="fn-table">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Тип</th>
+                  <th>Метод</th>
+                  <th>Разбор</th>
+                  <th>Payload</th>
+                </tr>
+              </thead>
+              <tbody id="webhook-logs-tbody">
+                <tr><td colspan="5" class="fn-loading-state">Загрузка…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </article>
+    </div>
+  `;
+
+  const reloadBtn = container.querySelector<HTMLButtonElement>('#settings-reload-btn')!;
+  const passStatus = container.querySelector<HTMLElement>('#set-pass-status')!;
+  const baseUrlInput = container.querySelector<HTMLInputElement>('#set-base-url')!;
+  const emailInput = container.querySelector<HTMLInputElement>('#set-email')!;
+  const passwordInput = container.querySelector<HTMLInputElement>('#set-password')!;
+  const testConnBtn = container.querySelector<HTMLButtonElement>('#test-conn-btn')!;
+  const testConnResult = container.querySelector<HTMLElement>('#test-conn-result')!;
+
+  const ttlInput = container.querySelector<HTMLInputElement>('#set-ttl')!;
+  const rateInput = container.querySelector<HTMLInputElement>('#set-rate')!;
+  const maxRowsInput = container.querySelector<HTMLInputElement>('#set-max-rows')!;
+  const maxPduInput = container.querySelector<HTMLInputElement>('#set-max-pdu')!;
+
+  const pollSecInput = container.querySelector<HTMLInputElement>('#set-poll-sec')!;
+  const numMinInput = container.querySelector<HTMLInputElement>('#set-num-min')!;
+  const publicUrlInput = container.querySelector<HTMLInputElement>('#set-public-url')!;
+  const dlrUrlCode = container.querySelector<HTMLElement>('#set-dlr-url')!;
+  const inboundUrlCode = container.querySelector<HTMLElement>('#set-inbound-url')!;
+  const runexisDlrHint = container.querySelector<HTMLElement>('#set-runexis-dlr')!;
+  const runexisHookHint = container.querySelector<HTMLElement>('#set-runexis-hook')!;
+
+  const queueTbody = container.querySelector<HTMLElement>('#queue-health-tbody')!;
+  const logsTbody = container.querySelector<HTMLElement>('#webhook-logs-tbody')!;
+
+  const populateSettings = (s: SystemSettingsDto) => {
+    settings = s;
+
+    passStatus.innerHTML = s.runexisPasswordSet
+      ? `<span class="fn-status" data-variant="success">Пароль задан</span>`
+      : `<span class="fn-status" data-variant="neutral">Пароль не задан</span>`;
+
+    baseUrlInput.value = s.runexisBaseUrl || 'https://didapi.runexis.ru';
+    emailInput.value = s.runexisEmail || '';
+    passwordInput.value = '';
+
+    ttlInput.value = String(s.dlrTtlHours);
+    rateInput.value = String(s.sendRatePerSec);
+    maxRowsInput.value = String(s.maxXlsxRows);
+    maxPduInput.value = String(s.maxSmsPdu);
+
+    pollSecInput.value = String(s.pollIntervalSec);
+    numMinInput.value = String(s.numbersSyncIntervalMin);
+    publicUrlInput.value = s.publicBaseUrl || '';
+
+    const base = (s.publicBaseUrl || window.location.origin).replace(/\/+$/, '');
+    dlrUrlCode.textContent = s.dlrWebhookUrl || `${base}/api/hooks/delivery/${s.webhookSecret}`;
+    inboundUrlCode.textContent = s.inboundWebhookUrl || `${base}/api/hooks/inbound/${s.webhookSecret}`;
+    runexisDlrHint.textContent = `В Runexis: ${s.runexisCurrentDlrUrl || 'не задан'}`;
+    runexisHookHint.textContent = `В Runexis: ${s.runexisCurrentHookUrl || 'не задан'}`;
+  };
+
+  const loadSettings = async () => {
+    try {
+      const s = await apiRequest<SystemSettingsDto>('/api/admin/settings');
+      populateSettings(s);
+    } catch (err) {
+      showToast('Не удалось загрузить настройки', 'danger');
+      console.error(err);
+    }
+  };
+
+  const loadQueueHealth = async () => {
+    try {
+      const qh = await apiRequest<QueueHealthDto>('/api/admin/settings/queue-health');
+      const queues = qh.queues ?? [];
+      if (queues.length === 0) {
+        queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Нет активных очередей</td></tr>`;
+        return;
+      }
+      queueTbody.innerHTML = queues
+        .map(
+          (q) => `
+            <tr>
+              <td><code>${escapeHtml(q.name)}</code></td>
+              <td class="tabular">${q.created}</td>
+              <td class="tabular">${q.active}</td>
+              <td class="tabular">${q.completed}</td>
+              <td class="tabular" style="${q.failed > 0 ? 'color:var(--fn-danger);font-weight:600' : ''}">${q.failed}</td>
+            </tr>
+          `,
+        )
+        .join('');
+    } catch {
+      queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось получить состояние очередей</td></tr>`;
+    }
+  };
+
+  const loadWebhookLogs = async () => {
+    try {
+      const res = await apiRequest<ProviderWebhookLogDto[] | { items: ProviderWebhookLogDto[] }>(
+        '/api/admin/settings/webhook-logs',
+      );
+      const logs = Array.isArray(res) ? res : res.items ?? [];
+      if (logs.length === 0) {
+        logsTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Вебхуки ещё не поступали</td></tr>`;
+        return;
+      }
+
+      logsTbody.innerHTML = logs
+        .map(
+          (log) => `
+            <tr>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(log.createdAt))}</td>
+              <td><code>${escapeHtml(log.hookType)}</code></td>
+              <td>${escapeHtml(log.method)}</td>
+              <td>
+                ${
+                  log.parsedOk
+                    ? `<span class="fn-status" data-variant="success">OK</span>`
+                    : `<span class="fn-status" data-variant="danger">Ошибка</span>`
+                }
+              </td>
+              <td>
+                <button type="button" class="outline fn-btn-sm" data-view-hook="${log.id}">Просмотр JSON</button>
+              </td>
+            </tr>
+          `,
+        )
+        .join('');
+
+      logsTbody.querySelectorAll<HTMLButtonElement>('[data-view-hook]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const found = logs.find((l) => l.id === Number(btn.dataset.viewHook));
+          if (!found) return;
+          openDialog(
+            'admin-dialog',
+            `Вебхук #${found.id} (${found.hookType})`,
+            `
+              <div class="fn-form-stack">
+                ${
+                  found.processingError
+                    ? `<div class="fn-alert" data-variant="danger">${escapeHtml(found.processingError)}</div>`
+                    : ''
+                }
+                <div><strong>Payload:</strong></div>
+                <pre class="fn-pre-box">${escapeHtml(JSON.stringify(found.payload, null, 2))}</pre>
+                <div><strong>Headers:</strong></div>
+                <pre class="fn-pre-box">${escapeHtml(JSON.stringify(found.headers, null, 2))}</pre>
+              </div>
+            `,
+          );
+        });
+      });
+    } catch {
+      logsTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось загрузить логи вебхуков</td></tr>`;
+    }
+  };
+
+  // Save Card 1: Runexis access
+  container.querySelector<HTMLFormElement>('#form-runexis-access')!.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body: Record<string, unknown> = {
+      runexisBaseUrl: baseUrlInput.value.trim(),
+      runexisEmail: emailInput.value.trim(),
+    };
+    if (passwordInput.value.trim().length > 0) {
+      body.runexisPassword = passwordInput.value;
+    }
+    try {
+      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
+        method: 'PUT',
+        body,
+      });
+      populateSettings(updated);
+      showToast('Настройки доступа Runexis сохранены', 'success');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения настроек', 'danger');
+    }
+  });
+
+  // Test connection
+  testConnBtn.addEventListener('click', async () => {
+    testConnBtn.disabled = true;
+    testConnBtn.textContent = 'Проверка…';
+    testConnResult.hidden = true;
+    try {
+      const res = await apiRequest<TestConnectionResponse>('/api/admin/settings/test-connection', {
+        method: 'POST',
+      });
+      testConnResult.hidden = false;
+      testConnResult.dataset.variant = res.ok ? 'success' : 'danger';
+      testConnResult.innerHTML = `
+        <strong>${res.ok ? 'Подключение успешно' : 'Ошибка подключения'}:</strong>
+        ${escapeHtml(res.message)}
+        ${res.accountEmail ? ` · Аккаунт: ${escapeHtml(res.accountEmail)}` : ''}
+        ${res.tokenExpiresAt ? ` · Токен до: ${escapeHtml(formatDateTime(res.tokenExpiresAt))}` : ''}
+      `;
+    } catch (err) {
+      testConnResult.hidden = false;
+      testConnResult.dataset.variant = 'danger';
+      testConnResult.textContent = err instanceof ApiError ? err.message : 'Ошибка проверки подключения';
+    } finally {
+      testConnBtn.disabled = false;
+      testConnBtn.textContent = 'Проверить подключение';
+    }
+  });
+
+  // Save Card 2: Billing & limits
+  container.querySelector<HTMLFormElement>('#form-billing-limits')!.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
+        method: 'PUT',
+        body: {
+          dlrTtlHours: Number(ttlInput.value),
+          sendRatePerSec: Number(rateInput.value),
+          maxXlsxRows: Number(maxRowsInput.value),
+          maxSmsPdu: Number(maxPduInput.value),
+        },
+      });
+      populateSettings(updated);
+      showToast('Параметры биллинга и лимитов сохранены', 'success');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения лимитов', 'danger');
+    }
+  });
+
+  // Save Card 3: Sync & Webhooks
+  container.querySelector<HTMLFormElement>('#form-sync-webhooks')!.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
+        method: 'PUT',
+        body: {
+          pollIntervalSec: Number(pollSecInput.value),
+          numbersSyncIntervalMin: Number(numMinInput.value),
+          publicBaseUrl: publicUrlInput.value.trim(),
+        },
+      });
+      populateSettings(updated);
+      showToast('Настройки синхронизации сохранены', 'success');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения синхронизации', 'danger');
+    }
+  });
+
+  container.querySelector<HTMLButtonElement>('#apply-webhooks-btn')!.addEventListener('click', async () => {
+    try {
+      await apiRequest('/api/admin/settings/apply-webhooks', { method: 'POST' });
+      showToast('Вебхуки применены в Runexis', 'success');
+      await loadSettings();
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка применения вебхуков', 'danger');
+    }
+  });
+
+  container.querySelector<HTMLButtonElement>('#regen-secret-btn')!.addEventListener('click', async () => {
+    try {
+      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings/regenerate-webhook-secret', {
+        method: 'POST',
+      });
+      if (updated && updated.webhookSecret) {
+        populateSettings(updated);
+      } else {
+        await loadSettings();
+      }
+      showToast('Секрет вебхуков перегенерирован', 'success');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка перегенерации секрета', 'danger');
+    }
+  });
+
+  container.querySelector<HTMLButtonElement>('#manual-sync-numbers')!.addEventListener('click', async () => {
+    try {
+      const res = await apiRequest<{ smsEnabledCount?: number; syncedCount?: number; synced?: number }>(
+        '/api/admin/numbers/sync',
+        { method: 'POST' },
+      );
+      const count = res.smsEnabledCount ?? res.syncedCount ?? res.synced ?? 0;
+      showToast(`Синхронизировано SMS-номеров: ${count}`, 'success');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации номеров', 'danger');
+    }
+  });
+
+  container.querySelector<HTMLButtonElement>('#manual-sync-stats')!.addEventListener('click', async () => {
+    try {
+      await apiRequest('/api/admin/settings/sync-statistics', { method: 'POST' });
+      showToast('Статистика и входящие SMS синхронизированы', 'success');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации статистики', 'danger');
+    }
+  });
+
+  container.querySelector<HTMLButtonElement>('#manual-expire-holds')!.addEventListener('click', async () => {
+    try {
+      const res = await apiRequest<{ expired?: number; released?: number }>(
+        '/api/admin/settings/expire-holds',
+        { method: 'POST' },
+      );
+      const count = res.expired ?? res.released ?? 0;
+      showToast(`Проверка холдов завершена (возвращено: ${count})`, 'success');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка проверки холдов', 'danger');
+    }
+  });
+
+  container.querySelector<HTMLButtonElement>('#webhook-logs-refresh')!.addEventListener('click', () => {
+    void loadWebhookLogs();
+  });
+
+  reloadBtn.addEventListener('click', () => {
+    void Promise.all([loadSettings(), loadQueueHealth(), loadWebhookLogs()]);
+  });
+
+  void Promise.all([loadSettings(), loadQueueHealth(), loadWebhookLogs()]);
+
+  return () => {
+    void settings;
+  };
+}

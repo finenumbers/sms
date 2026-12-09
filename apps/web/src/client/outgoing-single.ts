@@ -1,0 +1,373 @@
+import {
+  analyzeSmsText,
+  calculateSmsCostKopeks,
+  formatKopeks,
+  hasTemplateVariables,
+  normalizePhone,
+  type ClientOutgoingMessageDto,
+  type PaginatedResponse,
+  type SendSingleSmsResponse,
+} from '@finenumbers/shared';
+import { apiRequest, ApiError, buildQuery } from '../lib/api';
+import {
+  escapeHtml,
+  formatDateTime,
+  openDialog,
+  renderBillingBadge,
+  renderStatusBadge,
+  showToast,
+} from '../lib/dom';
+import type { ClientAppContext } from './main';
+
+export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContext): () => void {
+  const { me } = ctx;
+  const numbers = me.numbers;
+  const hasSingleNumber = numbers.length === 1;
+  const hasNoNumbers = numbers.length === 0;
+
+  const senderOptionsHtml = hasNoNumbers
+    ? `<option value="">Нет назначенных номеров</option>`
+    : numbers
+        .map(
+          (n) =>
+            `<option value="${escapeHtml(n.phoneNumber)}">${escapeHtml(n.phoneNumber)}${
+              n.smsDomOut ? '' : ' (исходящие отключены)'
+            }</option>`,
+        )
+        .join('');
+
+  container.innerHTML = `
+    <div class="fn-form-stack">
+      ${
+        hasNoNumbers
+          ? `<div class="fn-alert" data-variant="warning">К вашему аккаунту ещё не привязан ни один номер отправителя. Обратитесь к администратору.</div>`
+          : ''
+      }
+
+      <article class="card">
+        <form id="single-sms-form" class="fn-form-stack" novalidate>
+          <div class="fn-form-grid-2">
+            <label class="fn-field">
+              <span>От</span>
+              <select id="single-sender" name="senderNumber" ${hasNoNumbers ? 'disabled' : ''}>
+                ${hasSingleNumber || hasNoNumbers ? '' : '<option value="">выберите номер</option>'}
+                ${senderOptionsHtml}
+              </select>
+            </label>
+
+            <label class="fn-field">
+              <span>Кому</span>
+              <input
+                type="text"
+                id="single-recipient"
+                name="recipientNumber"
+                placeholder="7XXXXXXXXXX или +7 (999) 123-45-67"
+                autocomplete="off"
+              />
+              <span class="fn-field-hint" id="single-recipient-hint"></span>
+            </label>
+          </div>
+
+          <label class="fn-field">
+            <span>Текст</span>
+            <textarea
+              id="single-text"
+              name="text"
+              rows="4"
+              placeholder="Введите текст SMS-сообщения…"
+            ></textarea>
+          </label>
+
+          <div id="single-vars-warning" class="fn-alert" data-variant="warning" hidden>
+            Переменные <code>{{...}}</code> не подставляются в одиночном SMS — они работают только во вкладке «Групповая рассылка (XLSX)». Текст будет отправлен буквально как введён.
+          </div>
+
+          <div class="fn-calc-strip" id="single-calc-strip">
+            <span class="fn-calc-item">Символов: <strong id="calc-chars">0</strong></span>
+            <span class="fn-calc-item">Кодировка: <strong id="calc-encoding">Латиница (GSM-7)</strong></span>
+            <span class="fn-calc-item">Сегментов (PDU): <strong id="calc-pdu">0</strong></span>
+            <span class="fn-calc-item">Осталось в сегменте: <strong id="calc-rem">160</strong></span>
+            <span class="fn-calc-cost" id="calc-cost">К резервированию: 0,00 ₽</span>
+          </div>
+
+          <div id="single-balance-warning" class="fn-alert" data-variant="danger" hidden></div>
+
+          <div class="fn-actions-row">
+            <button type="submit" class="fn-btn-yellow" id="single-send-btn" ${hasNoNumbers ? 'disabled' : ''}>
+              Отправить
+            </button>
+            <span class="fn-field-hint">
+              Тариф «${escapeHtml(me.client.tariff.name)}»: ${escapeHtml(formatKopeks(me.client.tariff.priceRuKopeks))} / PDU (РФ)${
+                me.client.tariff.allowIntl && me.client.tariff.priceIntlKopeks != null
+                  ? `, ${escapeHtml(formatKopeks(me.client.tariff.priceIntlKopeks))} / PDU (межд.)`
+                  : ''
+              }
+            </span>
+          </div>
+        </form>
+      </article>
+
+      <article class="card">
+        <div class="fn-card-header">
+          <div>
+            <h2 class="fn-card-title">Последние исходящие SMS</h2>
+            <p class="fn-card-desc">Статусы доставки и списания обновляются автоматически</p>
+          </div>
+          <button type="button" class="outline fn-btn-sm" id="single-refresh-btn">Обновить</button>
+        </div>
+
+        <div class="fn-table-wrap">
+          <table class="fn-table">
+            <thead>
+              <tr>
+                <th>Время</th>
+                <th>Отправитель</th>
+                <th>Получатель</th>
+                <th>Статус</th>
+                <th>PDU / Сумма</th>
+                <th>Текст</th>
+              </tr>
+            </thead>
+            <tbody id="single-recent-tbody">
+              <tr><td colspan="6" class="fn-loading-state">Загрузка…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+  `;
+
+  const form = container.querySelector<HTMLFormElement>('#single-sms-form')!;
+  const senderSelect = container.querySelector<HTMLSelectElement>('#single-sender')!;
+  const recipientInput = container.querySelector<HTMLInputElement>('#single-recipient')!;
+  const recipientHint = container.querySelector<HTMLElement>('#single-recipient-hint')!;
+  const textArea = container.querySelector<HTMLTextAreaElement>('#single-text')!;
+  const varsWarning = container.querySelector<HTMLElement>('#single-vars-warning')!;
+  const balanceWarning = container.querySelector<HTMLElement>('#single-balance-warning')!;
+  const sendBtn = container.querySelector<HTMLButtonElement>('#single-send-btn')!;
+  const calcChars = container.querySelector<HTMLElement>('#calc-chars')!;
+  const calcEncoding = container.querySelector<HTMLElement>('#calc-encoding')!;
+  const calcPdu = container.querySelector<HTMLElement>('#calc-pdu')!;
+  const calcRem = container.querySelector<HTMLElement>('#calc-rem')!;
+  const calcCost = container.querySelector<HTMLElement>('#calc-cost')!;
+  const recentTbody = container.querySelector<HTMLElement>('#single-recent-tbody')!;
+  const refreshBtn = container.querySelector<HTMLButtonElement>('#single-refresh-btn')!;
+
+  if (hasSingleNumber) {
+    senderSelect.value = numbers[0].phoneNumber;
+  }
+
+  let isSubmitting = false;
+
+  const recalculate = () => {
+    const text = textArea.value;
+    const recipientRaw = recipientInput.value.trim();
+    const analysis = analyzeSmsText(text);
+
+    // Warn if user enters {{variable}} in single SMS
+    varsWarning.hidden = !(text.includes('{{') || hasTemplateVariables(text));
+
+    // Validate recipient phone
+    let direction: 'ru' | 'intl' = 'ru';
+    let phoneError: string | null = null;
+    if (recipientRaw.length > 0) {
+      const norm = normalizePhone(recipientRaw);
+      if (!norm.valid || !norm.normalized || !norm.direction) {
+        phoneError = norm.error || 'Некорректный номер получателя';
+        recipientHint.textContent = phoneError;
+        recipientHint.style.color = 'var(--fn-danger)';
+      } else {
+        direction = norm.direction;
+        recipientHint.textContent =
+          norm.direction === 'ru'
+            ? `Нормализовано: ${norm.normalized} (РФ)`
+            : `Нормализовано: +${norm.normalized} (Международный)`;
+        recipientHint.style.color = 'var(--fn-muted)';
+      }
+    } else {
+      recipientHint.textContent = '';
+    }
+
+    let pricePerPdu = me.client.tariff.priceRuKopeks;
+    let directionBlockedMsg: string | null = null;
+    if (direction === 'intl') {
+      if (!me.client.tariff.allowIntl || me.client.tariff.priceIntlKopeks == null) {
+        directionBlockedMsg = 'Международные направления недоступны на вашем тарифе';
+      } else {
+        pricePerPdu = me.client.tariff.priceIntlKopeks;
+      }
+    }
+
+    const estimatedCost = calculateSmsCostKopeks(analysis.pduCount, pricePerPdu);
+    const available = ctx.me.client.availableKopeks;
+
+    calcChars.textContent = String(analysis.charCount);
+    calcEncoding.textContent =
+      analysis.encoding === 'UCS-2' ? 'Кириллица / Unicode (UCS-2)' : 'Латиница (GSM-7)';
+    calcPdu.textContent = String(analysis.pduCount);
+    calcRem.textContent = String(analysis.remainingInSegment);
+    calcCost.textContent = `К резервированию: ${formatKopeks(estimatedCost)}`;
+
+    if (directionBlockedMsg) {
+      balanceWarning.hidden = false;
+      balanceWarning.textContent = directionBlockedMsg;
+    } else if (estimatedCost > available) {
+      balanceWarning.hidden = false;
+      balanceWarning.textContent = `Недостаточно доступных средств: требуется ${formatKopeks(estimatedCost)}, доступно ${formatKopeks(available)}.`;
+    } else {
+      balanceWarning.hidden = true;
+      balanceWarning.textContent = '';
+    }
+
+    const canSubmit =
+      !isSubmitting &&
+      !hasNoNumbers &&
+      Boolean(senderSelect.value) &&
+      recipientRaw.length > 0 &&
+      !phoneError &&
+      !directionBlockedMsg &&
+      analysis.pduCount > 0 &&
+      estimatedCost <= available;
+
+    sendBtn.disabled = !canSubmit;
+  };
+
+  senderSelect.addEventListener('change', recalculate);
+  recipientInput.addEventListener('input', recalculate);
+  textArea.addEventListener('input', recalculate);
+
+  const onBalanceEvent = () => recalculate();
+  window.addEventListener('fn:balance-updated', onBalanceEvent);
+
+  const loadRecent = async () => {
+    try {
+      const res = await apiRequest<PaginatedResponse<ClientOutgoingMessageDto>>(
+        `/api/client/outgoing${buildQuery({ page: 1, limit: 15 })}`,
+      );
+      if (res.items.length === 0) {
+        recentTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Исходящих SMS пока нет</td></tr>`;
+        return;
+      }
+
+      recentTbody.innerHTML = res.items
+        .map((msg) => {
+          const pdu = msg.actualPdu ?? msg.estimatedPdu;
+          const billingHtml = renderBillingBadge(msg.billingStatus, msg.heldKopeks, msg.chargedKopeks);
+          const errHint =
+            msg.status === 'failed' && msg.errorMessage
+              ? `<div class="fn-field-hint" style="color:var(--fn-danger)">${escapeHtml(msg.errorMessage)}</div>`
+              : '';
+          return `
+            <tr>
+              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.createdAt))}</td>
+              <td class="tabular">${escapeHtml(msg.senderNumber)}</td>
+              <td class="tabular">${escapeHtml(msg.recipientNumber)}</td>
+              <td>${renderStatusBadge(msg.status)}${errHint}</td>
+              <td class="tabular">
+                <div>${pdu} PDU</div>
+                <div>${billingHtml}</div>
+              </td>
+              <td>
+                <div class="fn-text-preview fn-text-clickable" data-msg-id="${escapeHtml(msg.id)}" title="Нажмите для полного текста">${escapeHtml(msg.text)}</div>
+              </td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      recentTbody.querySelectorAll<HTMLElement>('[data-msg-id]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const found = res.items.find((item) => item.id === el.dataset.msgId);
+          if (!found) return;
+          openDialog(
+            'client-dialog',
+            `SMS на номер ${found.recipientNumber}`,
+            `
+              <div class="fn-form-stack">
+                <div class="fn-actions-row">
+                  <span><strong>От:</strong> ${escapeHtml(found.senderNumber)}</span>
+                  <span><strong>Кому:</strong> ${escapeHtml(found.recipientNumber)}</span>
+                  ${renderStatusBadge(found.status)}
+                </div>
+                <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
+                <div class="fn-field-hint">
+                  Создано: ${escapeHtml(formatDateTime(found.createdAt))} · Сегментов: ${found.actualPdu ?? found.estimatedPdu} PDU · ${renderBillingBadge(found.billingStatus, found.heldKopeks, found.chargedKopeks)}
+                </div>
+                ${
+                  found.errorMessage
+                    ? `<div class="fn-alert" data-variant="danger">${escapeHtml(found.errorMessage)}</div>`
+                    : ''
+                }
+              </div>
+            `,
+          );
+        });
+      });
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    recalculate();
+    if (sendBtn.disabled) return;
+
+    const senderNumber = senderSelect.value;
+    const recipientNorm = normalizePhone(recipientInput.value.trim());
+    const text = textArea.value;
+
+    if (!recipientNorm.valid || !recipientNorm.normalized) {
+      showToast(recipientNorm.error || 'Некорректный номер получателя', 'danger');
+      return;
+    }
+
+    isSubmitting = true;
+    sendBtn.disabled = true;
+    sendBtn.textContent = 'Отправка…';
+
+    try {
+      const res = await apiRequest<SendSingleSmsResponse>('/api/client/outgoing/single', {
+        method: 'POST',
+        body: {
+          senderNumber,
+          recipientNumber: recipientNorm.normalized,
+          text,
+        },
+      });
+      ctx.updateBalanceUI(res.balance);
+      textArea.value = '';
+      recipientInput.value = '';
+      showToast('SMS принято в отправку', 'success');
+      await loadRecent();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Не удалось отправить SMS';
+      showToast(msg, 'danger');
+      void ctx.refreshBalance();
+    } finally {
+      isSubmitting = false;
+      sendBtn.textContent = 'Отправить';
+      recalculate();
+    }
+  });
+
+  refreshBtn.addEventListener('click', () => {
+    void loadRecent();
+    void ctx.refreshBalance();
+  });
+
+  recalculate();
+  void loadRecent();
+
+  const timer = window.setInterval(() => {
+    if (!container.hidden && document.visibilityState === 'visible') {
+      void loadRecent();
+      void ctx.refreshBalance();
+    }
+  }, 5_000);
+
+  return () => {
+    window.clearInterval(timer);
+    window.removeEventListener('fn:balance-updated', onBalanceEvent);
+  };
+}

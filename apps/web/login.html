@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Вход — Finenumbers SMS</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/fn-icon.svg" />
+    <script type="module" src="/src/client/login.ts"></script>
+  </head>
+  <body class="fn-auth-page">
+    <main class="fn-auth-wrapper">
+      <article class="card fn-auth-card">
+        <div class="fn-auth-brand-banner">
+          <img src="/assets/fn-icon.svg" alt="fn" class="fn-logo-icon" />
+          <img src="/assets/fn-wordmark.svg" alt="fine numbers" class="fn-logo-wordmark" />
+        </div>
+
+        <div class="fn-auth-body">
+          <h1 class="fn-auth-title">Вход в личный кабинет</h1>
+          <p class="fn-auth-subtitle">Введите корпоративный email и пароль для работы с SMS-сервисом</p>
+
+          <div id="login-error" class="fn-alert" data-variant="danger" hidden></div>
+
+          <form id="login-form" class="fn-form-stack" novalidate>
+            <label class="fn-field">
+              <span>Email</span>
+              <input
+                type="email"
+                name="email"
+                id="email"
+                autocomplete="username"
+                placeholder="name@company.ru"
+                required
+              />
+            </label>
+
+            <label class="fn-field">
+              <span>Пароль</span>
+              <input
+                type="password"
+                name="password"
+                id="password"
+                autocomplete="current-password"
+                placeholder="••••••••"
+                required
+              />
+            </label>
+
+            <button type="submit" class="fn-btn-yellow fn-btn-block" id="login-submit">
+              Войти
+            </button>
+          </form>
+        </div>
+      </article>
+    </main>
+  </body>
+</html>

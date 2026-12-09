@@ -1,0 +1,212 @@
+import '../styles/finenumbers.css';
+import '@knadh/oat/oat.min.js';
+import {
+  formatKopeks,
+  type ClientBalanceResponse,
+  type ClientMeResponse,
+} from '@finenumbers/shared';
+import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
+import { showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
+import { mountOutgoingSingle } from './outgoing-single';
+import { mountOutgoingBulk } from './outgoing-bulk';
+import { mountIncoming } from './incoming';
+import { mountDetails } from './details';
+
+export interface ClientAppContext {
+  me: ClientMeResponse;
+  updateBalanceUI: (balance: ClientBalanceResponse) => void;
+  refreshBalance: () => Promise<ClientBalanceResponse | null>;
+}
+
+type ClientSection = 'outgoing' | 'incoming' | 'details';
+
+let currentMe: ClientMeResponse | null = null;
+let currentCleanup: (() => void) | null = null;
+let balancePollTimer: number | null = null;
+
+setAuthRedirectPath('/login');
+
+function updateBalanceUI(balance: ClientBalanceResponse): void {
+  if (currentMe) {
+    currentMe.client.balanceKopeks = balance.balanceKopeks;
+    currentMe.client.heldKopeks = balance.heldKopeks;
+    currentMe.client.availableKopeks = balance.availableKopeks;
+  }
+
+  const balanceEl = document.getElementById('top-balance');
+  const heldEl = document.getElementById('top-held');
+
+  if (balanceEl) {
+    balanceEl.textContent = `Баланс: ${formatKopeks(balance.balanceKopeks)}`;
+    balanceEl.title = `Доступно для отправки: ${formatKopeks(balance.availableKopeks)}`;
+  }
+
+  if (heldEl) {
+    if (balance.heldKopeks > 0) {
+      heldEl.hidden = false;
+      heldEl.textContent = `В резерве: ${formatKopeks(balance.heldKopeks)}`;
+      heldEl.title = `Доступно: ${formatKopeks(balance.availableKopeks)}`;
+    } else {
+      heldEl.hidden = true;
+      heldEl.textContent = '';
+    }
+  }
+
+  window.dispatchEvent(new CustomEvent('fn:balance-updated', { detail: balance }));
+}
+
+async function refreshBalance(): Promise<ClientBalanceResponse | null> {
+  try {
+    const balance = await apiRequest<ClientBalanceResponse>('/api/client/balance');
+    updateBalanceUI(balance);
+    return balance;
+  } catch {
+    return null;
+  }
+}
+
+function getSectionFromHash(): ClientSection {
+  const raw = window.location.hash.replace(/^#/, '').split('?')[0];
+  if (raw === 'incoming') return 'incoming';
+  if (raw === 'details') return 'details';
+  return 'outgoing';
+}
+
+function setActiveNav(section: ClientSection): void {
+  document.querySelectorAll<HTMLAnchorElement>('[data-nav]').forEach((link) => {
+    if (link.dataset.nav === section) {
+      link.setAttribute('aria-current', 'page');
+    } else {
+      link.removeAttribute('aria-current');
+    }
+  });
+  document.body.classList.remove('fn-sidebar-open');
+}
+
+function mountOutgoingSection(root: HTMLElement, ctx: ClientAppContext): () => void {
+  root.innerHTML = `
+    <div class="fn-page-header">
+      <div>
+        <h1 class="fn-page-title">Исходящие SMS</h1>
+        <p class="fn-page-subtitle">Отправка одиночных сообщений и массовых персонализированных XLSX-рассылок</p>
+      </div>
+    </div>
+
+    <ot-tabs id="outgoing-tabs">
+      <div role="tablist" aria-label="Режим отправки SMS">
+        <button role="tab" type="button" id="tab-single" aria-selected="true" aria-controls="panel-single">
+          Одиночное SMS
+        </button>
+        <button role="tab" type="button" id="tab-bulk" aria-selected="false" aria-controls="panel-bulk">
+          Групповая рассылка (XLSX)
+        </button>
+      </div>
+      <div role="tabpanel" id="panel-single" aria-labelledby="tab-single"></div>
+      <div role="tabpanel" id="panel-bulk" aria-labelledby="tab-bulk" hidden></div>
+    </ot-tabs>
+  `;
+
+  const panelSingle = root.querySelector<HTMLElement>('#panel-single')!;
+  const panelBulk = root.querySelector<HTMLElement>('#panel-bulk')!;
+  const tabSingle = root.querySelector<HTMLButtonElement>('#tab-single')!;
+  const tabBulk = root.querySelector<HTMLButtonElement>('#tab-bulk')!;
+
+  // Ensure accessible tab switching works even if custom element upgrades asynchronously
+  const selectTab = (which: 'single' | 'bulk') => {
+    const isSingle = which === 'single';
+    tabSingle.setAttribute('aria-selected', String(isSingle));
+    tabBulk.setAttribute('aria-selected', String(!isSingle));
+    panelSingle.hidden = !isSingle;
+    panelBulk.hidden = isSingle;
+  };
+  tabSingle.addEventListener('click', () => selectTab('single'));
+  tabBulk.addEventListener('click', () => selectTab('bulk'));
+
+  const cleanupSingle = mountOutgoingSingle(panelSingle, ctx);
+  const cleanupBulk = mountOutgoingBulk(panelBulk, ctx);
+
+  return () => {
+    cleanupSingle();
+    cleanupBulk();
+  };
+}
+
+function renderRoute(): void {
+  if (!currentMe) return;
+  const root = document.getElementById('client-root');
+  if (!root) return;
+
+  if (currentCleanup) {
+    currentCleanup();
+    currentCleanup = null;
+  }
+
+  const section = getSectionFromHash();
+  setActiveNav(section);
+
+  const ctx: ClientAppContext = {
+    me: currentMe,
+    updateBalanceUI,
+    refreshBalance,
+  };
+
+  if (section === 'outgoing') {
+    currentCleanup = mountOutgoingSection(root, ctx);
+  } else if (section === 'incoming') {
+    currentCleanup = mountIncoming(root, ctx);
+  } else {
+    currentCleanup = mountDetails(root, ctx);
+  }
+}
+
+async function bootstrap(): Promise<void> {
+  wireDialogClose('client-dialog');
+  wireMobileSidebarToggle();
+
+  try {
+    const me = await apiRequest<ClientMeResponse>('/api/auth/me');
+    currentMe = me;
+    setCsrfToken(me.csrfToken);
+
+    const companyEl = document.getElementById('top-company');
+    const userEl = document.getElementById('top-user');
+    const versionEl = document.getElementById('app-version');
+
+    if (companyEl) companyEl.textContent = me.client.companyName;
+    if (userEl) userEl.textContent = me.user.fullName || me.user.email;
+    if (versionEl) versionEl.textContent = `Версия ${me.appVersion || '1.0.0'}`;
+
+    updateBalanceUI({
+      balanceKopeks: me.client.balanceKopeks,
+      heldKopeks: me.client.heldKopeks,
+      availableKopeks: me.client.availableKopeks,
+    });
+
+    const logoutBtn = document.getElementById('logout-btn');
+    logoutBtn?.addEventListener('click', async () => {
+      try {
+        await apiRequest('/api/auth/logout', { method: 'POST', redirectOn401: false });
+      } catch {
+        // Ignore logout network errors
+      }
+      window.location.href = '/login';
+    });
+
+    window.addEventListener('hashchange', renderRoute);
+    renderRoute();
+
+    if (balancePollTimer !== null) window.clearInterval(balancePollTimer);
+    balancePollTimer = window.setInterval(() => {
+      void refreshBalance();
+    }, 10_000);
+  } catch (err) {
+    const root = document.getElementById('client-root');
+    if (root) {
+      root.innerHTML = `<div class="fn-alert" data-variant="danger">Не удалось загрузить данные кабинета. Попробуйте обновить страницу.</div>`;
+    }
+    showToast('Ошибка загрузки сессии', 'danger');
+    console.error(err);
+  }
+}
+
+void bootstrap();

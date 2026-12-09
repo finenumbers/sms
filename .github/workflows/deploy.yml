@@ -3,13 +3,19 @@ name: Finenumbers SMS CI/CD
 on:
   push:
     branches: [main]
-    tags: ['v*.*.*']
   pull_request:
     branches: [main]
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label (e.g. v1.0.0). Leave empty to publish current ref as latest."
+        required: false
+        default: ""
 
 concurrency:
-  group: finenumbers-sms-${{ github.ref }}
+  group: finenumbers-sms-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -89,9 +95,11 @@ jobs:
         run: npm run test:server
 
   publish:
-    name: Push GHCR Image & Trigger Portainer
+    name: Publish Release Image & Trigger Portainer
     needs: verify
-    if: github.event_name != 'pull_request'
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -101,21 +109,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare image metadata
+      - name: Prepare release image metadata
         id: img
         run: |
           REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_BASE="ghcr.io/${REPO_LOWER}"
           SHORT_SHA="${GITHUB_SHA::7}"
-          APP_VER="${SHORT_SHA}"
-          TAGS="ghcr.io/${REPO_LOWER}:sha-${SHORT_SHA}"
-          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
-            TAGS="${TAGS},ghcr.io/${REPO_LOWER}:latest"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
+            RAW_TAG="${{ github.event.release.tag_name }}"
+          else
+            RAW_TAG="${{ inputs.version }}"
           fi
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG_NAME="${GITHUB_REF#refs/tags/}"
-            APP_VER="${TAG_NAME}"
-            TAGS="${TAGS},ghcr.io/${REPO_LOWER}:${TAG_NAME},ghcr.io/${REPO_LOWER}:latest"
+
+          if [[ -n "${RAW_TAG}" ]]; then
+            CLEAN_VER="${RAW_TAG#v}"
+            APP_VER="${CLEAN_VER}"
+            TAGS="${IMAGE_BASE}:${RAW_TAG},${IMAGE_BASE}:${CLEAN_VER},${IMAGE_BASE}:latest"
+          else
+            APP_VER="${SHORT_SHA}"
+            TAGS="${IMAGE_BASE}:sha-${SHORT_SHA},${IMAGE_BASE}:latest"
           fi
+
           echo "app_version=${APP_VER}" >> "${GITHUB_OUTPUT}"
           echo "tags=${TAGS}" >> "${GITHUB_OUTPUT}"
 
@@ -129,7 +144,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push container image
+      - name: Build and push release image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -137,18 +152,31 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ steps.img.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.img.outputs.app_version }}
           build-args: |
             APP_VERSION=${{ steps.img.outputs.app_version }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=min
 
       - name: Trigger Portainer stack webhook
         env:
           PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
         run: |
           if [ -z "${PORTAINER_WEBHOOK_URL}" ]; then
-            echo "::notice::PORTAINER_WEBHOOK_URL secret is not set; image was pushed to GHCR without triggering Portainer redeploy."
+            echo "::notice::PORTAINER_WEBHOOK_URL secret is not set; release image was pushed to GHCR without triggering Portainer redeploy."
             exit 0
           fi
           curl --fail --silent --show-error --max-time 60 -X POST "${PORTAINER_WEBHOOK_URL}"
           echo "Portainer stack webhook triggered successfully."
+
+      - name: Write deployment summary
+        run: |
+          cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
+          ## Release published to GHCR
+
+          - **Version**: \`${{ steps.img.outputs.app_version }}\`
+          - **Tags**: \`${{ steps.img.outputs.tags }}\`
+          - **Portainer default image**: \`ghcr.io/finenumbers/sms:latest\`
+          EOF

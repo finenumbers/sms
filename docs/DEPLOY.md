@@ -17,13 +17,11 @@
    git remote add origin https://github.com/finenumbers/sms.git
    git push -u origin main
    ```
-2. После пуша запустится workflow [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml):
-   - прогонит сборку, `typecheck`, white-label проверку клиентского бандла, unit-тесты и интеграционные тесты PostgreSQL;
-   - соберёт и опубликует образ `ghcr.io/finenumbers/sms:latest` и тег `:sha-<commit>`;
-   - если секрет `PORTAINER_WEBHOOK_URL` ещё не задан, шаг вебхука мягко пропустится без ошибки.
-3. Настройте доступ Portainer к пакету GHCR (`ghcr.io/finenumbers/sms`):
-   - **Вариант 1 (проще для публичного репозитория)**: на странице пакета `github.com/orgs/finenumbers/packages/container/package/sms` откройте **Package settings → Change visibility → Public** — тогда Portainer сможет скачивать образ без авторизации.
-   - **Вариант 2 (оставить пакет приватным)**: создайте в GitHub **Personal Access Token (classic)** с правом `read:packages`, затем в Portainer откройте **Registries → Add registry → Custom registry** (`Registry URL`: `ghcr.io`, `Username`: ваш GitHub login, `Password`: PAT).
+2. Модель деплоя через **GitHub Releases**:
+   - Каждый `push` / `pull_request` в `main` запускает только CI-проверки (`verify`: сборка, `typecheck`, white-label проверка, unit + PostgreSQL integration тесты) и **не перезаписывает** продовый `:latest`.
+   - Публикация нового **GitHub Release** (`v1.0.0`, `v1.0.1`, ... — через GitHub UI или `gh release create vX.Y.Z --generate-notes`) собирает и публикует `ghcr.io/finenumbers/sms:vX.Y.Z`, `:X.Y.Z` и обновляет `:latest`, после чего вызывает `PORTAINER_WEBHOOK_URL` для автоматического обновления стека в Portainer (с `pull_policy: always`).
+   - Pre-release и draft релизы не обновляют `:latest` и не выкатываются в прод.
+3. Пакет GHCR `ghcr.io/finenumbers/sms` публичный и привязан к репозиторию `finenumbers/sms`, поэтому настраивать авторизацию GHCR в Portainer не требуется.
 
 ---
 
@@ -173,6 +171,6 @@ docker exec finenumbers-sms-postgres-1 \
    ```
 3. Запустите контейнер `app` и проверьте `/health`.
 
-### Обновление и откат версии
-- **Обычное обновление**: пуш в `main` → GitHub Actions собирает образ `:latest` и `:sha-<commit>` → вызывает `PORTAINER_WEBHOOK_URL` → Portainer обновляет стек.
-- **Откат на предыдущий коммит**: в Portainer Stack замените переменную `APP_IMAGE` с `:latest` на `ghcr.io/finenumbers/sms:sha-<нужный_коммит>` и нажмите **Update the stack**.
+### Выпуск новой версии и откат
+- **Выпуск нового релиза в прод**: создайте GitHub Release с тегом `vX.Y.Z` (через GitHub UI → **Releases → Draft a new release** или `gh release create vX.Y.Z --generate-notes`). CI прогонит тесты, обновит `ghcr.io/finenumbers/sms:vX.Y.Z`, `:X.Y.Z`, `:latest` и дёрнет `PORTAINER_WEBHOOK_URL` → Portainer подтянет свежий `:latest` (`pull_policy: always`).
+- **Откат на предыдущий релиз**: в Portainer Stack замените переменную `APP_IMAGE` с `:latest` на конкретный тег релиза, например `ghcr.io/finenumbers/sms:v1.0.0`, и нажмите **Update the stack**.

@@ -1,17 +1,16 @@
-# Production Docker Compose for Portainer Stack + External Nginx Proxy Manager
+# Production Docker Compose for Portainer Stack + Nginx Proxy Manager (Docker `proxy` network)
 #
 # IMPORTANT:
 # - Always run EXACTLY 1 replica of `app` (uploadStore, login rate-limiter, and
 #   send-rate throttling use in-memory state).
-# - PostgreSQL is kept strictly on the private `internal` network with NO host
-#   ports published.
-# - Expose `app` on APP_BIND_IP:APP_PORT and restrict firewall access on that
-#   port to the external Nginx Proxy Manager IP address.
+# - Neither `app` nor `postgres` publishes any host ports: PostgreSQL stays on
+#   the private `internal` network, and `app` joins the external `proxy` Docker
+#   network so Nginx Proxy Manager forwards directly to `finenumbers-sms-app-1:3000`.
 #
 # Required environment variables (configure in Portainer Stack -> Environment variables):
 #   POSTGRES_PASSWORD, SESSION_SECRET, APP_ENCRYPTION_KEY,
 #   ADMIN_PASSWORD, WEBHOOK_SECRET
-# Optional overrides: APP_IMAGE (default ghcr.io/finenumbers/sms:latest), APP_BIND_IP, APP_PORT
+# Optional overrides: APP_IMAGE (default ghcr.io/finenumbers/sms:latest), PROXY_NETWORK (default proxy)
 # See `.env.production.example` and `docs/DEPLOY.md` for full setup details.
 
 services:
@@ -47,8 +46,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    ports:
-      - "${APP_BIND_IP:-0.0.0.0}:${APP_PORT:-3000}:3000"
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
@@ -77,6 +74,7 @@ services:
       ENABLE_WORKERS: ${ENABLE_WORKERS:-true}
     networks:
       - internal
+      - proxy
     logging:
       driver: json-file
       options:
@@ -92,6 +90,9 @@ services:
 networks:
   internal:
     driver: bridge
+  proxy:
+    name: ${PROXY_NETWORK:-proxy}
+    external: true
 
 volumes:
   postgres_data:

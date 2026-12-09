@@ -2,8 +2,8 @@
 
 Целевая схема развёртывания:
 - **CI/CD и реестр образов**: GitHub Actions + GitHub Container Registry (`ghcr.io`).
-- **Docker-хост**: Portainer Stack на базе [`docker-compose.prod.yml`](../docker-compose.prod.yml) (**строго 1 реплика `app`**, PostgreSQL 16 в приватной сети без публикации порта на хост).
-- **Reverse Proxy и HTTPS**: внешняя инсталляция **Nginx Proxy Manager (NPM)**, проксирующая `https://sms.finenumbers.com` на `APP_BIND_IP:APP_PORT` Docker-хоста.
+- **Docker-хост**: Portainer Stack на базе [`docker-compose.prod.yml`](../docker-compose.prod.yml) (**строго 1 реплика `app`**, без публикации портов на хост: PostgreSQL 16 в приватной сети `internal`, `app` дополнительно подключён к внешней Docker-сети `proxy`).
+- **Reverse Proxy и HTTPS**: **Nginx Proxy Manager (NPM)** в общей Docker-сети `proxy`, проксирующий `https://sms.finenumbers.com` на `finenumbers-sms-app-1:3000`.
 
 > [!IMPORTANT]
 > Запускайте ровно **1 реплику** контейнера `app`: буфер загрузок XLSX (`uploadStore`), лимитер попыток входа и троттлер скорости отправки SMS хранятся в памяти процесса.
@@ -51,8 +51,7 @@ printf "POSTGRES_PASSWORD=%s\nSESSION_SECRET=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_
      - Скопируйте содержимое [`docker-compose.prod.yml`](../docker-compose.prod.yml) в редактор.
 3. В блоке **Environment variables** переключитесь в **Advanced mode** и вставьте заполненные значения по шаблону [`.env.production.example`](../.env.production.example). Обязательно проверьте:
    - `APP_IMAGE=ghcr.io/finenumbers/sms:latest`
-   - `APP_BIND_IP` — приватный IP интерфейса (или `0.0.0.0`, если ограничиваете доступ фаерволом)
-   - `APP_PORT=3000` (или свободный порт хоста)
+   - `PROXY_NETWORK=proxy` (имя существующей внешней Docker-сети, в которой работает Nginx Proxy Manager)
    - `COOKIE_SECURE=true`
    - `PUBLIC_BASE_URL=https://sms.finenumbers.com`
    - сгенерированные `POSTGRES_PASSWORD`, `SESSION_SECRET`, `APP_ENCRYPTION_KEY`, `WEBHOOK_SECRET`, `ADMIN_PASSWORD`
@@ -66,23 +65,17 @@ printf "POSTGRES_PASSWORD=%s\nSESSION_SECRET=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_
 
 ---
 
-## 4. Настройка внешнего Nginx Proxy Manager (NPM)
+## 4. Настройка Nginx Proxy Manager (NPM)
 
-### Сетевой доступ и фаервол
-На Docker-хосте разрешите входящий трафик на `APP_PORT` (по умолчанию `3000/tcp`) **только с IP-адреса сервера Nginx Proxy Manager**, чтобы никто не обращался к `app` напрямую в обход HTTPS и `X-Forwarded-For`:
-
-```bash
-# Пример для UFW на Docker-хосте
-sudo ufw allow from <NPM_SERVER_IP> to any port 3000 proto tcp
-sudo ufw deny 3000/tcp
-```
+### Сетевая изоляция
+Ни `app`, ни `postgres` не публикуют портов на внешний интерфейс хоста: `postgres` доступен только в приватной сети `internal`, а `app` подключён к общей внешней Docker-сети `proxy`, в которой работает `nginx-proxy-manager`. Благодаря этому обращение к приложению в обход HTTPS и заголовков `X-Forwarded-*` невозможно.
 
 ### Proxy Host в Nginx Proxy Manager
 1. Откройте **Hosts → Proxy Hosts → Add Proxy Host**:
    - **Domain Names**: `sms.finenumbers.com`
    - **Scheme**: `http`
-   - **Forward Hostname / IP**: `<DOCKER_HOST_IP>`
-   - **Forward Port**: `3000` (или ваш `APP_PORT`)
+   - **Forward Hostname / IP**: `finenumbers-sms-app-1`
+   - **Forward Port**: `3000`
    - **Cache Assets**: **выключить** (чтобы API и HTML-страницы не кэшировались прокси)
    - **Block Common Exploits**: **выключить** (правила WAF в NPM иногда режут JSON-вебхуки или загрузку XLSX)
    - **Websockets Support**: можно оставить выключенным

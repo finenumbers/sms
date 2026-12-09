@@ -3,6 +3,7 @@ import PgBoss from 'pg-boss';
 import type { Pool } from 'pg';
 import { getConfig } from '../config.js';
 import type { Database } from '../db/client.js';
+import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import type { ProviderRegistry } from '../integrations/runexis/factory.js';
 import { getRawSettings } from '../services/settings.service.js';
 import { dispatchOutgoingMessage } from '../services/sms.service.js';
@@ -30,21 +31,22 @@ export async function startWorkerRuntime(options: {
   db: Database;
   pool: Pool;
   registry: ProviderRegistry;
+  pstnProvider?: PstnLookupProvider;
   enableWorkers: boolean;
   databaseUrl?: string;
   logger?: { info: (msg: string) => void; error: (err: unknown, msg?: string) => void };
 }): Promise<WorkerRuntime> {
-  const { db, pool, registry, enableWorkers, logger } = options;
+  const { db, pool, registry, pstnProvider, enableWorkers, logger } = options;
 
   if (!enableWorkers) {
     return {
       boss: null,
       enqueueSend: async (messageId: string) => {
-        await dispatchOutgoingMessage(db, messageId, registry);
+        await dispatchOutgoingMessage(db, messageId, registry, { pstnProvider });
       },
       enqueueSendBatch: async (messageIds: string[]) => {
         for (const id of messageIds) {
-          await dispatchOutgoingMessage(db, id, registry);
+          await dispatchOutgoingMessage(db, id, registry, { pstnProvider });
         }
       },
       getQueueHealth: async () => ({
@@ -74,7 +76,7 @@ export async function startWorkerRuntime(options: {
   });
 
   await boss.start();
-  await registerSendSmsWorker(boss, db, registry);
+  await registerSendSmsWorker(boss, db, registry, pstnProvider);
   await registerPollSmsWorker(boss, db, registry);
   await registerTtlExpireWorker(boss, db);
   await registerSyncNumbersWorker(boss, db, registry);

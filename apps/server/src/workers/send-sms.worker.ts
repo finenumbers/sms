@@ -1,5 +1,6 @@
 import PgBoss from 'pg-boss';
 import type { Database } from '../db/client.js';
+import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import type { ProviderRegistry } from '../integrations/runexis/factory.js';
 import { getRawSettings } from '../services/settings.service.js';
 import { dispatchOutgoingMessage } from '../services/sms.service.js';
@@ -40,6 +41,7 @@ export async function registerSendSmsWorker(
   boss: PgBoss,
   db: Database,
   registry: ProviderRegistry,
+  pstnProvider?: PstnLookupProvider,
 ): Promise<void> {
   await boss.createQueue(SMS_SEND_QUEUE, {
     name: SMS_SEND_QUEUE,
@@ -59,6 +61,7 @@ export async function registerSendSmsWorker(
         try {
           await dispatchOutgoingMessage(db, job.data.messageId, registry, {
             allowRetry: canRetry,
+            pstnProvider,
           });
         } catch (err) {
           if (jobs.length === 1) {

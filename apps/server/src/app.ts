@@ -8,6 +8,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { getConfig } from './config.js';
 import type { Database } from './db/client.js';
+import type { PstnLookupProvider } from './integrations/pstn/pstn-client.js';
 import { getProviderRegistry, type ProviderRegistry } from './integrations/runexis/factory.js';
 import { AppError } from './lib/errors.js';
 import { registerAdminRoutes } from './routes/admin.routes.js';
@@ -23,6 +24,7 @@ export interface BuildAppOptions {
   db: Database;
   pool: Pool;
   registry?: ProviderRegistry;
+  pstnProvider?: PstnLookupProvider;
   enableWorkers?: boolean;
   databaseUrl?: string;
   logger?: boolean;
@@ -59,6 +61,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
     db: options.db,
     pool: options.pool,
     registry,
+    pstnProvider: options.pstnProvider,
     enableWorkers: options.enableWorkers ?? cfg.ENABLE_WORKERS,
     databaseUrl: options.databaseUrl ?? cfg.DATABASE_URL,
     logger: {
@@ -129,8 +132,8 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
 
   // API Routes
   registerAuthRoutes(app, options.db);
-  registerClientRoutes(app, options.db, workers);
-  registerAdminRoutes(app, options.db, registry, workers);
+  registerClientRoutes(app, options.db, workers, options.pstnProvider);
+  registerAdminRoutes(app, options.db, registry, workers, options.pstnProvider);
   registerHookRoutes(app, options.db);
 
   // Static & MPA HTML routing from apps/web/dist (when built)

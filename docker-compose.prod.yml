@@ -64,6 +64,8 @@ services:
       RUNEXIS_BASE_URL: ${RUNEXIS_BASE_URL:-https://didapi.runexis.ru}
       RUNEXIS_EMAIL: ${RUNEXIS_EMAIL:-}
       RUNEXIS_PASSWORD: ${RUNEXIS_PASSWORD:-}
+      PSTN_BASE_URL: ${PSTN_BASE_URL:-https://pstn.finenumbers.com}
+      PSTN_API_KEY: ${PSTN_API_KEY:-}
       DLR_TTL_HOURS: ${DLR_TTL_HOURS:-48}
       SEND_RATE_PER_SEC: ${SEND_RATE_PER_SEC:-10}
       MAX_XLSX_ROWS: ${MAX_XLSX_ROWS:-10000}

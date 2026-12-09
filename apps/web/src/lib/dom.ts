@@ -52,6 +52,37 @@ export function renderBillingBadge(
   return `<span class="fn-money-muted">${escapeHtml(billingStatus)}</span>`;
 }
 
+export function renderCarrierCell(
+  operator: string | null | undefined,
+  gar: string | null | undefined,
+  options?: { direction?: 'ru' | 'intl' | null; loading?: boolean },
+): string {
+  if (options?.loading) {
+    return `<div class="fn-carrier-cell"><div class="fn-carrier-gar">Определение…</div></div>`;
+  }
+  if (options?.direction === 'intl') {
+    return `
+      <div class="fn-carrier-cell">
+        <div class="fn-carrier-op">Международный</div>
+        <div class="fn-carrier-gar">—</div>
+      </div>
+    `;
+  }
+  const opText = operator?.trim() || '';
+  const garText = gar?.trim() || '';
+  if (!opText && !garText) {
+    return `<span class="fn-field-hint">—</span>`;
+  }
+  const safeOp = escapeHtml(opText || '—');
+  const safeGar = escapeHtml(garText || '—');
+  return `
+    <div class="fn-carrier-cell">
+      <div class="fn-carrier-op" title="${safeOp}">${safeOp}</div>
+      <div class="fn-carrier-gar" title="${safeGar}">${safeGar}</div>
+    </div>
+  `;
+}
+
 export function txTypeLabel(txType: string): string {
   const map: Record<string, string> = {
     topup: 'Пополнение',

@@ -6,6 +6,8 @@ export interface ExportOutgoingRow {
   campaignName: string | null;
   senderNumber: string;
   recipientNumber: string;
+  recipientOperator?: string | null;
+  recipientGar?: string | null;
   text: string;
   pdu: number;
   status: string;
@@ -87,6 +89,8 @@ export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Prom
     { header: 'Тип / Рассылка', key: 'campaign', width: 26 },
     { header: 'Отправитель', key: 'sender', width: 20 },
     { header: 'Получатель', key: 'recipient', width: 20 },
+    { header: 'Оператор связи', key: 'recipientOperator', width: 28 },
+    { header: 'Территория ГАР', key: 'recipientGar', width: 28 },
     { header: 'Текст', key: 'text', width: 48 },
     { header: 'PDU', key: 'pdu', width: 8 },
     { header: 'Статус доставки', key: 'status', width: 18 },
@@ -109,6 +113,8 @@ export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Prom
       campaign: r.campaignName ?? 'Одиночное SMS',
       sender: formatPhoneDisplay(r.senderNumber),
       recipient: formatPhoneDisplay(r.recipientNumber),
+      recipientOperator: r.recipientOperator ?? '',
+      recipientGar: r.recipientGar ?? '',
       text: r.text,
       pdu: r.pdu,
       status: STATUS_LABELS[r.status] ?? r.status,
@@ -135,6 +141,8 @@ export function exportOutgoingDetailsCsv(rows: ExportOutgoingRow[]): string {
     'Тип / Рассылка',
     'Отправитель',
     'Получатель',
+    'Оператор связи',
+    'Территория ГАР',
     'Текст',
     'PDU',
     'Статус доставки',
@@ -159,6 +167,8 @@ export function exportOutgoingDetailsCsv(rows: ExportOutgoingRow[]): string {
         r.campaignName ?? 'Одиночное SMS',
         formatPhoneDisplay(r.senderNumber),
         formatPhoneDisplay(r.recipientNumber),
+        r.recipientOperator ?? '',
+        r.recipientGar ?? '',
         r.text,
         String(r.pdu),
         STATUS_LABELS[r.status] ?? r.status,

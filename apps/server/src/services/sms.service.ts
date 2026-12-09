@@ -31,6 +31,7 @@ import {
   type CampaignRow,
   type OutgoingMessageRow,
 } from '../db/schema.js';
+import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import { getProviderRegistry, type ProviderRegistry } from '../integrations/runexis/factory.js';
 import { RunexisApiError } from '../integrations/runexis/live-client.js';
 import {
@@ -47,6 +48,7 @@ import {
   releaseHold,
 } from './billing.service.js';
 import { findActiveClientIdByPhoneNumber, getClientActiveNumber } from './numbers.service.js';
+import { lookupPhoneCarrier, lookupPhoneCarriersBatch } from './pstn.service.js';
 import { getRawSettings, touchSyncTimestamp } from './settings.service.js';
 
 export interface ParsedXlsxSession extends ParsedXlsxResponse {
@@ -286,6 +288,30 @@ function getPriceForDirection(
   return tariff.priceIntlKopeks;
 }
 
+async function backfillOutgoingCarriers(
+  db: Database,
+  updates: Array<{ id: string; operator: string; gar: string | null }>,
+): Promise<void> {
+  if (updates.length === 0) return;
+  try {
+    await Promise.all(
+      updates.map((u) =>
+        db
+          .update(outgoingMessages)
+          .set({
+            recipientOperator: u.operator,
+            recipientGar: u.gar,
+          })
+          .where(
+            and(eq(outgoingMessages.id, u.id), sql`${outgoingMessages.recipientOperator} IS NULL`),
+          ),
+      ),
+    );
+  } catch {
+    // Non-fatal background cache backfill
+  }
+}
+
 export function toClientOutgoingDto(
   row: OutgoingMessageRow,
   campaignName?: string | null,
@@ -296,6 +322,8 @@ export function toClientOutgoingDto(
     campaignName: campaignName ?? null,
     senderNumber: row.senderNumber,
     recipientNumber: row.recipientNumber,
+    recipientOperator: row.recipientOperator ?? null,
+    recipientGar: row.recipientGar ?? null,
     text: row.text,
     direction: row.direction,
     estimatedPdu: row.estimatedPdu,
@@ -321,6 +349,7 @@ export async function sendSingleSms(
     recipientNumber: string;
     text: string;
     enqueueSend?: (messageId: string) => Promise<void>;
+    pstnProvider?: PstnLookupProvider;
   },
 ): Promise<SendSingleSmsResponse> {
   const settings = await getRawSettings(db);
@@ -355,6 +384,18 @@ export async function sendSingleSms(
 
   const expiresAt = new Date(Date.now() + settings.dlrTtlHours * 3600 * 1000);
 
+  let recipientOperator: string | null = null;
+  let recipientGar: string | null = null;
+  if (phone.direction === 'ru') {
+    const carrier = await lookupPhoneCarrier(db, phone.normalized, {
+      provider: params.pstnProvider,
+    });
+    if (carrier.found) {
+      recipientOperator = carrier.operator;
+      recipientGar = carrier.garTerritory;
+    }
+  }
+
   const created = await db.transaction(async (tx) => {
     const lockedClient = await lockClientForUpdate(tx, params.clientId);
     if (!lockedClient.isActive) {
@@ -385,6 +426,8 @@ export async function sendSingleSms(
         campaignId: null,
         senderNumber: sender.phoneNumber,
         recipientNumber: phone.normalized!,
+        recipientOperator,
+        recipientGar,
         text: rawText,
         direction: phone.direction!,
         estimatedPdu: pduInfo.pduCount,
@@ -750,7 +793,7 @@ export async function dispatchOutgoingMessage(
   db: Database,
   messageId: string,
   registry: ProviderRegistry = getProviderRegistry(),
-  options: { allowRetry?: boolean } = {},
+  options: { allowRetry?: boolean; pstnProvider?: PstnLookupProvider } = {},
 ): Promise<{ status: string; providerMessageId?: string }> {
   const claimed = await db
     .update(outgoingMessages)
@@ -770,6 +813,17 @@ export async function dispatchOutgoingMessage(
   const msg = claimed[0];
   if (!msg) {
     return { status: 'skipped' };
+  }
+
+  if (msg.direction === 'ru' && !msg.recipientOperator) {
+    const carrier = await lookupPhoneCarrier(db, msg.recipientNumber, {
+      provider: options.pstnProvider,
+    });
+    if (carrier.found && carrier.operator) {
+      await backfillOutgoingCarriers(db, [
+        { id: msg.id, operator: carrier.operator, gar: carrier.garTerritory },
+      ]);
+    }
   }
 
   const settings = await getRawSettings(db);
@@ -1307,6 +1361,8 @@ export async function queryClientOutgoing(
     page?: number;
     limit?: number;
     maxLimit?: number;
+    pstnProvider?: PstnLookupProvider;
+    maxLivePstnLookups?: number;
   },
 ): Promise<PaginatedResponse<ClientOutgoingMessageDto>> {
   const page = Math.max(1, filters.page ?? 1);
@@ -1376,8 +1432,32 @@ export async function queryClientOutgoing(
     .limit(limit)
     .offset(offset);
 
+  const items = rows.map((r) => toClientOutgoingDto(r.msg, r.campaignName));
+
+  const unresolved = items.filter((item) => item.direction === 'ru' && !item.recipientOperator);
+  if (unresolved.length > 0) {
+    const carrierMap = await lookupPhoneCarriersBatch(
+      db,
+      unresolved.map((u) => u.recipientNumber),
+      {
+        provider: filters.pstnProvider,
+        maxLiveLookups: filters.maxLivePstnLookups,
+      },
+    );
+    const updates: Array<{ id: string; operator: string; gar: string | null }> = [];
+    for (const item of unresolved) {
+      const info = carrierMap.get(item.recipientNumber);
+      if (info?.found && info.operator) {
+        item.recipientOperator = info.operator;
+        item.recipientGar = info.garTerritory;
+        updates.push({ id: item.id, operator: info.operator, gar: info.garTerritory });
+      }
+    }
+    await backfillOutgoingCarriers(db, updates);
+  }
+
   return {
-    items: rows.map((r) => toClientOutgoingDto(r.msg, r.campaignName)),
+    items,
     total: countRes?.count ?? 0,
     page,
     limit,
@@ -1394,6 +1474,7 @@ export async function queryClientIncoming(
     search?: string;
     page?: number;
     limit?: number;
+    pstnProvider?: PstnLookupProvider;
   },
 ): Promise<PaginatedResponse<ClientIncomingMessageDto>> {
   const page = Math.max(1, filters.page ?? 1);
@@ -1446,15 +1527,26 @@ export async function queryClientIncoming(
     .limit(limit)
     .offset(offset);
 
+  const receiverCarriers = await lookupPhoneCarriersBatch(
+    db,
+    rows.map((r) => r.receiverNumber),
+    { provider: filters.pstnProvider },
+  );
+
   return {
-    items: rows.map((r) => ({
-      id: r.id,
-      senderNumber: r.senderNumber,
-      receiverNumber: r.receiverNumber,
-      text: r.text,
-      pdu: r.pdu,
-      receivedAt: r.receivedAt.toISOString(),
-    })),
+    items: rows.map((r) => {
+      const info = receiverCarriers.get(r.receiverNumber);
+      return {
+        id: r.id,
+        senderNumber: r.senderNumber,
+        receiverNumber: r.receiverNumber,
+        receiverOperator: info?.found ? info.operator : null,
+        receiverGar: info?.found ? info.garTerritory : null,
+        text: r.text,
+        pdu: r.pdu,
+        receivedAt: r.receivedAt.toISOString(),
+      };
+    }),
     total: countRes?.count ?? 0,
     page,
     limit,
@@ -1564,6 +1656,7 @@ export async function queryAdminSmsTasks(
     search?: string;
     page?: number;
     limit?: number;
+    pstnProvider?: PstnLookupProvider;
   } = {},
 ): Promise<PaginatedResponse<AdminSmsTaskDto>> {
   const page = Math.max(1, filters.page ?? 1);
@@ -1634,6 +1727,8 @@ export async function queryAdminSmsTasks(
         cp.name AS campaign_name,
         om.sender_number,
         om.recipient_number,
+        om.recipient_operator,
+        om.recipient_gar,
         om.text,
         COALESCE(om.actual_pdu, om.estimated_pdu) AS pdu,
         om.status::text AS status,
@@ -1680,6 +1775,8 @@ export async function queryAdminSmsTasks(
         NULL::varchar AS campaign_name,
         im.sender_number,
         im.receiver_number AS recipient_number,
+        NULL::text AS recipient_operator,
+        NULL::text AS recipient_gar,
         im.text,
         im.pdu,
         'received'::text AS status,
@@ -1741,6 +1838,8 @@ export async function queryAdminSmsTasks(
       campaign_name: string | null;
       sender_number: string;
       recipient_number: string;
+      recipient_operator: string | null;
+      recipient_gar: string | null;
       text: string;
       pdu: number | string;
       status: AdminSmsTaskDto['status'];
@@ -1762,6 +1861,8 @@ export async function queryAdminSmsTasks(
     campaignName: r.campaign_name ?? null,
     senderNumber: r.sender_number,
     recipientNumber: r.recipient_number,
+    recipientOperator: r.recipient_operator ?? null,
+    recipientGar: r.recipient_gar ?? null,
     text: r.text,
     pdu: Number(r.pdu),
     status: r.status,
@@ -1778,6 +1879,29 @@ export async function queryAdminSmsTasks(
         : new Date(r.created_at).toISOString(),
   }));
 
+  const unresolved = items.filter((item) => !item.recipientOperator);
+  if (unresolved.length > 0) {
+    const carrierMap = await lookupPhoneCarriersBatch(
+      db,
+      unresolved.map((u) => u.recipientNumber),
+      { provider: filters.pstnProvider },
+    );
+    const outgoingUpdates: Array<{ id: string; operator: string; gar: string | null }> = [];
+    for (const item of unresolved) {
+      const norm = normalizePhone(item.recipientNumber);
+      const key = norm.valid && norm.normalized ? norm.normalized : item.recipientNumber;
+      const info = carrierMap.get(key);
+      if (info?.found && info.operator) {
+        item.recipientOperator = info.operator;
+        item.recipientGar = info.garTerritory;
+        if (item.kind === 'outgoing') {
+          outgoingUpdates.push({ id: item.id, operator: info.operator, gar: info.garTerritory });
+        }
+      }
+    }
+    await backfillOutgoingCarriers(db, outgoingUpdates);
+  }
+
   return {
     items,
     total,
@@ -1790,6 +1914,7 @@ export async function getAdminSmsTaskDetail(
   db: Database,
   kind: AdminSmsTaskKind,
   id: string,
+  options: { pstnProvider?: PstnLookupProvider } = {},
 ): Promise<AdminSmsTaskDetailDto> {
   if (kind === 'outgoing') {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
@@ -1910,6 +2035,21 @@ export async function getAdminSmsTaskDetail(
       queueJobs = [];
     }
 
+    let recipientOperator = msg.recipientOperator ?? null;
+    let recipientGar = msg.recipientGar ?? null;
+    if (msg.direction === 'ru' && !recipientOperator) {
+      const carrier = await lookupPhoneCarrier(db, msg.recipientNumber, {
+        provider: options.pstnProvider,
+      });
+      if (carrier.found && carrier.operator) {
+        recipientOperator = carrier.operator;
+        recipientGar = carrier.garTerritory;
+        await backfillOutgoingCarriers(db, [
+          { id: msg.id, operator: carrier.operator, gar: carrier.garTerritory },
+        ]);
+      }
+    }
+
     return {
       kind: 'outgoing',
       id: msg.id,
@@ -1920,6 +2060,8 @@ export async function getAdminSmsTaskDetail(
       campaignName: row.campaignName ?? null,
       senderNumber: msg.senderNumber,
       recipientNumber: msg.recipientNumber,
+      recipientOperator,
+      recipientGar,
       text: msg.text,
       direction: msg.direction,
       estimatedPdu: msg.estimatedPdu,
@@ -2038,6 +2180,10 @@ export async function getAdminSmsTaskDetail(
     .orderBy(desc(providerWebhookLogs.receivedAt))
     .limit(50);
 
+  const receiverCarrier = await lookupPhoneCarrier(db, msg.receiverNumber, {
+    provider: options.pstnProvider,
+  });
+
   return {
     kind: 'incoming',
     id: String(msg.id),
@@ -2048,6 +2194,8 @@ export async function getAdminSmsTaskDetail(
     campaignName: null,
     senderNumber: msg.senderNumber,
     recipientNumber: msg.receiverNumber,
+    recipientOperator: receiverCarrier.found ? receiverCarrier.operator : null,
+    recipientGar: receiverCarrier.found ? receiverCarrier.garTerritory : null,
     text: msg.text,
     direction: null,
     estimatedPdu: null,

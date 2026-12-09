@@ -91,12 +91,22 @@ export interface ClientBalanceResponse {
   availableKopeks: number;
 }
 
+export interface PhoneCarrierInfoDto {
+  phone: string;
+  direction: PhoneDirection | null;
+  operator: string | null;
+  garTerritory: string | null;
+  found: boolean;
+}
+
 export interface ClientOutgoingMessageDto {
   id: string;
   campaignId: number | null;
   campaignName: string | null;
   senderNumber: string;
   recipientNumber: string;
+  recipientOperator: string | null;
+  recipientGar: string | null;
   text: string;
   direction: PhoneDirection;
   estimatedPdu: number;
@@ -167,6 +177,8 @@ export interface ClientIncomingMessageDto {
   id: number;
   senderNumber: string;
   receiverNumber: string;
+  receiverOperator: string | null;
+  receiverGar: string | null;
   text: string;
   pdu: number;
   receivedAt: string;
@@ -431,6 +443,8 @@ export interface AdminSmsTaskDto {
   campaignName: string | null;
   senderNumber: string;
   recipientNumber: string;
+  recipientOperator: string | null;
+  recipientGar: string | null;
   text: string;
   pdu: number;
   status: OutgoingMessageStatus | 'received';
@@ -478,6 +492,8 @@ export interface AdminSmsTaskDetailDto {
   campaignName: string | null;
   senderNumber: string;
   recipientNumber: string;
+  recipientOperator: string | null;
+  recipientGar: string | null;
   text: string;
   direction: PhoneDirection | null;
   estimatedPdu: number | null;

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getInsecureProductionConfigWarnings, loadConfig } from '../src/config.js';
+import { LivePstnClient, PstnApiError } from '../src/integrations/pstn/pstn-client.js';
 import { LiveRunexisClient, RunexisApiError } from '../src/integrations/runexis/live-client.js';
 import {
   DOCUMENTED_DLR_KEYS,
@@ -21,9 +22,11 @@ import { SlidingWindowRateLimiter } from '../src/lib/rate-limit.js';
 import {
   escapeCsvField,
   exportOutgoingDetailsCsv,
+  exportOutgoingDetailsXlsx,
   formatDateRu,
 } from '../src/services/export.service.js';
 import { canSendSms } from '../src/services/numbers.service.js';
+import { extractRuNational10 } from '../src/services/pstn.service.js';
 import { isTransientSendError } from '../src/services/sms.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -412,5 +415,145 @@ describe('SlidingWindowRateLimiter & Production config warnings', () => {
       COOKIE_SECURE: 'true',
     });
     expect(getInsecureProductionConfigWarnings(safeProd)).toHaveLength(0);
+  });
+});
+
+describe('PSTN client & phone carrier helpers', () => {
+  it('extractRuNational10 parses Russian formats and ignores international/invalid numbers', () => {
+    expect(extractRuNational10('+7 (999) 123-45-67')).toEqual({
+      normalized: '79991234567',
+      phone10: '9991234567',
+      abc: '999',
+      localNum: 1234567,
+    });
+    expect(extractRuNational10('89990000001')).toEqual({
+      normalized: '79990000001',
+      phone10: '9990000001',
+      abc: '999',
+      localNum: 1,
+    });
+    expect(extractRuNational10('+12025550123')).toBeNull();
+    expect(extractRuNational10('abc')).toBeNull();
+  });
+
+  it('LivePstnClient queries /api/ranges when apiKey is empty and parses operator + GAR', async () => {
+    let seenUrl = '';
+    let seenApiKey: string | null = null;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      seenUrl = String(input);
+      seenApiKey = new Headers(init?.headers).get('X-Api-Key');
+      if (seenUrl.includes('9991234567')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                abc: '999',
+                rangeStart: 1230000,
+                rangeEnd: 1239999,
+                operator: 'ООО "Скартел"',
+                garTerritory: 'Пермский край',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const client = new LivePstnClient({
+      baseUrl: 'https://pstn.finenumbers.com/',
+      fetchImpl: fakeFetch,
+    });
+
+    const hit = await client.lookupByNational10('9991234567');
+    expect(seenUrl).toBe(
+      'https://pstn.finenumbers.com/api/ranges?filters.phoneNumber=9991234567&pageSize=1',
+    );
+    expect(seenApiKey).toBeNull();
+    expect(hit).toEqual({
+      abc: '999',
+      rangeStart: 1230000,
+      rangeEnd: 1239999,
+      operator: 'ООО "Скартел"',
+      garTerritory: 'Пермский край',
+    });
+
+    const miss = await client.lookupByNational10('0000000000');
+    expect(miss).toBeNull();
+  });
+
+  it('LivePstnClient queries /api/v1/lookup with X-Api-Key when apiKey is set and handles 404/500', async () => {
+    let seenUrl = '';
+    let seenApiKey: string | null = null;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      seenUrl = String(input);
+      seenApiKey = new Headers(init?.headers).get('X-Api-Key');
+      if (seenUrl.includes('9991234567')) {
+        return new Response(
+          JSON.stringify({
+            found: true,
+            phone: '9991234567',
+            data: {
+              abc: '999',
+              rangeStart: 1230000,
+              rangeEnd: 1239999,
+              operator: 'ООО "Скартел"',
+              garTerritory: 'Пермский край',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (seenUrl.includes('9990000000')) {
+        return new Response(JSON.stringify({ found: false }), { status: 404 });
+      }
+      return new Response('Internal Error', { status: 500 });
+    };
+
+    const client = new LivePstnClient({
+      baseUrl: 'https://pstn.finenumbers.com',
+      apiKey: 'secret-pstn-key',
+      fetchImpl: fakeFetch,
+    });
+
+    const hit = await client.lookupByNational10('9991234567');
+    expect(seenUrl).toBe('https://pstn.finenumbers.com/api/v1/lookup?phone=9991234567');
+    expect(seenApiKey).toBe('secret-pstn-key');
+    expect(hit?.operator).toBe('ООО "Скартел"');
+
+    const miss = await client.lookupByNational10('9990000000');
+    expect(miss).toBeNull();
+
+    await expect(client.lookupByNational10('9995555555')).rejects.toThrow(PstnApiError);
+  });
+
+  it('CSV and XLSX exports include Operator and GAR columns right after Recipient', async () => {
+    const rows = [
+      {
+        createdAt: '2026-06-15T12:00:00.000Z',
+        campaignName: null,
+        senderNumber: '79391125968',
+        recipientNumber: '79991234567',
+        recipientOperator: 'ООО "Скартел"',
+        recipientGar: 'Пермский край',
+        text: 'Привет',
+        pdu: 1,
+        status: 'delivered',
+        billingStatus: 'captured',
+        heldKopeks: 350,
+        chargedKopeks: 350,
+        errorMessage: null,
+      },
+    ];
+    const csv = exportOutgoingDetailsCsv(rows);
+    expect(csv).toContain('Получатель;Оператор связи;Территория ГАР;Текст');
+    expect(csv).toContain('"ООО ""Скартел""";Пермский край');
+
+    const xlsxBuf = await exportOutgoingDetailsXlsx(rows);
+    expect(xlsxBuf.length).toBeGreaterThan(100);
   });
 });

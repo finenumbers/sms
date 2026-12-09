@@ -18,6 +18,7 @@ import {
   incomingMessages,
   outgoingMessages,
   providerWebhookLogs,
+  pstnRangeCache,
   runexisNumbers,
   sessions,
   smsProcedureEvents,
@@ -25,6 +26,10 @@ import {
   tariffs,
 } from '../src/db/schema.js';
 import { seedDatabase } from '../src/db/seed.js';
+import type {
+  PstnLookupProvider,
+  PstnRangeMatch,
+} from '../src/integrations/pstn/pstn-client.js';
 import { ProviderRegistry } from '../src/integrations/runexis/factory.js';
 import { RunexisApiError } from '../src/integrations/runexis/live-client.js';
 import type {
@@ -47,6 +52,7 @@ import {
   setClientNumbers,
   syncNumbersFromProvider,
 } from '../src/services/numbers.service.js';
+import { resetPstnMemoryCacheForTests } from '../src/services/pstn.service.js';
 import {
   cleanupExpiredSessionsAndOldWebhooks,
   clearUploadStore,
@@ -66,6 +72,49 @@ const DATABASE_URL =
  * In-test fake SmsProviderClient used strictly inside integration tests.
  * Never imported or shipped in apps/server/src.
  */
+class FakePstnProvider implements PstnLookupProvider {
+  public calls: string[] = [];
+  public shouldFail = false;
+
+  private readonly ranges: PstnRangeMatch[] = [
+    {
+      abc: '999',
+      rangeStart: 1230000,
+      rangeEnd: 1239999,
+      operator: 'ООО "Скартел"',
+      garTerritory: 'Пермский край',
+    },
+    {
+      abc: '999',
+      rangeStart: 1110000,
+      rangeEnd: 1119999,
+      operator: 'ПАО "МегаФон"',
+      garTerritory: 'Город Москва',
+    },
+    {
+      abc: '939',
+      rangeStart: 1120000,
+      rangeEnd: 1129999,
+      operator: 'ПАО "Ростелеком"',
+      garTerritory: 'Московская область',
+    },
+  ];
+
+  async lookupByNational10(phone10: string): Promise<PstnRangeMatch | null> {
+    this.calls.push(phone10);
+    if (this.shouldFail) {
+      throw new Error('PSTN upstream unavailable');
+    }
+    const abc = phone10.slice(0, 3);
+    const localNum = Number(phone10.slice(3));
+    return (
+      this.ranges.find(
+        (r) => r.abc === abc && localNum >= r.rangeStart && localNum <= r.rangeEnd,
+      ) ?? null
+    );
+  }
+}
+
 class FakeSmsProviderClient implements SmsProviderClient {
   private readonly records = new Map<string, ProviderSmsStatItem>();
   private dlrUrl: string | null = null;
@@ -245,6 +294,7 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
   let pool: Pool;
   let db: Database;
   let fakeProvider: FakeSmsProviderClient;
+  let fakePstn: FakePstnProvider;
   let registry: ProviderRegistry;
   let instance: AppInstance | null = null;
 
@@ -269,6 +319,7 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
   beforeEach(async () => {
     clearUploadStore();
     resetAllLoginRateLimits();
+    resetPstnMemoryCacheForTests();
 
     // Guard: ensure search_path is strictly our isolated test schema before truncating
     const { rows } = await pool.query<{ current_schema: string }>('SELECT current_schema()');
@@ -276,6 +327,7 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
 
     await pool.query(`
       TRUNCATE TABLE
+        pstn_range_cache,
         sms_procedure_events,
         admin_audit_logs,
         provider_webhook_logs,
@@ -296,11 +348,13 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     await seedDatabase(db);
 
     fakeProvider = new FakeSmsProviderClient();
+    fakePstn = new FakePstnProvider();
     registry = new ProviderRegistry({ client: fakeProvider });
     instance = await buildApp({
       db,
       pool,
       registry,
+      pstnProvider: fakePstn,
       enableWorkers: false,
       logger: false,
     });
@@ -2501,5 +2555,243 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     });
     expect(blockedAdmin.statusCode).toBe(429);
     expect(blockedAdmin.headers['retry-after']).toBeDefined();
+  });
+
+  it('17. PSTN operator & GAR lookup: range cache (L1+L2), phone-info API, SMS persistence, backfill, incoming & admin details', async () => {
+    const { client } = await seedTestClientFixture(100000);
+    const clientAuth = await loginAsClient();
+    const adminAuth = await loginAsAdmin();
+
+    // 1. Single lookup API resolves RU phone and caches the whole range [1230000..1239999]
+    const lookup1 = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/phone-info?phone=79991234567',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(lookup1.statusCode).toBe(200);
+    expect(lookup1.json()).toEqual({
+      phone: '79991234567',
+      direction: 'ru',
+      operator: 'ООО "Скартел"',
+      garTerritory: 'Пермский край',
+      found: true,
+    });
+    expect(fakePstn.calls).toEqual(['9991234567']);
+
+    // 2. Different number inside the SAME cached range hits L1 with 0 new PSTN calls
+    const lookup2 = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/phone-info?phone=79991239999',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(lookup2.statusCode).toBe(200);
+    expect(lookup2.json().operator).toBe('ООО "Скартел"');
+    expect(fakePstn.calls).toEqual(['9991234567']);
+
+    // 3. Clear L1 memory cache -> L2 PostgreSQL pstn_range_cache still answers with 0 PSTN calls!
+    resetPstnMemoryCacheForTests();
+    const cachedDbRows = await db.select().from(pstnRangeCache);
+    expect(cachedDbRows).toHaveLength(1);
+
+    const lookup3 = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/phone-info?phone=79991230001',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(lookup3.statusCode).toBe(200);
+    expect(lookup3.json().operator).toBe('ООО "Скартел"');
+    expect(lookup3.json().garTerritory).toBe('Пермский край');
+    expect(fakePstn.calls).toEqual(['9991234567']);
+
+    // 4. Batch phone-info API (used by XLSX 5-row preview): handles RU hit, RU miss (negative cache), and international
+    const batchRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/phone-info/batch',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        phones: ['79991234567', '79991112233', '79998887766', '+12025550123'],
+      },
+    });
+    expect(batchRes.statusCode).toBe(200);
+    const batchItems = batchRes.json().items;
+    expect(batchItems['79991234567'].operator).toBe('ООО "Скартел"');
+    expect(batchItems['79991112233'].operator).toBe('ПАО "МегаФон"');
+    expect(batchItems['79991112233'].garTerritory).toBe('Город Москва');
+    expect(batchItems['79998887766'].found).toBe(false);
+    expect(batchItems['12025550123'].direction).toBe('intl');
+    expect(batchItems['12025550123'].found).toBe(false);
+    // International number was NOT sent to PSTN; miss 9998887766 is now negatively cached
+    const callsAfterBatch = [...fakePstn.calls];
+    expect(callsAfterBatch).toEqual(['9991234567', '9991112233', '9998887766']);
+
+    const missRepeat = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/phone-info?phone=79998887766',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(missRepeat.json().found).toBe(false);
+    expect(fakePstn.calls).toEqual(callsAfterBatch);
+
+    // 5. Sending single SMS persists recipientOperator & recipientGar in DB
+    const sendRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '79991234567',
+        text: 'Проверка оператора',
+      },
+    });
+    expect(sendRes.statusCode).toBe(200);
+    const sentMsg = sendRes.json().message;
+    expect(sentMsg.recipientOperator).toBe('ООО "Скартел"');
+    expect(sentMsg.recipientGar).toBe('Пермский край');
+
+    // 6. Historical outgoing row with NULL operator gets enriched on read and backfilled in DB
+    const [legacyRow] = await db
+      .insert(outgoingMessages)
+      .values({
+        clientId: client.id,
+        senderNumber: '79391125968',
+        recipientNumber: '79991112233',
+        recipientOperator: null,
+        recipientGar: null,
+        text: 'Историческое SMS',
+        direction: 'ru',
+        estimatedPdu: 1,
+        actualPdu: 1,
+        pricePerPduKopeks: 350,
+        heldKopeks: 350,
+        chargedKopeks: 350,
+        status: 'delivered',
+        billingStatus: 'captured',
+        expiresAt: new Date(Date.now() + 86400_000),
+      })
+      .returning();
+
+    const outRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/outgoing',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(outRes.statusCode).toBe(200);
+    const foundLegacy = outRes.json().items.find((i: { id: string }) => i.id === legacyRow.id);
+    expect(foundLegacy.recipientOperator).toBe('ПАО "МегаФон"');
+    expect(foundLegacy.recipientGar).toBe('Город Москва');
+
+    const [backfilledInDb] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, legacyRow.id));
+    expect(backfilledInDb.recipientOperator).toBe('ПАО "МегаФон"');
+    expect(backfilledInDb.recipientGar).toBe('Город Москва');
+
+    // 7. Incoming SMS enriches receiverNumber ("На номер") in both client incoming and admin details
+    await db.insert(incomingMessages).values({
+      clientId: client.id,
+      providerMessageId: 'in-pstn-1',
+      senderNumber: '79991112233',
+      receiverNumber: '79391125968',
+      text: 'Входящее для проверки ГАР',
+      pdu: 1,
+    });
+
+    const incRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/incoming',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(incRes.statusCode).toBe(200);
+    expect(incRes.json().items[0].receiverOperator).toBe('ПАО "Ростелеком"');
+    expect(incRes.json().items[0].receiverGar).toBe('Московская область');
+
+    const adminDetRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/details',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(adminDetRes.statusCode).toBe(200);
+    const adminItems = adminDetRes.json().items;
+    const adminOut = adminItems.find((t: { id: string }) => t.id === sentMsg.id);
+    const adminIn = adminItems.find((t: { kind: string }) => t.kind === 'incoming');
+    expect(adminOut.recipientOperator).toBe('ООО "Скартел"');
+    expect(adminOut.recipientGar).toBe('Пермский край');
+    expect(adminIn.recipientOperator).toBe('ПАО "Ростелеком"');
+    expect(adminIn.recipientGar).toBe('Московская область');
+
+    const adminOutDetail = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/outgoing/${sentMsg.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(adminOutDetail.statusCode).toBe(200);
+    expect(adminOutDetail.json().recipientOperator).toBe('ООО "Скартел"');
+    expect(adminOutDetail.json().recipientGar).toBe('Пермский край');
+
+    // 8. Export CSV includes Operator & GAR columns
+    const csvRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/details/export?format=csv',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(csvRes.statusCode).toBe(200);
+    expect(csvRes.body).toContain('Получатель;Оператор связи;Территория ГАР;Текст');
+    expect(csvRes.body).toContain('"ООО ""Скартел""";Пермский край');
+  });
+
+  it('18. PSTN outage degrades gracefully without blocking SMS sending or poisoning negative cache', async () => {
+    await seedTestClientFixture(100000);
+    const clientAuth = await loginAsClient();
+
+    fakePstn.shouldFail = true;
+
+    const failedLookup = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/phone-info?phone=79991234567',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(failedLookup.statusCode).toBe(200);
+    expect(failedLookup.json()).toEqual({
+      phone: '79991234567',
+      direction: 'ru',
+      operator: null,
+      garTerritory: null,
+      found: false,
+    });
+
+    // Sending SMS still succeeds when PSTN is down
+    const sendRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '79991234567',
+        text: 'Отправка при недоступном PSTN',
+      },
+    });
+    expect(sendRes.statusCode).toBe(200);
+    expect(sendRes.json().message.recipientOperator).toBeNull();
+
+    // Once PSTN recovers, transient failure was NOT negatively cached -> lookup succeeds
+    fakePstn.shouldFail = false;
+    const recoveredLookup = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/phone-info?phone=79991234567',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(recoveredLookup.statusCode).toBe(200);
+    expect(recoveredLookup.json().found).toBe(true);
+    expect(recoveredLookup.json().operator).toBe('ООО "Скартел"');
   });
 });

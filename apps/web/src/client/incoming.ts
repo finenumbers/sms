@@ -1,7 +1,7 @@
 import { formatPhoneDisplay, type ClientIncomingMessageDto, type PaginatedResponse } from '@finenumbers/shared';
 import { apiRequest, buildQuery } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
-import { escapeHtml, formatDateTime, openDialog } from '../lib/dom';
+import { escapeHtml, formatDateTime, openDialog, renderCarrierCell } from '../lib/dom';
 import type { ClientAppContext } from './main';
 
 export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): () => void {
@@ -53,11 +53,12 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
               <th>Дата и время</th>
               <th>От кого</th>
               <th>На номер</th>
+              <th>Оператор связи</th>
               <th>Текст сообщения</th>
             </tr>
           </thead>
           <tbody id="incoming-tbody">
-            <tr><td colspan="4" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
+            <tr><td colspan="5" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
           </tbody>
         </table>
       </div>
@@ -120,7 +121,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       const nextSignature = JSON.stringify({
         total: res.total,
         page: res.page,
-        items: res.items.map((m) => [m.id, m.receivedAt]),
+        items: res.items.map((m) => [m.id, m.receivedAt, m.receiverOperator, m.receiverGar]),
       });
 
       if (nextSignature === lastSignature && lastSignature !== '') {
@@ -129,7 +130,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       lastSignature = nextSignature;
 
       if (res.items.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="4" class="fn-empty-state">Входящих SMS за выбранный период нет</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Входящих SMS за выбранный период нет</td></tr>`;
         pagination.hidden = true;
         return;
       }
@@ -141,6 +142,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.receivedAt))}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
+              <td class="fn-col-carrier">${renderCarrierCell(msg.receiverOperator, msg.receiverGar)}</td>
               <td>
                 <span class="fn-text-clickable" data-inc-id="${msg.id}" style="display:inline-block;white-space:pre-wrap;word-break:break-word">${escapeHtml(msg.text)}</span>
               </td>
@@ -163,6 +165,11 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
                   <span><strong>От:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
                   <span><strong>На номер:</strong> ${escapeHtml(formatPhoneDisplay(found.receiverNumber))}</span>
                 </div>
+                ${
+                  found.receiverOperator
+                    ? `<div class="fn-field-hint"><strong>Оператор связи:</strong> ${escapeHtml(found.receiverOperator)}${found.receiverGar ? ` · <strong>ГАР:</strong> ${escapeHtml(found.receiverGar)}` : ''}</div>`
+                    : ''
+                }
                 <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
                 <div class="fn-field-hint">Получено: ${escapeHtml(formatDateTime(found.receivedAt))}</div>
               </div>
@@ -178,7 +185,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       nextBtn.disabled = res.page >= totalPages;
     } catch (err) {
       if (!isBackground && lastSignature === '') {
-        tbody.innerHTML = `<tr><td colspan="4" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;

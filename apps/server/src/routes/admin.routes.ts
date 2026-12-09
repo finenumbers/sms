@@ -23,6 +23,7 @@ import {
   providerWebhookLogs,
   tariffs,
 } from '../db/schema.js';
+import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import type { ProviderRegistry } from '../integrations/runexis/factory.js';
 import { hashPassword, hashToken } from '../lib/crypto.js';
 import { badRequest, conflict, notFound, unauthorized } from '../lib/errors.js';
@@ -221,6 +222,7 @@ export function registerAdminRoutes(
   db: Database,
   registry: ProviderRegistry,
   workers: WorkerRuntime,
+  pstnProvider?: PstnLookupProvider,
 ): void {
   app.register(async (adminScope) => {
     adminScope.addHook('preHandler', async (request: FastifyRequest) => {
@@ -779,6 +781,7 @@ export function registerAdminRoutes(
         search: q.search,
         page: parsePositiveInt(q.page, 1),
         limit: Math.min(200, parsePositiveInt(q.limit, 30)),
+        pstnProvider,
       });
     });
 
@@ -787,7 +790,7 @@ export function registerAdminRoutes(
       if (params.kind !== 'outgoing' && params.kind !== 'incoming') {
         throw badRequest('Некорректный тип задачи (ожидается outgoing или incoming)');
       }
-      return getAdminSmsTaskDetail(db, params.kind, params.id);
+      return getAdminSmsTaskDetail(db, params.kind, params.id, { pstnProvider });
     });
 
     // ---- Dynamic Settings & Diagnostics ----

@@ -30,6 +30,7 @@ export interface ApiRequestOptions {
   body?: unknown;
   redirectOn401?: boolean;
   headers?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export async function apiRequest<T>(url: string, options: ApiRequestOptions = {}): Promise<T> {
@@ -59,6 +60,7 @@ export async function apiRequest<T>(url: string, options: ApiRequestOptions = {}
     body,
     credentials: 'same-origin',
     cache: method === 'GET' ? 'no-store' : 'default',
+    signal: options.signal,
   });
 
   if (response.status === 401 && options.redirectOn401 !== false) {

@@ -1,6 +1,7 @@
 import {
   formatKopeks,
   formatPhoneDisplay,
+  normalizePhone,
   type AdminClientDto,
   type AdminSmsTaskDetailDto,
   type AdminSmsTaskDto,
@@ -13,6 +14,7 @@ import {
   formatDateTime,
   openDialog,
   renderBillingBadge,
+  renderCarrierCell,
   renderStatusBadge,
   showToast,
   txTypeLabel,
@@ -86,6 +88,12 @@ function renderTaskDetailHtml(detail: AdminSmsTaskDetailDto): string {
     [
       'Получатель',
       `<span class="tabular">${escapeHtml(formatPhoneDisplay(detail.recipientNumber))}</span> <span class="fn-field-hint">(${escapeHtml(detail.recipientNumber)})</span>`,
+    ],
+    [
+      'Оператор связи',
+      renderCarrierCell(detail.recipientOperator, detail.recipientGar, {
+        direction: detail.direction,
+      }),
     ],
     ['Статус', renderStatusBadge(detail.status)],
     [
@@ -433,6 +441,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
               <th>Клиент / Рассылка</th>
               <th>Отправитель</th>
               <th>Получатель</th>
+              <th>Оператор связи</th>
               <th>Текст</th>
               <th>PDU / Финансы</th>
               <th>Статус</th>
@@ -440,7 +449,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
             </tr>
           </thead>
           <tbody id="adm-det-tbody">
-            <tr><td colspan="9" class="fn-loading-state">Загрузка задач SMS…</td></tr>
+            <tr><td colspan="10" class="fn-loading-state">Загрузка задач SMS…</td></tr>
           </tbody>
         </table>
       </div>
@@ -645,6 +654,8 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
           t.providerErrorRaw,
           t.eventsCount,
           t.hasUndocumentedData,
+          t.recipientOperator,
+          t.recipientGar,
         ]),
       });
 
@@ -654,7 +665,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       lastTableSig = nextSig;
 
       if (res.items.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Задач отправки и получения SMS не найдено</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="10" class="fn-empty-state">Задач отправки и получения SMS не найдено</td></tr>`;
         pagination.hidden = true;
         return;
       }
@@ -687,6 +698,9 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
               </td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(t.senderNumber))}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(t.recipientNumber))}</td>
+              <td class="fn-col-carrier">${renderCarrierCell(t.recipientOperator, t.recipientGar, {
+                direction: t.kind === 'outgoing' ? normalizePhone(t.recipientNumber).direction : null,
+              })}</td>
               <td>
                 <div class="fn-text-preview">${escapeHtml(t.text)}</div>
               </td>
@@ -726,7 +740,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       nextBtn.disabled = res.page >= totalPages;
     } catch (err) {
       if (!isBackground && lastTableSig === '') {
-        tbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Не удалось загрузить детализацию SMS</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="10" class="fn-empty-state">Не удалось загрузить детализацию SMS</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;

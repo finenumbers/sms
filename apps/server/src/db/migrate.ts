@@ -242,6 +242,21 @@ CREATE TABLE IF NOT EXISTS sms_procedure_events (
 CREATE INDEX IF NOT EXISTS idx_sms_proc_events_outgoing ON sms_procedure_events(outgoing_message_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sms_proc_events_incoming ON sms_procedure_events(incoming_message_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sms_proc_events_provider_id ON sms_procedure_events(provider_message_id);
+
+ALTER TABLE outgoing_messages ADD COLUMN IF NOT EXISTS recipient_operator TEXT;
+ALTER TABLE outgoing_messages ADD COLUMN IF NOT EXISTS recipient_gar TEXT;
+
+CREATE TABLE IF NOT EXISTS pstn_range_cache (
+  abc VARCHAR(3) NOT NULL,
+  range_start INTEGER NOT NULL,
+  range_end INTEGER NOT NULL,
+  operator TEXT NOT NULL,
+  gar_territory TEXT NOT NULL DEFAULT '',
+  fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (abc, range_start, range_end)
+);
+CREATE INDEX IF NOT EXISTS idx_pstn_range_cache_lookup
+  ON pstn_range_cache (abc, range_start, range_end);
 `;
 
 export async function runMigrations(pool: Pool = getPool()): Promise<void> {

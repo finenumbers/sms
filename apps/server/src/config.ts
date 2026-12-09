@@ -33,6 +33,14 @@ const envSchema = z.object({
   RUNEXIS_EMAIL: z.string().default(''),
   RUNEXIS_PASSWORD: z.string().default(''),
 
+  PSTN_BASE_URL: z.string().url().default('https://pstn.finenumbers.com'),
+  PSTN_API_KEY: z.string().default(''),
+  PSTN_TIMEOUT_MS: z.coerce.number().int().min(500).max(15000).default(3500),
+  PSTN_ENABLED: z
+    .string()
+    .optional()
+    .transform((v) => v !== 'false' && v !== '0'),
+
   DLR_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(48),
   SEND_RATE_PER_SEC: z.coerce.number().int().min(1).max(100).default(10),
   MAX_XLSX_ROWS: z.coerce.number().int().min(10).max(100000).default(10000),

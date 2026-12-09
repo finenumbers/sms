@@ -3,12 +3,14 @@ import type {
   ClientCampaignDto,
   ClientLedgerTransactionDto,
   PaginatedResponse,
+  PhoneCarrierInfoDto,
 } from '@finenumbers/shared';
 import { desc, eq, sql } from 'drizzle-orm';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Database } from '../db/client.js';
 import { balanceTransactions, campaigns } from '../db/schema.js';
+import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import { badRequest, unauthorized } from '../lib/errors.js';
 import {
   ADMIN_SESSION_COOKIE,
@@ -22,6 +24,7 @@ import {
   exportOutgoingDetailsXlsx,
   generateCampaignTemplateXlsx,
 } from '../services/export.service.js';
+import { lookupPhoneCarrier, lookupPhoneCarriersBatch } from '../services/pstn.service.js';
 import {
   getClientCampaignWithProgress,
   launchCampaign,
@@ -53,6 +56,10 @@ const launchCampaignSchema = z.object({
   templateText: z.string().min(1, 'Введите текст сообщения'),
 });
 
+const batchPhoneInfoSchema = z.object({
+  phones: z.array(z.string().trim().min(1).max(32)).min(1).max(50),
+});
+
 function parsePositiveInt(val: unknown, fallback: number): number {
   const n = Number(val);
   return Number.isInteger(n) && n > 0 ? n : fallback;
@@ -62,6 +69,7 @@ export function registerClientRoutes(
   app: FastifyInstance,
   db: Database,
   workers: WorkerRuntime,
+  pstnProvider?: PstnLookupProvider,
 ): void {
   app.register(async (clientScope) => {
     clientScope.addHook('preHandler', async (request: FastifyRequest) => {
@@ -85,6 +93,33 @@ export function registerClientRoutes(
       };
     });
 
+    clientScope.get('/api/client/phone-info', async (request): Promise<PhoneCarrierInfoDto> => {
+      const q = request.query as Record<string, string | undefined>;
+      const phone = (q.phone ?? '').trim();
+      if (!phone || phone.length > 32) {
+        throw badRequest('Укажите корректный номер телефона');
+      }
+      return lookupPhoneCarrier(db, phone, { provider: pstnProvider });
+    });
+
+    clientScope.post(
+      '/api/client/phone-info/batch',
+      async (request): Promise<{ items: Record<string, PhoneCarrierInfoDto> }> => {
+        const parsed = batchPhoneInfoSchema.safeParse(request.body);
+        if (!parsed.success) {
+          throw badRequest('Передайте от 1 до 50 номеров для определения оператора');
+        }
+        const map = await lookupPhoneCarriersBatch(db, parsed.data.phones, {
+          provider: pstnProvider,
+        });
+        const items: Record<string, PhoneCarrierInfoDto> = {};
+        for (const [key, val] of map.entries()) {
+          items[key] = val;
+        }
+        return { items };
+      },
+    );
+
     clientScope.get('/api/client/outgoing', async (request) => {
       const ctx = request.clientAuth!;
       const q = request.query as Record<string, string | undefined>;
@@ -97,6 +132,7 @@ export function registerClientRoutes(
         campaignId: q.campaignId,
         page: parsePositiveInt(q.page, 1),
         limit: parsePositiveInt(q.limit, 30),
+        pstnProvider,
       });
     });
 
@@ -113,6 +149,7 @@ export function registerClientRoutes(
         recipientNumber: parsed.data.recipientNumber,
         text: parsed.data.text,
         enqueueSend: workers.enqueueSend,
+        pstnProvider,
       });
     });
 
@@ -219,6 +256,7 @@ export function registerClientRoutes(
         search: q.search,
         page: parsePositiveInt(q.page, 1),
         limit: parsePositiveInt(q.limit, 30),
+        pstnProvider,
       });
     });
 
@@ -277,6 +315,8 @@ export function registerClientRoutes(
         page: 1,
         limit: 10000,
         maxLimit: 10000,
+        pstnProvider,
+        maxLivePstnLookups: 30,
       });
 
       const exportRows = data.items.map((item) => ({
@@ -284,6 +324,8 @@ export function registerClientRoutes(
         campaignName: item.campaignName,
         senderNumber: item.senderNumber,
         recipientNumber: item.recipientNumber,
+        recipientOperator: item.recipientOperator,
+        recipientGar: item.recipientGar,
         text: item.text,
         pdu: item.actualPdu ?? item.estimatedPdu,
         status: item.status,

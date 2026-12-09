@@ -13,6 +13,7 @@ import {
   formatDateTime,
   openDialog,
   renderBillingBadge,
+  renderCarrierCell,
   renderStatusBadge,
   txTypeLabel,
 } from '../lib/dom';
@@ -111,6 +112,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
                   <th>Тип / Рассылка</th>
                   <th>Отправитель</th>
                   <th>Получатель</th>
+                  <th>Оператор связи</th>
                   <th>Текст</th>
                   <th>PDU</th>
                   <th>Статус</th>
@@ -118,7 +120,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
                 </tr>
               </thead>
               <tbody id="det-sms-tbody">
-                <tr><td colspan="8" class="fn-loading-state">Загрузка истории SMS…</td></tr>
+                <tr><td colspan="9" class="fn-loading-state">Загрузка истории SMS…</td></tr>
               </tbody>
             </table>
           </div>
@@ -267,6 +269,15 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
             <span><strong>Кому:</strong> ${escapeHtml(formatPhoneDisplay(found.recipientNumber))}</span>
             ${renderStatusBadge(found.status)}
           </div>
+          ${
+            found.recipientOperator || found.direction === 'intl'
+              ? `<div class="fn-field-hint"><strong>Оператор связи:</strong> ${escapeHtml(
+                  found.direction === 'intl'
+                    ? 'Международный'
+                    : found.recipientOperator || '—',
+                )}${found.recipientGar ? ` · <strong>ГАР:</strong> ${escapeHtml(found.recipientGar)}` : ''}</div>`
+              : ''
+          }
           <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
           <div class="fn-field-hint">
             Создано: ${escapeHtml(formatDateTime(found.createdAt))}
@@ -324,6 +335,8 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           m.chargedKopeks,
           m.errorMessage,
           m.deliveredAt,
+          m.recipientOperator,
+          m.recipientGar,
         ]),
       });
 
@@ -334,7 +347,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
       lastSmsSig = nextSig;
 
       if (res.items.length === 0) {
-        smsTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Сообщения не найдены</td></tr>`;
+        smsTbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Сообщения не найдены</td></tr>`;
         smsPagination.hidden = true;
         return;
       }
@@ -349,6 +362,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
               <td class="fn-col-campaign">${escapeHtml(typeLabel)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
+              <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
               <td>
                 <div class="fn-text-preview fn-text-clickable" data-det-msg="${escapeHtml(msg.id)}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
               </td>
@@ -387,7 +401,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
       }
     } catch (err) {
       if (!isBackground && lastSmsSig === '') {
-        smsTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Ошибка загрузки истории SMS</td></tr>`;
+        smsTbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Ошибка загрузки истории SMS</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;

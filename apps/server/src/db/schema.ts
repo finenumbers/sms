@@ -8,6 +8,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   serial,
   text,
   timestamp,
@@ -190,6 +191,8 @@ export const outgoingMessages = pgTable(
     campaignId: integer('campaign_id').references(() => campaigns.id, { onDelete: 'set null' }),
     senderNumber: varchar('sender_number', { length: 20 }).notNull(),
     recipientNumber: varchar('recipient_number', { length: 20 }).notNull(),
+    recipientOperator: text('recipient_operator'),
+    recipientGar: text('recipient_gar'),
     text: text('text').notNull(),
     direction: varchar('direction', { length: 16 }).notNull().$type<'ru' | 'intl'>(),
     estimatedPdu: integer('estimated_pdu').notNull(),
@@ -340,6 +343,22 @@ export const smsProcedureEvents = pgTable(
     index('idx_sms_proc_events_outgoing').on(table.outgoingMessageId, table.createdAt),
     index('idx_sms_proc_events_incoming').on(table.incomingMessageId, table.createdAt),
     index('idx_sms_proc_events_provider_id').on(table.providerMessageId),
+  ],
+);
+
+export const pstnRangeCache = pgTable(
+  'pstn_range_cache',
+  {
+    abc: varchar('abc', { length: 3 }).notNull(),
+    rangeStart: integer('range_start').notNull(),
+    rangeEnd: integer('range_end').notNull(),
+    operator: text('operator').notNull(),
+    garTerritory: text('gar_territory').notNull().default(''),
+    fetchedAt: timestamp('fetched_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.abc, table.rangeStart, table.rangeEnd] }),
+    index('idx_pstn_range_cache_lookup').on(table.abc, table.rangeStart, table.rangeEnd),
   ],
 );
 

@@ -7,6 +7,7 @@ import {
   normalizePhone,
   type ClientOutgoingMessageDto,
   type PaginatedResponse,
+  type PhoneCarrierInfoDto,
   type SendSingleSmsResponse,
 } from '@finenumbers/shared';
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
@@ -16,6 +17,7 @@ import {
   formatDateTime,
   openDialog,
   renderBillingBadge,
+  renderCarrierCell,
   renderStatusBadge,
   showToast,
 } from '../lib/dom';
@@ -92,6 +94,11 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
             <span class="fn-calc-cost" id="calc-cost">К резервированию: 0,00 ₽</span>
           </div>
 
+          <div class="fn-calc-strip fn-carrier-strip" id="single-carrier-strip">
+            <span class="fn-calc-item">Оператор связи: <strong id="single-carrier-op">—</strong></span>
+            <span class="fn-calc-item">ГАР: <strong id="single-carrier-gar">—</strong></span>
+          </div>
+
           <div id="single-balance-warning" class="fn-alert" data-variant="danger" hidden></div>
 
           <div class="fn-actions-row">
@@ -125,13 +132,14 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
                 <th>Время</th>
                 <th>Отправитель</th>
                 <th>Получатель</th>
+                <th>Оператор связи</th>
                 <th>Статус</th>
                 <th>PDU / Сумма</th>
                 <th>Текст</th>
               </tr>
             </thead>
             <tbody id="single-recent-tbody">
-              <tr><td colspan="6" class="fn-loading-state">Загрузка…</td></tr>
+              <tr><td colspan="7" class="fn-loading-state">Загрузка…</td></tr>
             </tbody>
           </table>
         </div>
@@ -152,6 +160,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   const calcPdu = container.querySelector<HTMLElement>('#calc-pdu')!;
   const calcRem = container.querySelector<HTMLElement>('#calc-rem')!;
   const calcCost = container.querySelector<HTMLElement>('#calc-cost')!;
+  const carrierOpEl = container.querySelector<HTMLElement>('#single-carrier-op')!;
+  const carrierGarEl = container.querySelector<HTMLElement>('#single-carrier-gar')!;
   const recentTbody = container.querySelector<HTMLElement>('#single-recent-tbody')!;
   const refreshBtn = container.querySelector<HTMLButtonElement>('#single-refresh-btn')!;
 
@@ -164,6 +174,90 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   let lastSignature = '';
   let requestSeq = 0;
   let openDialogMsgId: string | null = null;
+
+  const carrierCache = new Map<string, PhoneCarrierInfoDto>();
+  let carrierTimer: number | null = null;
+  let carrierAbort: AbortController | null = null;
+  let carrierLookupSeq = 0;
+  let lastCarrierLookupPhone = '';
+
+  const setCarrierDisplay = (op: string, gar: string) => {
+    carrierOpEl.textContent = op;
+    carrierGarEl.textContent = gar;
+  };
+
+  const cancelCarrierLookup = () => {
+    if (carrierTimer !== null) {
+      window.clearTimeout(carrierTimer);
+      carrierTimer = null;
+    }
+    if (carrierAbort) {
+      carrierAbort.abort();
+      carrierAbort = null;
+    }
+  };
+
+  const scheduleCarrierLookup = (normalized: string | null, direction: 'ru' | 'intl' | null) => {
+    if (!normalized || !direction) {
+      cancelCarrierLookup();
+      lastCarrierLookupPhone = '';
+      setCarrierDisplay('—', '—');
+      return;
+    }
+
+    if (direction === 'intl') {
+      cancelCarrierLookup();
+      lastCarrierLookupPhone = normalized;
+      setCarrierDisplay('Международный', '—');
+      return;
+    }
+
+    const cached = carrierCache.get(normalized);
+    if (cached) {
+      cancelCarrierLookup();
+      lastCarrierLookupPhone = normalized;
+      setCarrierDisplay(
+        cached.found && cached.operator ? cached.operator : 'Не определён',
+        cached.found && cached.garTerritory ? cached.garTerritory : '—',
+      );
+      return;
+    }
+
+    if (lastCarrierLookupPhone === normalized && (carrierTimer !== null || carrierAbort !== null)) {
+      return;
+    }
+
+    cancelCarrierLookup();
+    lastCarrierLookupPhone = normalized;
+    const seq = ++carrierLookupSeq;
+    setCarrierDisplay('Определение…', '—');
+
+    carrierTimer = window.setTimeout(async () => {
+      carrierTimer = null;
+      const controller = new AbortController();
+      carrierAbort = controller;
+      try {
+        const info = await apiRequest<PhoneCarrierInfoDto>(
+          `/api/client/phone-info${buildQuery({ phone: normalized })}`,
+          { signal: controller.signal },
+        );
+        if (seq !== carrierLookupSeq) return;
+        carrierCache.set(normalized, info);
+        setCarrierDisplay(
+          info.found && info.operator ? info.operator : 'Не определён',
+          info.found && info.garTerritory ? info.garTerritory : '—',
+        );
+      } catch (err) {
+        if (controller.signal.aborted || seq !== carrierLookupSeq) return;
+        console.error(err);
+        setCarrierDisplay('Не определён', '—');
+      } finally {
+        if (carrierAbort === controller) {
+          carrierAbort = null;
+        }
+      }
+    }, 250);
+  };
 
   const dialogEl = document.getElementById('client-dialog') as HTMLDialogElement | null;
   const onDialogClose = () => {
@@ -182,6 +276,15 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
             <span><strong>Кому:</strong> ${escapeHtml(formatPhoneDisplay(found.recipientNumber))}</span>
             ${renderStatusBadge(found.status)}
           </div>
+          ${
+            found.recipientOperator || found.direction === 'intl'
+              ? `<div class="fn-field-hint"><strong>Оператор связи:</strong> ${escapeHtml(
+                  found.direction === 'intl'
+                    ? 'Международный'
+                    : found.recipientOperator || '—',
+                )}${found.recipientGar ? ` · <strong>ГАР:</strong> ${escapeHtml(found.recipientGar)}` : ''}</div>`
+              : ''
+          }
           <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
           <div class="fn-field-hint">
             Создано: ${escapeHtml(formatDateTime(found.createdAt))}
@@ -211,6 +314,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     // Validate recipient phone
     let direction: 'ru' | 'intl' = 'ru';
     let phoneError: string | null = null;
+    let validNormalized: string | null = null;
+    let validDirection: 'ru' | 'intl' | null = null;
     if (recipientRaw.length > 0) {
       const norm = normalizePhone(recipientRaw);
       if (!norm.valid || !norm.normalized || !norm.direction) {
@@ -219,6 +324,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
         recipientHint.style.color = 'var(--fn-danger)';
       } else {
         direction = norm.direction;
+        validNormalized = norm.normalized;
+        validDirection = norm.direction;
         recipientHint.textContent =
           norm.direction === 'ru'
             ? `Нормализовано: ${formatPhoneDisplay(norm.normalized)} (РФ)`
@@ -228,6 +335,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     } else {
       recipientHint.textContent = '';
     }
+
+    scheduleCarrierLookup(validNormalized, validDirection);
 
     let pricePerPdu = me.client.tariff.priceRuKopeks;
     let directionBlockedMsg: string | null = null;
@@ -300,6 +409,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
           m.chargedKopeks,
           m.errorMessage,
           m.deliveredAt,
+          m.recipientOperator,
+          m.recipientGar,
         ]),
       );
 
@@ -310,7 +421,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
       lastSignature = nextSignature;
 
       if (res.items.length === 0) {
-        recentTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Исходящих SMS пока нет</td></tr>`;
+        recentTbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Исходящих SMS пока нет</td></tr>`;
         return;
       }
 
@@ -327,6 +438,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(msg.createdAt))}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
+              <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
               <td>${renderStatusBadge(msg.status)}${errHint}</td>
               <td class="tabular">
                 <div>${pdu} PDU</div>
@@ -361,7 +473,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
       }
     } catch (err) {
       if (!isBackground && lastSignature === '') {
-        recentTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить исходящие SMS</td></tr>`;
+        recentTbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить исходящие SMS</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;
@@ -437,6 +549,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
 
   return () => {
     poller.stop();
+    cancelCarrierLookup();
     dialogEl?.removeEventListener('close', onDialogClose);
     window.removeEventListener('fn:balance-updated', onBalanceEvent);
   };

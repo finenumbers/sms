@@ -116,16 +116,16 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           </div>
 
           <div class="fn-table-wrap">
-            <table class="fn-table">
+            <table class="fn-table fn-table--fit">
               <thead>
                 <tr>
                   <th>Время</th>
                   <th>Отправитель</th>
                   <th>Получатель</th>
                   <th>Оператор связи</th>
-                  <th>Текст</th>
                   <th>PDU / Финансы</th>
                   <th>Статус</th>
+                  <th class="fn-col-text">Текст</th>
                 </tr>
               </thead>
               <tbody id="det-sms-tbody">
@@ -184,16 +184,16 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           </div>
 
           <div class="fn-table-wrap">
-            <table class="fn-table">
+            <table class="fn-table fn-table--fit">
               <thead>
                 <tr>
                   <th>Время</th>
                   <th>Отправитель</th>
                   <th>Оператор связи</th>
                   <th>Получатель</th>
-                  <th>Текст</th>
                   <th>PDU / Финансы</th>
                   <th>Статус</th>
+                  <th class="fn-col-text">Текст</th>
                 </tr>
               </thead>
               <tbody id="det-inc-tbody">
@@ -223,7 +223,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           </div>
 
           <div class="fn-table-wrap">
-            <table class="fn-table fn-table--compact">
+            <table class="fn-table fn-table--compact fn-table--fit">
               <thead>
                 <tr>
                   <th>Время</th>
@@ -231,7 +231,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
                   <th>Сумма</th>
                   <th>Баланс после</th>
                   <th>Резерв после</th>
-                  <th>Комментарий</th>
+                  <th class="fn-col-stretch">Комментарий</th>
                 </tr>
               </thead>
               <tbody id="det-ledger-tbody">
@@ -510,24 +510,22 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
             msg.heldKopeks,
             msg.chargedKopeks,
           );
-          const errHint =
-            msg.status === 'failed' && msg.errorMessage
-              ? `<div class="fn-field-hint" style="color:var(--fn-danger)">${escapeHtml(msg.errorMessage)}</div>`
-              : '';
           return `
             <tr>
               <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.recipientNumber, 'outgoing')}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
-              <td>
-                <div class="fn-text-preview fn-text-clickable" data-det-msg="${escapeHtml(msg.id)}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
-              </td>
               <td class="tabular fn-col-finance">
                 <div>${pdu} PDU</div>
                 <div>${billingHtml}</div>
               </td>
-              <td>${renderStatusBadge(msg.status)}${errHint}</td>
+              <td>${renderStatusBadge(msg.status)}</td>
+              <td class="fn-col-text">
+                <div class="fn-text-cell">
+                  <div class="fn-text-preview fn-text-clickable" data-det-msg="${escapeHtml(msg.id)}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
+                </div>
+              </td>
             </tr>
           `;
         })
@@ -604,14 +602,16 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
                 direction: normalizePhone(msg.senderNumber).direction,
               })}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
-              <td>
-                <div class="fn-text-preview fn-text-clickable" data-det-inc-id="${msg.id}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
-              </td>
               <td class="tabular fn-col-finance">
                 <div>${msg.pdu} PDU</div>
                 <div class="fn-money-muted">0,00 ₽</div>
               </td>
               <td>${renderStatusBadge('received')}</td>
+              <td class="fn-col-text">
+                <div class="fn-text-cell">
+                  <div class="fn-text-preview fn-text-clickable" data-det-inc-id="${msg.id}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
+                </div>
+              </td>
             </tr>
           `,
         )
@@ -684,7 +684,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
               <td class="${amountClass}" style="white-space:nowrap">${escapeHtml(formatSignedKopeks(tx.amountKopeks))}</td>
               <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>
               <td class="tabular">${escapeHtml(formatKopeks(tx.heldAfterKopeks))}</td>
-              <td>${escapeHtml(tx.comment || '—')}</td>
+              <td class="fn-col-stretch">${escapeHtml(tx.comment || '—')}</td>
             </tr>
           `;
         })

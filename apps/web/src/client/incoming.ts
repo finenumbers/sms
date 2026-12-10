@@ -60,16 +60,16 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       </div>
 
       <div class="fn-table-wrap">
-        <table class="fn-table">
+        <table class="fn-table fn-table--fit">
           <thead>
             <tr>
               <th>Время</th>
               <th>Отправитель</th>
               <th>Оператор связи</th>
               <th>Получатель</th>
-              <th>Текст</th>
               <th>PDU / Финансы</th>
               <th>Статус</th>
+              <th class="fn-col-text">Текст</th>
             </tr>
           </thead>
           <tbody id="incoming-tbody">
@@ -160,14 +160,16 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
                 direction: normalizePhone(msg.senderNumber).direction,
               })}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
-              <td>
-                <div class="fn-text-preview fn-text-clickable" data-inc-id="${msg.id}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
-              </td>
               <td class="tabular fn-col-finance">
                 <div>${msg.pdu} PDU</div>
                 <div class="fn-money-muted">0,00 ₽</div>
               </td>
               <td>${renderStatusBadge('received')}</td>
+              <td class="fn-col-text">
+                <div class="fn-text-cell">
+                  <div class="fn-text-preview fn-text-clickable" data-inc-id="${msg.id}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
+                </div>
+              </td>
             </tr>
           `,
         )

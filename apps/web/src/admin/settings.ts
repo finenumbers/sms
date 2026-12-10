@@ -168,10 +168,10 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
         <div>
           <h3 class="fn-card-title" style="margin-bottom:8px">Очередь фоновых задач (pg-boss)</h3>
           <div class="fn-table-wrap">
-            <table class="fn-table">
+            <table class="fn-table fn-table--fit">
               <thead>
                 <tr>
-                  <th>Очередь</th>
+                  <th class="fn-col-stretch">Очередь</th>
                   <th>Ожидают</th>
                   <th>Активных</th>
                   <th>Завершено</th>
@@ -191,14 +191,14 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
             <button type="button" class="outline fn-btn-sm" id="webhook-logs-refresh">Обновить логи</button>
           </div>
           <div class="fn-table-wrap">
-            <table class="fn-table">
+            <table class="fn-table fn-table--fit">
               <thead>
                 <tr>
                   <th>Время</th>
                   <th>Тип</th>
                   <th>Метод</th>
                   <th>Разбор</th>
-                  <th>Payload</th>
+                  <th class="fn-col-stretch">Payload</th>
                 </tr>
               </thead>
               <tbody id="webhook-logs-tbody">
@@ -305,7 +305,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
         .map(
           (q) => `
             <tr>
-              <td><code>${escapeHtml(q.name)}</code></td>
+              <td class="fn-col-stretch"><code>${escapeHtml(q.name)}</code></td>
               <td class="tabular">${q.created}</td>
               <td class="tabular">${q.active}</td>
               <td class="tabular">${q.completed}</td>
@@ -354,7 +354,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
                     : `<span class="fn-status" data-variant="danger">Ошибка</span>`
                 }
               </td>
-              <td>
+              <td class="fn-col-stretch">
                 <button type="button" class="outline fn-btn-sm" data-view-hook="${log.id}">Просмотр JSON</button>
               </td>
             </tr>

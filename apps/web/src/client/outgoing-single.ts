@@ -124,16 +124,16 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
         </div>
 
         <div class="fn-table-wrap">
-          <table class="fn-table">
+          <table class="fn-table fn-table--fit">
             <thead>
               <tr>
                 <th>Время</th>
                 <th>Отправитель</th>
                 <th>Получатель</th>
                 <th>Оператор связи</th>
-                <th>Текст</th>
                 <th>PDU / Финансы</th>
                 <th>Статус</th>
+                <th class="fn-col-text">Текст</th>
               </tr>
             </thead>
             <tbody id="single-recent-tbody">
@@ -420,24 +420,22 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
         .map((msg) => {
           const pdu = msg.actualPdu ?? msg.estimatedPdu;
           const billingHtml = renderBillingBadge(msg.billingStatus, msg.heldKopeks, msg.chargedKopeks);
-          const errHint =
-            msg.status === 'failed' && msg.errorMessage
-              ? `<div class="fn-field-hint" style="color:var(--fn-danger)">${escapeHtml(msg.errorMessage)}</div>`
-              : '';
           return `
             <tr>
               <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.recipientNumber, 'outgoing')}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
-              <td>
-                <div class="fn-text-preview fn-text-clickable" data-msg-id="${escapeHtml(msg.id)}" title="Нажмите для полного текста">${escapeHtml(msg.text)}</div>
-              </td>
               <td class="tabular fn-col-finance">
                 <div>${pdu} PDU</div>
                 <div>${billingHtml}</div>
               </td>
-              <td>${renderStatusBadge(msg.status)}${errHint}</td>
+              <td>${renderStatusBadge(msg.status)}</td>
+              <td class="fn-col-text">
+                <div class="fn-text-cell">
+                  <div class="fn-text-preview fn-text-clickable" data-msg-id="${escapeHtml(msg.id)}" title="Нажмите для полного текста">${escapeHtml(msg.text)}</div>
+                </div>
+              </td>
             </tr>
           `;
         })

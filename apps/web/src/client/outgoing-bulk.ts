@@ -293,15 +293,15 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
               <span class="fn-field-hint tabular" id="bulk-preview-counter"></span>
             </div>
             <div class="fn-table-wrap fn-preview-table-wrap" id="bulk-preview-table-wrap">
-              <table class="fn-table">
+              <table class="fn-table fn-table--fit">
                 <thead>
                   <tr>
                     <th>Номер</th>
                     <th>Получатель</th>
                     <th>Оператор связи</th>
-                    <th>Итоговый текст SMS</th>
                     <th>Кодировка / PDU</th>
                     <th>Стоимость</th>
+                    <th class="fn-col-text">Итоговый текст SMS</th>
                   </tr>
                 </thead>
                 <tbody id="bulk-preview-tbody"></tbody>
@@ -346,11 +346,11 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
           <button type="button" class="outline fn-btn-sm" id="bulk-campaigns-refresh">Обновить</button>
         </div>
         <div class="fn-table-wrap">
-          <table class="fn-table">
+          <table class="fn-table fn-table--fit">
             <thead>
               <tr>
                 <th>Дата</th>
-                <th>Название</th>
+                <th class="fn-col-stretch">Название</th>
                 <th>Отправитель</th>
                 <th>Статус</th>
                 <th>Получатели</th>
@@ -447,9 +447,9 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
             <td class="tabular">${row.seqNum}</td>
             <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(row.phone))}</td>
             <td class="fn-col-carrier" data-preview-carrier-phone="${escapeHtml(row.phone)}">${carrierHtml}</td>
-            <td style="white-space:pre-wrap;word-break:break-word">${textHtml}</td>
             <td class="tabular">${pduHtml}</td>
             <td class="tabular" style="font-weight:600">${costHtml}</td>
+            <td class="fn-col-text fn-col-text--wrap">${textHtml}</td>
           </tr>
         `;
       })
@@ -1024,7 +1024,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
           return `
             <tr>
               <td class="tabular">${renderDateTimeCell(c.createdAt)}</td>
-              <td>
+              <td class="fn-col-stretch">
                 <div style="font-weight:500">${escapeHtml(c.name)}</div>
                 <div class="fn-field-hint">${escapeHtml(c.sourceFilename)}</div>
               </td>

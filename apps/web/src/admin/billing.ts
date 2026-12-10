@@ -95,7 +95,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
       </div>
 
       <div class="fn-table-wrap">
-        <table class="fn-table">
+        <table class="fn-table fn-table--fit">
           <thead>
             <tr>
               <th>Время</th>
@@ -104,7 +104,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
               <th>Сумма</th>
               <th>Баланс после</th>
               <th>Резерв после</th>
-              <th>Комментарий / Админ</th>
+              <th class="fn-col-stretch">Комментарий / Админ</th>
             </tr>
           </thead>
           <tbody id="admin-ledger-tbody">
@@ -225,7 +225,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
               <td class="${cls}" style="white-space:nowrap">${escapeHtml(formatSignedKopeks(tx.amountKopeks))}</td>
               <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>
               <td class="tabular">${escapeHtml(formatKopeks(tx.heldAfterKopeks))}</td>
-              <td>
+              <td class="fn-col-stretch">
                 <div>${escapeHtml(tx.comment || '—')}</div>
                 ${
                   tx.createdByAdminName

@@ -38,12 +38,12 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
 
     <article class="card">
       <div class="fn-table-wrap">
-        <table class="fn-table">
+        <table class="fn-table fn-table--fit">
           <thead>
             <tr>
               <th>Компания / Пользователь</th>
               <th>Тариф</th>
-              <th>Назначенные номера</th>
+              <th class="fn-col-stretch">Назначенные номера</th>
               <th>Баланс / Резерв</th>
               <th>Статус</th>
               <th>Действия</th>
@@ -163,7 +163,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
               <div style="font-weight:500">${escapeHtml(c.tariffName)}</div>
               <div class="fn-field-hint tabular">${escapeHtml(formatKopeks(c.priceRuKopeks))}/PDU</div>
             </td>
-            <td>${numPills}</td>
+            <td class="fn-col-stretch">${numPills}</td>
             <td class="tabular">
               <div style="font-weight:600">${escapeHtml(formatKopeks(c.balanceKopeks))}</div>
               <div class="fn-field-hint">Доступно: ${escapeHtml(formatKopeks(c.availableKopeks))}</div>

@@ -951,8 +951,68 @@ table.fn-table--compact td {
   padding: 9px 8px;
 }
 
-table.fn-table--compact .fn-text-preview {
-  max-width: clamp(200px, 24vw, 480px);
+table.fn-table.fn-table--fit {
+  width: 100%;
+  table-layout: auto;
+}
+
+table.fn-table.fn-table--fit th:not(.fn-col-text):not(.fn-col-stretch):not([colspan]),
+table.fn-table.fn-table--fit td:not(.fn-col-text):not(.fn-col-stretch):not([colspan]) {
+  width: 1px;
+  white-space: nowrap;
+}
+
+table.fn-table.fn-table--fit th.fn-col-text,
+table.fn-table.fn-table--fit td.fn-col-text {
+  width: 100%;
+  min-width: 240px;
+}
+
+table.fn-table.fn-table--fit.fn-table--compact th.fn-col-text,
+table.fn-table.fn-table--fit.fn-table--compact td.fn-col-text {
+  min-width: 200px;
+}
+
+table.fn-table.fn-table--fit th.fn-col-stretch,
+table.fn-table.fn-table--fit td.fn-col-stretch {
+  width: 100%;
+  min-width: 180px;
+}
+
+table.fn-table.fn-table--fit .fn-col-campaign {
+  max-width: none;
+  word-break: normal;
+}
+
+table.fn-table.fn-table--fit .fn-col-carrier {
+  min-width: 0;
+  max-width: none;
+}
+
+table.fn-table.fn-table--fit .fn-carrier-op,
+table.fn-table.fn-table--fit .fn-carrier-gar {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+
+.fn-text-cell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+}
+
+.fn-text-cell .fn-text-preview {
+  min-width: 0;
+  max-width: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fn-col-text--wrap {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .fn-col-campaign {

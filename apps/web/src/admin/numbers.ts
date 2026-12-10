@@ -38,11 +38,11 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       </div>
 
       <div class="fn-table-wrap">
-        <table class="fn-table">
+        <table class="fn-table fn-table--fit">
           <thead>
             <tr>
               <th>Номер</th>
-              <th>Регион / Город</th>
+              <th class="fn-col-stretch">Регион / Город</th>
               <th>Статус Runexis</th>
               <th>SMS-опции (in / dom / int / mass)</th>
               <th>Назначен клиенту</th>
@@ -130,17 +130,19 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
         (n) => `
           <tr>
             <td class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</td>
-            <td>${escapeHtml([n.regionName, n.cityName].filter(Boolean).join(', ') || '—')}</td>
+            <td class="fn-col-stretch">${escapeHtml([n.regionName, n.cityName].filter(Boolean).join(', ') || '—')}</td>
             <td>
               <span class="fn-status" data-variant="${n.blockStatus === 'active' ? 'success' : 'neutral'}">
                 ${escapeHtml(n.blockStatus || 'active')}
               </span>
             </td>
-            <td style="font-size:12px;display:flex;gap:8px;flex-wrap:wrap">
-              ${flag('in', n.smsIn)}
-              ${flag('dom_out', n.smsDomOut)}
-              ${flag('int_out', n.smsIntOut)}
-              ${flag('in_mass', n.smsInMass)}
+            <td style="font-size:12px">
+              <div style="display:flex;gap:8px;white-space:nowrap">
+                ${flag('in', n.smsIn)}
+                ${flag('dom_out', n.smsDomOut)}
+                ${flag('int_out', n.smsIntOut)}
+                ${flag('in_mass', n.smsInMass)}
+              </div>
             </td>
             <td>
               ${

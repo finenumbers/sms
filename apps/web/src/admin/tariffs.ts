@@ -20,10 +20,10 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
 
     <article class="card">
       <div class="fn-table-wrap">
-        <table class="fn-table">
+        <table class="fn-table fn-table--fit">
           <thead>
             <tr>
-              <th>Название</th>
+              <th class="fn-col-stretch">Название</th>
               <th>Цена РФ (1 PDU)</th>
               <th>Международные</th>
               <th>Статус</th>
@@ -64,7 +64,7 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
       .map(
         (t) => `
           <tr>
-            <td style="font-weight:600">${escapeHtml(t.name)}</td>
+            <td class="fn-col-stretch" style="font-weight:600">${escapeHtml(t.name)}</td>
             <td class="tabular" style="font-weight:600">${escapeHtml(formatKopeks(t.priceRuKopeks))}</td>
             <td class="tabular">
               ${

@@ -320,7 +320,7 @@ function renderTaskDetailHtml(detail: AdminSmsTaskDetailDto): string {
           detail.ledgerTransactions.length > 0
             ? `
               <div class="fn-table-wrap">
-                <table class="fn-table fn-table--compact">
+                <table class="fn-table fn-table--compact fn-table--fit">
                   <thead>
                     <tr>
                       <th>Время</th>
@@ -328,7 +328,7 @@ function renderTaskDetailHtml(detail: AdminSmsTaskDetailDto): string {
                       <th>Сумма</th>
                       <th>Баланс после</th>
                       <th>Резерв после</th>
-                      <th>Комментарий</th>
+                      <th class="fn-col-stretch">Комментарий</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -341,7 +341,7 @@ function renderTaskDetailHtml(detail: AdminSmsTaskDetailDto): string {
                             <td class="tabular" style="white-space:nowrap">${escapeHtml(formatSignedKopeks(tx.amountKopeks))}</td>
                             <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>
                             <td class="tabular">${escapeHtml(formatKopeks(tx.heldAfterKopeks))}</td>
-                            <td>${escapeHtml(tx.comment || '—')}</td>
+                            <td class="fn-col-stretch">${escapeHtml(tx.comment || '—')}</td>
                           </tr>
                         `,
                       )
@@ -466,7 +466,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
           </div>
 
           <div class="fn-table-wrap">
-            <table class="fn-table fn-table--compact">
+            <table class="fn-table fn-table--compact fn-table--fit">
               <thead>
                 <tr>
                   <th>Время</th>
@@ -474,9 +474,9 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                   <th>Отправитель</th>
                   <th>Получатель</th>
                   <th>Оператор связи</th>
-                  <th>Текст</th>
                   <th>PDU / Финансы</th>
                   <th>Статус</th>
+                  <th class="fn-col-text">Текст</th>
                 </tr>
               </thead>
               <tbody id="adm-out-tbody">
@@ -524,7 +524,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
           </div>
 
           <div class="fn-table-wrap">
-            <table class="fn-table fn-table--compact">
+            <table class="fn-table fn-table--compact fn-table--fit">
               <thead>
                 <tr>
                   <th>Время</th>
@@ -532,9 +532,9 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                   <th>Отправитель</th>
                   <th>Оператор связи</th>
                   <th>Получатель</th>
-                  <th>Текст</th>
                   <th>PDU / Финансы</th>
                   <th>Статус</th>
+                  <th class="fn-col-text">Текст</th>
                 </tr>
               </thead>
               <tbody id="adm-in-tbody">
@@ -847,14 +847,16 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
               <td class="fn-col-carrier">${renderCarrierCell(t.recipientOperator, t.recipientGar, {
                 direction: normalizePhone(t.recipientNumber).direction,
               })}</td>
-              <td>
-                <div class="fn-text-preview">${escapeHtml(t.text)}</div>
-              </td>
               <td class="tabular fn-col-finance">${financeHtml}</td>
               <td>
                 ${renderStatusBadge(t.status)}
                 ${extraMark}
                 ${errMark}
+              </td>
+              <td class="fn-col-text">
+                <div class="fn-text-cell">
+                  <div class="fn-text-preview">${escapeHtml(t.text)}</div>
+                </div>
               </td>
             </tr>
           `;
@@ -937,9 +939,6 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                 direction: normalizePhone(t.senderNumber).direction,
               })}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(t.recipientNumber))}</td>
-              <td>
-                <div class="fn-text-preview">${escapeHtml(t.text)}</div>
-              </td>
               <td class="tabular fn-col-finance">
                 <div>${t.pdu} PDU</div>
                 <div class="fn-money-muted">0,00 ₽</div>
@@ -947,6 +946,11 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
               <td>
                 ${renderStatusBadge(t.status)}
                 ${extraMark}
+              </td>
+              <td class="fn-col-text">
+                <div class="fn-text-cell">
+                  <div class="fn-text-preview">${escapeHtml(t.text)}</div>
+                </div>
               </td>
             </tr>
           `;

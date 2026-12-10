@@ -443,6 +443,8 @@ export interface AdminSmsTaskDto {
   campaignId: number | null;
   campaignName: string | null;
   senderNumber: string;
+  senderOperator: string | null;
+  senderGar: string | null;
   recipientNumber: string;
   recipientOperator: string | null;
   recipientGar: string | null;
@@ -492,6 +494,8 @@ export interface AdminSmsTaskDetailDto {
   campaignId: number | null;
   campaignName: string | null;
   senderNumber: string;
+  senderOperator: string | null;
+  senderGar: string | null;
   recipientNumber: string;
   recipientOperator: string | null;
   recipientGar: string | null;

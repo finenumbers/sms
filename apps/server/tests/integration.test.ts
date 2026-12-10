@@ -2778,7 +2778,7 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(backfilledInDb.recipientOperator).toBe('ПАО "МегаФон"');
     expect(backfilledInDb.recipientGar).toBe('Город Москва');
 
-    // 7. Incoming SMS enriches senderNumber ("Отправитель") in client incoming (and keeps admin details working)
+    // 7. Incoming SMS enriches senderNumber ("Отправитель") in both client incoming and admin details
     await db.insert(incomingMessages).values([
       {
         clientId: client.id,
@@ -2822,11 +2822,46 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(adminDetRes.statusCode).toBe(200);
     const adminItems = adminDetRes.json().items;
     const adminOut = adminItems.find((t: { id: string }) => t.id === sentMsg.id);
-    const adminIn = adminItems.find((t: { kind: string }) => t.kind === 'incoming');
+    const adminInPhone = adminItems.find(
+      (t: { kind: string; senderNumber: string }) =>
+        t.kind === 'incoming' && t.senderNumber === '79991112233',
+    );
+    const adminInAlpha = adminItems.find(
+      (t: { kind: string; senderNumber: string }) =>
+        t.kind === 'incoming' && t.senderNumber === 'Sberbank',
+    );
     expect(adminOut.recipientOperator).toBe('ООО "Скартел"');
     expect(adminOut.recipientGar).toBe('Пермский край');
-    expect(adminIn.recipientOperator).toBe('ПАО "Ростелеком"');
-    expect(adminIn.recipientGar).toBe('Московская область');
+    expect(adminOut.senderOperator).toBeNull();
+    expect(adminOut.senderGar).toBeNull();
+    expect(adminInPhone.senderOperator).toBe('ПАО "МегаФон"');
+    expect(adminInPhone.senderGar).toBe('Город Москва');
+    expect(adminInPhone.recipientOperator).toBeNull();
+    expect(adminInPhone.recipientGar).toBeNull();
+    expect(adminInAlpha.senderOperator).toBeNull();
+    expect(adminInAlpha.senderGar).toBeNull();
+    expect(adminInAlpha.recipientOperator).toBeNull();
+    expect(adminInAlpha.recipientGar).toBeNull();
+
+    const adminOutOnlyRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/details?direction=outgoing',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(adminOutOnlyRes.statusCode).toBe(200);
+    expect(
+      adminOutOnlyRes.json().items.every((t: { kind: string }) => t.kind === 'outgoing'),
+    ).toBe(true);
+
+    const adminInOnlyRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/details?direction=incoming',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(adminInOnlyRes.statusCode).toBe(200);
+    expect(
+      adminInOnlyRes.json().items.every((t: { kind: string }) => t.kind === 'incoming'),
+    ).toBe(true);
 
     const adminOutDetail = await instance!.app.inject({
       method: 'GET',
@@ -2836,6 +2871,30 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(adminOutDetail.statusCode).toBe(200);
     expect(adminOutDetail.json().recipientOperator).toBe('ООО "Скартел"');
     expect(adminOutDetail.json().recipientGar).toBe('Пермский край');
+    expect(adminOutDetail.json().senderOperator).toBeNull();
+    expect(adminOutDetail.json().senderGar).toBeNull();
+
+    const adminInPhoneDetail = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/incoming/${adminInPhone.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(adminInPhoneDetail.statusCode).toBe(200);
+    expect(adminInPhoneDetail.json().senderOperator).toBe('ПАО "МегаФон"');
+    expect(adminInPhoneDetail.json().senderGar).toBe('Город Москва');
+    expect(adminInPhoneDetail.json().recipientOperator).toBeNull();
+    expect(adminInPhoneDetail.json().recipientGar).toBeNull();
+
+    const adminInAlphaDetail = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/incoming/${adminInAlpha.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(adminInAlphaDetail.statusCode).toBe(200);
+    expect(adminInAlphaDetail.json().senderOperator).toBeNull();
+    expect(adminInAlphaDetail.json().senderGar).toBeNull();
+    expect(adminInAlphaDetail.json().recipientOperator).toBeNull();
+    expect(adminInAlphaDetail.json().recipientGar).toBeNull();
 
     // 8. Export CSV includes Operator & GAR columns (outgoing & incoming)
     const csvRes = await instance!.app.inject({

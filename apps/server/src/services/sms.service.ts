@@ -1884,6 +1884,8 @@ export async function queryAdminSmsTasks(
     campaignId: r.campaign_id !== null ? Number(r.campaign_id) : null,
     campaignName: r.campaign_name ?? null,
     senderNumber: r.sender_number,
+    senderOperator: null,
+    senderGar: null,
     recipientNumber: r.recipient_number,
     recipientOperator: r.recipient_operator ?? null,
     recipientGar: r.recipient_gar ?? null,
@@ -1903,24 +1905,37 @@ export async function queryAdminSmsTasks(
         : new Date(r.created_at).toISOString(),
   }));
 
-  const unresolved = items.filter((item) => !item.recipientOperator);
-  if (unresolved.length > 0) {
-    const carrierMap = await lookupPhoneCarriersBatch(
-      db,
-      unresolved.map((u) => u.recipientNumber),
-      { provider: filters.pstnProvider },
-    );
+  const unresolvedOutgoing = items.filter(
+    (item) => item.kind === 'outgoing' && !item.recipientOperator,
+  );
+  const incomingItems = items.filter((item) => item.kind === 'incoming');
+  const phonesToLookup = [
+    ...unresolvedOutgoing.map((u) => u.recipientNumber),
+    ...incomingItems.map((u) => u.senderNumber),
+  ];
+
+  if (phonesToLookup.length > 0) {
+    const carrierMap = await lookupPhoneCarriersBatch(db, phonesToLookup, {
+      provider: filters.pstnProvider,
+    });
     const outgoingUpdates: Array<{ id: string; operator: string; gar: string | null }> = [];
-    for (const item of unresolved) {
+    for (const item of unresolvedOutgoing) {
       const norm = normalizePhone(item.recipientNumber);
       const key = norm.valid && norm.normalized ? norm.normalized : item.recipientNumber;
       const info = carrierMap.get(key);
       if (info?.found && info.operator) {
         item.recipientOperator = info.operator;
         item.recipientGar = info.garTerritory;
-        if (item.kind === 'outgoing') {
-          outgoingUpdates.push({ id: item.id, operator: info.operator, gar: info.garTerritory });
-        }
+        outgoingUpdates.push({ id: item.id, operator: info.operator, gar: info.garTerritory });
+      }
+    }
+    for (const item of incomingItems) {
+      const norm = normalizePhone(item.senderNumber);
+      const key = norm.valid && norm.normalized ? norm.normalized : item.senderNumber;
+      const info = carrierMap.get(key);
+      if (info?.found) {
+        item.senderOperator = info.operator;
+        item.senderGar = info.garTerritory;
       }
     }
     await backfillOutgoingCarriers(db, outgoingUpdates);
@@ -2084,6 +2099,8 @@ export async function getAdminSmsTaskDetail(
       campaignId: msg.campaignId,
       campaignName: row.campaignName ?? null,
       senderNumber: msg.senderNumber,
+      senderOperator: null,
+      senderGar: null,
       recipientNumber: msg.recipientNumber,
       recipientOperator,
       recipientGar,
@@ -2206,7 +2223,7 @@ export async function getAdminSmsTaskDetail(
     .orderBy(desc(providerWebhookLogs.receivedAt))
     .limit(50);
 
-  const receiverCarrier = await lookupPhoneCarrier(db, msg.receiverNumber, {
+  const senderCarrier = await lookupPhoneCarrier(db, msg.senderNumber, {
     provider: options.pstnProvider,
   });
 
@@ -2219,9 +2236,11 @@ export async function getAdminSmsTaskDetail(
     campaignId: null,
     campaignName: null,
     senderNumber: msg.senderNumber,
+    senderOperator: senderCarrier.found ? senderCarrier.operator : null,
+    senderGar: senderCarrier.found ? senderCarrier.garTerritory : null,
     recipientNumber: msg.receiverNumber,
-    recipientOperator: receiverCarrier.found ? receiverCarrier.operator : null,
-    recipientGar: receiverCarrier.found ? receiverCarrier.garTerritory : null,
+    recipientOperator: null,
+    recipientGar: null,
     text: msg.text,
     direction: null,
     estimatedPdu: null,

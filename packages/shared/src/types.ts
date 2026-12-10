@@ -291,6 +291,8 @@ export interface AdminNumberDto {
   regionCode: string | null;
   regionName: string | null;
   cityName: string | null;
+  operator: string | null;
+  garTerritory: string | null;
   blockStatus: string | null;
   dataStatus: string | null;
   smsIn: boolean;
@@ -429,8 +431,18 @@ export interface QueueStatsDto {
   failed: number;
 }
 
+export interface OutgoingStatusSummaryDto {
+  queued: number;
+  sending: number;
+  sent: number;
+  delivered: number;
+  failed: number;
+  expired: number;
+}
+
 export interface QueueHealthDto {
   queues: QueueStatsDto[];
+  outgoingStatusSummary?: OutgoingStatusSummaryDto;
 }
 
 export type AdminSmsTaskKind = 'outgoing' | 'incoming';

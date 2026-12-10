@@ -599,7 +599,7 @@ export function registerAdminRoutes(
         q.status && ['all', 'free', 'assigned'].includes(q.status)
           ? (q.status as 'all' | 'free' | 'assigned')
           : 'all';
-      return listAdminNumbers(db, { status, search: q.search });
+      return listAdminNumbers(db, { status, search: q.search, pstnProvider });
     });
 
     adminScope.post('/api/admin/numbers/sync', async () => {
@@ -888,7 +888,42 @@ export function registerAdminRoutes(
     });
 
     adminScope.get('/api/admin/settings/queue-health', async () => {
-      return workers.getQueueHealth();
+      const [health, summaryRes] = await Promise.all([
+        workers.getQueueHealth(),
+        db.execute(sql`
+          SELECT
+            COUNT(*) FILTER (WHERE status = 'queued')::int AS queued,
+            COUNT(*) FILTER (WHERE status = 'sending')::int AS sending,
+            COUNT(*) FILTER (WHERE status = 'sent')::int AS sent,
+            COUNT(*) FILTER (WHERE status = 'delivered')::int AS delivered,
+            COUNT(*) FILTER (WHERE status = 'failed')::int AS failed,
+            COUNT(*) FILTER (WHERE status = 'expired')::int AS expired
+          FROM outgoing_messages
+        `),
+      ]);
+
+      const row = summaryRes.rows[0] as
+        | {
+            queued: number | string;
+            sending: number | string;
+            sent: number | string;
+            delivered: number | string;
+            failed: number | string;
+            expired: number | string;
+          }
+        | undefined;
+
+      return {
+        ...health,
+        outgoingStatusSummary: {
+          queued: Number(row?.queued ?? 0),
+          sending: Number(row?.sending ?? 0),
+          sent: Number(row?.sent ?? 0),
+          delivered: Number(row?.delivered ?? 0),
+          failed: Number(row?.failed ?? 0),
+          expired: Number(row?.expired ?? 0),
+        },
+      };
     });
   });
 }

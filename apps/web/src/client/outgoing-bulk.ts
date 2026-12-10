@@ -350,15 +350,21 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
             <thead>
               <tr>
                 <th>Дата</th>
-                <th class="fn-col-stretch">Название</th>
+                <th>Название</th>
                 <th>Отправитель</th>
                 <th>Статус</th>
-                <th>Получатели</th>
                 <th>PDU / Оценка</th>
+                <th>Получатели</th>
+                <th>В очереди</th>
+                <th>Отправлено</th>
+                <th>Доставлено</th>
+                <th>Ошибка</th>
+                <th>Истёк срок</th>
+                <th class="fn-col-stretch">Отчёт</th>
               </tr>
             </thead>
             <tbody id="bulk-campaigns-tbody">
-              <tr><td colspan="6" class="fn-loading-state">Загрузка…</td></tr>
+              <tr><td colspan="12" class="fn-loading-state">Загрузка…</td></tr>
             </tbody>
           </table>
         </div>
@@ -1001,46 +1007,49 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       lastCampaignsSig = nextSig;
 
       if (res.items.length === 0) {
-        campaignsTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Групповых рассылок пока нет</td></tr>`;
+        campaignsTbody.innerHTML = `<tr><td colspan="12" class="fn-empty-state">Групповых рассылок пока нет</td></tr>`;
         return;
       }
 
       campaignsTbody.innerHTML = res.items
         .map((c) => {
-          const delivered = c.deliveredCount ?? 0;
-          const sent = c.sentCount ?? 0;
+          const total = c.validRows;
           const queued = c.queuedCount ?? 0;
-          const failed = (c.failedCount ?? 0) + (c.expiredCount ?? 0);
-          const progressParts: string[] = [];
-          if (delivered > 0) progressParts.push(`дост. ${delivered}`);
-          if (sent > 0) progressParts.push(`отпр. ${sent}`);
-          if (queued > 0) progressParts.push(`очер. ${queued}`);
-          if (failed > 0) progressParts.push(`ош. ${failed}`);
-          const progressHint =
-            progressParts.length > 0
-              ? `<div class="fn-field-hint">${escapeHtml(progressParts.join(' · '))}</div>`
-              : '';
+          const sent = c.sentCount ?? 0;
+          const delivered = c.deliveredCount ?? 0;
+          const failed = c.failedCount ?? 0;
+          const expired = c.expiredCount ?? 0;
+          const completedCount = delivered + failed + expired;
+          const pendingCount = queued + sent;
+          const isFinished =
+            pendingCount === 0 &&
+            (total === 0 || completedCount >= total) &&
+            c.status !== 'processing';
+
+          const reportHtml = isFinished
+            ? `<a href="/api/client/campaigns/${c.id}/report.xlsx" class="fn-report-link" download>Скачать XLSX</a>`
+            : `<span class="fn-report-progress tabular">В процессе отправки, <strong>${completedCount}</strong> из <strong>${total}</strong></span>`;
 
           return `
             <tr>
               <td class="tabular">${renderDateTimeCell(c.createdAt)}</td>
-              <td class="fn-col-stretch">
+              <td>
                 <div style="font-weight:500">${escapeHtml(c.name)}</div>
                 <div class="fn-field-hint">${escapeHtml(c.sourceFilename)}</div>
               </td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(c.senderNumber))}</td>
               <td>${renderStatusBadge(c.status)}</td>
               <td class="tabular">
-                <div>
-                  ${c.validRows} из ${c.totalRows}
-                  ${c.skippedRows > 0 ? `<span class="fn-field-hint">(проп. ${c.skippedRows})</span>` : ''}
-                </div>
-                ${progressHint}
-              </td>
-              <td class="tabular">
                 <div>${c.totalPduEstimated} PDU</div>
                 <div style="font-weight:600">${escapeHtml(formatKopeks(c.estimatedCostKopeks))}</div>
               </td>
+              <td class="tabular" style="font-weight:600">${total}</td>
+              <td class="tabular">${queued}</td>
+              <td class="tabular">${sent}</td>
+              <td class="tabular"${delivered > 0 ? ' style="color:var(--fn-success);font-weight:600"' : ''}>${delivered}</td>
+              <td class="tabular"${failed > 0 ? ' style="color:var(--fn-danger);font-weight:600"' : ''}>${failed}</td>
+              <td class="tabular">${expired}</td>
+              <td class="fn-col-stretch">${reportHtml}</td>
             </tr>
           `;
         })
@@ -1051,7 +1060,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       }
     } catch (err) {
       if (!isBackground && lastCampaignsSig === '') {
-        campaignsTbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить рассылки</td></tr>`;
+        campaignsTbody.innerHTML = `<tr><td colspan="12" class="fn-empty-state">Не удалось загрузить рассылки</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;
@@ -1064,7 +1073,10 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     idleIntervalMs: 15_000,
     watchVisibilityEl: container,
     isHot: () =>
-      activeCampaignId !== null || latestCampaigns.some((c) => c.status === 'processing'),
+      activeCampaignId !== null ||
+      latestCampaigns.some(
+        (c) => c.status === 'processing' || (c.queuedCount ?? 0) + (c.sentCount ?? 0) > 0,
+      ),
   });
 
   launchBtn.addEventListener('click', async () => {

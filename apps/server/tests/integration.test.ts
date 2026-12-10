@@ -3259,4 +3259,208 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(out2HookIds).toEqual([dlr2.id]);
     expect(out2HookIds).not.toContain(dlr1.id);
   });
+
+  it('21. Admin numbers resolve GAR from PSTN API, and campaign XLSX report is gated until all SMS are finalized', async () => {
+    const { client, userEmail, userPassword } = await seedTestClientFixture(50000);
+    const adminAuth = await loginAsAdmin();
+    const clientAuth = await loginAsClient(userEmail, userPassword);
+
+    // 1. Admin numbers list includes operator & garTerritory from PSTN API (79391125968 -> ПАО "Ростелеком", Московская область)
+    const numbersRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/numbers',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(numbersRes.statusCode).toBe(200);
+    const adminNumbers = numbersRes.json() as Array<{
+      phoneNumber: string;
+      operator: string | null;
+      garTerritory: string | null;
+    }>;
+    const targetNum = adminNumbers.find((n) => n.phoneNumber === '79391125968');
+    expect(targetNum).toBeDefined();
+    expect(targetNum?.operator).toBe('ПАО "Ростелеком"');
+    expect(targetNum?.garTerritory).toBe('Московская область');
+
+    // 2. Campaign report is rejected with 409 while any message is still queued/sending/sent
+    const now = new Date();
+    const [camp] = await db
+      .insert(campaigns)
+      .values({
+        clientId: client.id,
+        senderNumber: '79391125968',
+        name: 'Проверка отчёта',
+        templateText: 'Привет, {{name}}',
+        sourceFilename: 'report-test.xlsx',
+        status: 'processing',
+        totalRows: 3,
+        validRows: 3,
+        skippedRows: 0,
+        totalPduEstimated: 3,
+        estimatedCostKopeks: 1050,
+      })
+      .returning();
+
+    const expiresAt = new Date(now.getTime() + 3600_000);
+    const [m1, m2, m3] = await db
+      .insert(outgoingMessages)
+      .values([
+        {
+          clientId: client.id,
+          campaignId: camp.id,
+          senderNumber: '79391125968',
+          recipientNumber: '79991112233',
+          recipientOperator: 'ПАО "МегаФон"',
+          recipientGar: 'Город Москва',
+          text: 'Привет, Анна',
+          direction: 'ru',
+          estimatedPdu: 1,
+          actualPdu: 1,
+          pricePerPduKopeks: 350,
+          heldKopeks: 350,
+          chargedKopeks: 350,
+          status: 'delivered',
+          billingStatus: 'captured',
+          deliveredAt: now,
+          expiresAt,
+        },
+        {
+          clientId: client.id,
+          campaignId: camp.id,
+          senderNumber: '79391125968',
+          recipientNumber: '79991234567',
+          recipientOperator: 'ООО "Скартел"',
+          recipientGar: 'Пермский край',
+          text: 'Привет, Борис',
+          direction: 'ru',
+          estimatedPdu: 1,
+          actualPdu: 1,
+          pricePerPduKopeks: 350,
+          heldKopeks: 350,
+          chargedKopeks: 0,
+          status: 'failed',
+          billingStatus: 'released',
+          clientErrorMessage: 'Сообщение не доставлено оператором связи',
+          providerErrorRaw: 'Runexis DIDAPI internal error 500',
+          expiresAt,
+        },
+        {
+          clientId: client.id,
+          campaignId: camp.id,
+          senderNumber: '79391125968',
+          recipientNumber: '79991112244',
+          text: 'Привет, Вера',
+          direction: 'ru',
+          estimatedPdu: 1,
+          actualPdu: 1,
+          pricePerPduKopeks: 350,
+          heldKopeks: 350,
+          chargedKopeks: 0,
+          status: 'sent',
+          billingStatus: 'held',
+          expiresAt,
+        },
+      ])
+      .returning();
+    expect([m1.id, m2.id, m3.id]).toHaveLength(3);
+
+    const earlyReportRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${camp.id}/report.xlsx`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(earlyReportRes.statusCode).toBe(409);
+
+    // Monitoring queue-health reflects current outgoing status summary (1 delivered, 1 failed, 1 sent)
+    const midHealthRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/settings/queue-health',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(midHealthRes.statusCode).toBe(200);
+    expect(midHealthRes.json().outgoingStatusSummary).toEqual({
+      queued: 0,
+      sending: 0,
+      sent: 1,
+      delivered: 1,
+      failed: 1,
+      expired: 0,
+    });
+
+    // 3. Finalize the last message as expired and mark campaign partial -> report downloads cleanly
+    await db
+      .update(outgoingMessages)
+      .set({
+        status: 'expired',
+        billingStatus: 'released',
+        clientErrorMessage: 'Истёк срок ожидания подтверждения доставки',
+      })
+      .where(eq(outgoingMessages.id, m3.id));
+    await db
+      .update(campaigns)
+      .set({ status: 'partial', completedAt: new Date() })
+      .where(eq(campaigns.id, camp.id));
+
+    const readyReportRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${camp.id}/report.xlsx`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(readyReportRes.statusCode).toBe(200);
+    expect(readyReportRes.headers['content-type']).toContain(
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    expect(readyReportRes.headers['content-disposition']).toContain(`campaign-${camp.id}-report-`);
+
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(readyReportRes.rawPayload as unknown as ArrayBuffer);
+
+    const resultsSheet = wb.getWorksheet('Результаты рассылки');
+    expect(resultsSheet).toBeDefined();
+    expect(resultsSheet!.rowCount).toBe(4); // 1 header + 3 messages
+
+    const allTexts: string[] = [];
+    resultsSheet!.eachRow((row) => {
+      row.eachCell((cell) => {
+        allTexts.push(String(cell.value ?? ''));
+      });
+    });
+    const joinedText = allTexts.join(' | ');
+    expect(joinedText).toContain('Доставлено');
+    expect(joinedText).toContain('Ошибка');
+    expect(joinedText).toContain('Истёк срок');
+    expect(joinedText).toContain('Город Москва');
+    expect(joinedText).toContain('Пермский край');
+    expect(joinedText.toLowerCase()).not.toContain('runexis');
+    expect(joinedText.toLowerCase()).not.toContain('didapi');
+
+    const summarySheet = wb.getWorksheet('Сводка');
+    expect(summarySheet).toBeDefined();
+    const summaryMap = new Map<string, unknown>();
+    summarySheet!.eachRow((row, idx) => {
+      if (idx === 1) return;
+      summaryMap.set(String(row.getCell(1).value ?? ''), row.getCell(2).value);
+    });
+    expect(summaryMap.get('Получатели')).toBe(3);
+    expect(summaryMap.get('Доставлено')).toBe(1);
+    expect(summaryMap.get('Ошибка')).toBe(1);
+    expect(summaryMap.get('Истёк срок')).toBe(1);
+    expect(summaryMap.get('Списано (₽)')).toBe(3.5);
+
+    // Monitoring queue-health reflects finalized counts (1 delivered, 1 failed, 1 expired)
+    const finalHealthRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/settings/queue-health',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(finalHealthRes.statusCode).toBe(200);
+    expect(finalHealthRes.json().outgoingStatusSummary).toEqual({
+      queued: 0,
+      sending: 0,
+      sent: 0,
+      delivered: 1,
+      failed: 1,
+      expired: 1,
+    });
+  });
 });

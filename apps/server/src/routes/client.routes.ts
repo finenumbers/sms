@@ -20,6 +20,7 @@ import {
   type ClientAuthContext,
 } from '../services/auth.service.js';
 import {
+  exportCampaignReportXlsx,
   exportIncomingDetailsCsv,
   exportIncomingDetailsXlsx,
   exportOutgoingDetailsCsv,
@@ -28,6 +29,7 @@ import {
 } from '../services/export.service.js';
 import { lookupPhoneCarrier, lookupPhoneCarriersBatch } from '../services/pstn.service.js';
 import {
+  getClientCampaignReportData,
   getClientCampaignWithProgress,
   launchCampaign,
   mapCampaignsWithProgress,
@@ -246,6 +248,65 @@ export function registerClientRoutes(
         throw badRequest('Некорректный идентификатор рассылки');
       }
       return getClientCampaignWithProgress(db, ctx.client.id, id);
+    });
+
+    clientScope.get('/api/client/campaigns/:id/report.xlsx', async (request, reply) => {
+      const ctx = request.clientAuth!;
+      const params = request.params as { id: string };
+      const id = Number(params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw badRequest('Некорректный идентификатор рассылки');
+      }
+
+      const { campaign, items } = await getClientCampaignReportData(db, ctx.client.id, id, {
+        pstnProvider,
+        maxLivePstnLookups: 30,
+      });
+
+      const exportRows = items.map((item) => ({
+        createdAt: item.createdAt,
+        campaignName: campaign.name,
+        senderNumber: item.senderNumber,
+        recipientNumber: item.recipientNumber,
+        recipientOperator: item.recipientOperator,
+        recipientGar: item.recipientGar,
+        text: item.text,
+        pdu: item.actualPdu ?? item.estimatedPdu,
+        status: item.status,
+        billingStatus: item.billingStatus,
+        heldKopeks: item.heldKopeks,
+        chargedKopeks: item.chargedKopeks,
+        deliveredAt: item.deliveredAt,
+        errorMessage: item.errorMessage,
+      }));
+
+      const xlsx = await exportCampaignReportXlsx(
+        {
+          campaignId: campaign.id,
+          campaignName: campaign.name,
+          sourceFilename: campaign.sourceFilename,
+          senderNumber: campaign.senderNumber,
+          createdAt: campaign.createdAt,
+          completedAt: campaign.completedAt,
+          totalRecipients: campaign.validRows,
+          deliveredCount: campaign.deliveredCount ?? 0,
+          failedCount: campaign.failedCount ?? 0,
+          expiredCount: campaign.expiredCount ?? 0,
+        },
+        exportRows,
+      );
+
+      const dateTag = new Date().toISOString().slice(0, 10);
+      reply
+        .header(
+          'Content-Type',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        .header(
+          'Content-Disposition',
+          `attachment; filename="campaign-${campaign.id}-report-${dateTag}.xlsx"`,
+        )
+        .send(xlsx);
     });
 
     clientScope.get('/api/client/incoming', async (request) => {

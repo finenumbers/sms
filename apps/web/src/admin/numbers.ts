@@ -42,15 +42,16 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
           <thead>
             <tr>
               <th>Номер</th>
-              <th class="fn-col-stretch">Регион / Город</th>
+              <th>Оператор</th>
+              <th>Регион</th>
               <th>Статус Runexis</th>
               <th>SMS-опции (in / dom / int / mass)</th>
               <th>Назначен клиенту</th>
-              <th>Синхронизирован</th>
+              <th class="fn-col-stretch">Синхронизирован</th>
             </tr>
           </thead>
           <tbody id="admin-numbers-tbody">
-            <tr><td colspan="6" class="fn-loading-state">Загрузка номеров…</td></tr>
+            <tr><td colspan="7" class="fn-loading-state">Загрузка номеров…</td></tr>
           </tbody>
         </table>
       </div>
@@ -74,6 +75,8 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       const nextSig = JSON.stringify(
         nextNumbers.map((n) => [
           n.phoneNumber,
+          n.operator,
+          n.garTerritory,
           n.regionName,
           n.cityName,
           n.blockStatus,
@@ -94,7 +97,7 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       renderTable();
     } catch (err) {
       if (!isBackground && lastNumbersSig === '') {
-        tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить номера</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить номера</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;
@@ -114,14 +117,14 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       if (q) {
         const qDigits = q.replace(/\D/g, '');
         const formatted = formatPhoneDisplay(n.phoneNumber);
-        const hay = `${n.phoneNumber} ${formatted} ${n.assignedClientName ?? ''} ${n.regionName ?? ''} ${n.cityName ?? ''}`.toLowerCase();
+        const hay = `${n.phoneNumber} ${formatted} ${n.assignedClientName ?? ''} ${n.operator ?? ''} ${n.garTerritory ?? ''} ${n.regionName ?? ''} ${n.cityName ?? ''}`.toLowerCase();
         if (!hay.includes(q) && !(qDigits.length >= 2 && n.phoneNumber.includes(qDigits))) return false;
       }
       return true;
     });
 
     if (filtered.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Номера с поддержкой отправки SMS не найдены. Нажмите «Синхронизировать с API».</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Номера с поддержкой отправки SMS не найдены. Нажмите «Синхронизировать с API».</td></tr>`;
       return;
     }
 
@@ -130,7 +133,8 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
         (n) => `
           <tr>
             <td class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</td>
-            <td class="fn-col-stretch">${escapeHtml([n.regionName, n.cityName].filter(Boolean).join(', ') || '—')}</td>
+            <td style="font-weight:700">${escapeHtml(n.operator || '—')}</td>
+            <td>${escapeHtml(n.garTerritory || '—')}</td>
             <td>
               <span class="fn-status" data-variant="${n.blockStatus === 'active' ? 'success' : 'neutral'}">
                 ${escapeHtml(n.blockStatus || 'active')}
@@ -151,7 +155,7 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
                   : `<span class="fn-field-hint">Свободен</span>`
               }
             </td>
-            <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(n.lastSyncedAt))}</td>
+            <td class="tabular fn-col-stretch" style="white-space:nowrap">${escapeHtml(formatDateTime(n.lastSyncedAt))}</td>
           </tr>
         `,
       )

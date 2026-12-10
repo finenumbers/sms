@@ -41,7 +41,7 @@ import {
   DOCUMENTED_STAT_KEYS,
   extractUndocumentedFields,
 } from '../integrations/runexis/webhook-parser.js';
-import { badRequest, forbidden, notFound, sanitizeClientError } from '../lib/errors.js';
+import { badRequest, conflict, forbidden, notFound, sanitizeClientError } from '../lib/errors.js';
 import {
   adjustHold,
   captureHold,
@@ -1667,6 +1667,62 @@ export async function getClientCampaignWithProgress(
 
   const [dto] = await mapCampaignsWithProgress(db, [c]);
   return dto;
+}
+
+export async function getClientCampaignReportData(
+  db: Database,
+  clientId: number,
+  campaignId: number,
+  options: { pstnProvider?: PstnLookupProvider; maxLivePstnLookups?: number } = {},
+): Promise<{ campaign: ClientCampaignDto; items: ClientOutgoingMessageDto[] }> {
+  const campaign = await getClientCampaignWithProgress(db, clientId, campaignId);
+  const pendingCount = (campaign.queuedCount ?? 0) + (campaign.sentCount ?? 0);
+  const terminalCount =
+    (campaign.deliveredCount ?? 0) +
+    (campaign.failedCount ?? 0) +
+    (campaign.expiredCount ?? 0);
+
+  if (
+    pendingCount > 0 ||
+    (campaign.validRows > 0 && terminalCount < campaign.validRows) ||
+    campaign.status === 'processing'
+  ) {
+    throw conflict('Отчёт формируется после завершения всех отправок рассылки');
+  }
+
+  const rows = await db
+    .select()
+    .from(outgoingMessages)
+    .where(
+      and(eq(outgoingMessages.clientId, clientId), eq(outgoingMessages.campaignId, campaignId)),
+    )
+    .orderBy(asc(outgoingMessages.createdAt), asc(outgoingMessages.id));
+
+  const items = rows.map((r) => toClientOutgoingDto(r, campaign.name));
+
+  const unresolved = items.filter((item) => item.direction === 'ru' && !item.recipientOperator);
+  if (unresolved.length > 0) {
+    const carrierMap = await lookupPhoneCarriersBatch(
+      db,
+      unresolved.map((u) => u.recipientNumber),
+      {
+        provider: options.pstnProvider,
+        maxLiveLookups: options.maxLivePstnLookups ?? 30,
+      },
+    );
+    const updates: Array<{ id: string; operator: string; gar: string | null }> = [];
+    for (const item of unresolved) {
+      const info = carrierMap.get(item.recipientNumber);
+      if (info?.found && info.operator) {
+        item.recipientOperator = info.operator;
+        item.recipientGar = info.garTerritory;
+        updates.push({ id: item.id, operator: info.operator, gar: info.garTerritory });
+      }
+    }
+    await backfillOutgoingCarriers(db, updates);
+  }
+
+  return { campaign, items };
 }
 
 export async function queryAdminSmsTasks(

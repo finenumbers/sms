@@ -6,7 +6,14 @@ import type {
 } from '@finenumbers/shared';
 import { apiRequest, ApiError } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
-import { closeDialog, escapeHtml, formatDateTime, openDialog, showToast } from '../lib/dom';
+import {
+  closeDialog,
+  escapeHtml,
+  formatDateTime,
+  openDialog,
+  renderStatusBadge,
+  showToast,
+} from '../lib/dom';
 import type { AdminAppContext } from './main';
 
 export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext): () => void {
@@ -161,27 +168,46 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
         <div class="fn-card-header" style="margin-bottom:0">
           <div>
             <h2 class="fn-card-title">4. Мониторинг</h2>
-            <p class="fn-card-desc">Состояние фоновых очередей pg-boss и сырые логи вебхуков Runexis</p>
+            <p class="fn-card-desc">Состояние фоновых очередей pg-boss, сводка по статусам отправки и сырые логи вебхуков Runexis</p>
           </div>
         </div>
 
-        <div>
-          <h3 class="fn-card-title" style="margin-bottom:8px">Очередь фоновых задач (pg-boss)</h3>
-          <div class="fn-table-wrap">
-            <table class="fn-table fn-table--fit">
-              <thead>
-                <tr>
-                  <th class="fn-col-stretch">Очередь</th>
-                  <th>Ожидают</th>
-                  <th>Активных</th>
-                  <th>Завершено</th>
-                  <th>Ошибок</th>
-                </tr>
-              </thead>
-              <tbody id="queue-health-tbody">
-                <tr><td colspan="5" class="fn-loading-state">Загрузка…</td></tr>
-              </tbody>
-            </table>
+        <div class="fn-monitoring-grid">
+          <div>
+            <h3 class="fn-card-title" style="margin-bottom:8px">Очередь фоновых задач (pg-boss)</h3>
+            <div class="fn-table-wrap">
+              <table class="fn-table fn-table--fit">
+                <thead>
+                  <tr>
+                    <th class="fn-col-stretch">Очередь</th>
+                    <th>Ожидают</th>
+                    <th>Активных</th>
+                    <th>Завершено</th>
+                    <th>Ошибок</th>
+                  </tr>
+                </thead>
+                <tbody id="queue-health-tbody">
+                  <tr><td colspan="5" class="fn-loading-state">Загрузка…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div>
+            <h3 class="fn-card-title" style="margin-bottom:8px">Сводка по статусам отправки</h3>
+            <div class="fn-table-wrap">
+              <table class="fn-table fn-table--fit">
+                <thead>
+                  <tr>
+                    <th class="fn-col-stretch">Статус</th>
+                    <th>Количество</th>
+                  </tr>
+                </thead>
+                <tbody id="outgoing-status-summary-tbody">
+                  <tr><td colspan="2" class="fn-loading-state">Загрузка…</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
 
@@ -233,6 +259,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   const runexisHookHint = container.querySelector<HTMLElement>('#set-runexis-hook')!;
 
   const queueTbody = container.querySelector<HTMLElement>('#queue-health-tbody')!;
+  const statusSummaryTbody = container.querySelector<HTMLElement>('#outgoing-status-summary-tbody')!;
   const logsTbody = container.querySelector<HTMLElement>('#webhook-logs-tbody')!;
 
   const populateSettings = (s: SystemSettingsDto) => {
@@ -290,8 +317,20 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     try {
       const qh = await apiRequest<QueueHealthDto>('/api/admin/settings/queue-health');
       const queues = qh.queues ?? [];
-      hasActiveQueueJobs = queues.some((q) => q.created > 0 || q.active > 0);
-      const nextSig = JSON.stringify(queues);
+      const summary = qh.outgoingStatusSummary ?? {
+        queued: 0,
+        sending: 0,
+        sent: 0,
+        delivered: 0,
+        failed: 0,
+        expired: 0,
+      };
+      hasActiveQueueJobs =
+        queues.some((q) => q.created > 0 || q.active > 0) ||
+        summary.queued > 0 ||
+        summary.sending > 0 ||
+        summary.sent > 0;
+      const nextSig = JSON.stringify({ queues, summary });
       if (nextSig === lastQueueSig && lastQueueSig !== '') {
         return;
       }
@@ -299,17 +338,37 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
 
       if (queues.length === 0) {
         queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Нет активных очередей</td></tr>`;
-        return;
+      } else {
+        queueTbody.innerHTML = queues
+          .map(
+            (q) => `
+              <tr>
+                <td class="fn-col-stretch"><code>${escapeHtml(q.name)}</code></td>
+                <td class="tabular">${q.created}</td>
+                <td class="tabular">${q.active}</td>
+                <td class="tabular">${q.completed}</td>
+                <td class="tabular" style="${q.failed > 0 ? 'color:var(--fn-danger);font-weight:600' : ''}">${q.failed}</td>
+              </tr>
+            `,
+          )
+          .join('');
       }
-      queueTbody.innerHTML = queues
+
+      const statusRows: Array<{ key: 'queued' | 'sending' | 'sent' | 'delivered' | 'failed' | 'expired'; count: number }> = [
+        { key: 'queued', count: summary.queued },
+        { key: 'sending', count: summary.sending },
+        { key: 'sent', count: summary.sent },
+        { key: 'delivered', count: summary.delivered },
+        { key: 'failed', count: summary.failed },
+        { key: 'expired', count: summary.expired },
+      ];
+
+      statusSummaryTbody.innerHTML = statusRows
         .map(
-          (q) => `
+          (row) => `
             <tr>
-              <td class="fn-col-stretch"><code>${escapeHtml(q.name)}</code></td>
-              <td class="tabular">${q.created}</td>
-              <td class="tabular">${q.active}</td>
-              <td class="tabular">${q.completed}</td>
-              <td class="tabular" style="${q.failed > 0 ? 'color:var(--fn-danger);font-weight:600' : ''}">${q.failed}</td>
+              <td class="fn-col-stretch">${renderStatusBadge(row.key)}</td>
+              <td class="tabular" style="font-weight:${row.count > 0 ? '600' : '400'}">${row.count}</td>
             </tr>
           `,
         )
@@ -317,6 +376,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     } catch (err) {
       if (!isBackground && lastQueueSig === '') {
         queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось получить состояние очередей</td></tr>`;
+        statusSummaryTbody.innerHTML = `<tr><td colspan="2" class="fn-empty-state">Не удалось загрузить сводку</td></tr>`;
       }
       if (isBackground) throw err;
     }

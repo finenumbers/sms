@@ -14,7 +14,21 @@ export interface ExportOutgoingRow {
   billingStatus: string;
   heldKopeks: number;
   chargedKopeks: number;
+  deliveredAt?: string | null;
   errorMessage: string | null;
+}
+
+export interface ExportCampaignReportSummary {
+  campaignId: number;
+  campaignName: string;
+  sourceFilename: string;
+  senderNumber: string;
+  createdAt: string;
+  completedAt: string | null;
+  totalRecipients: number;
+  deliveredCount: number;
+  failedCount: number;
+  expiredCount: number;
 }
 
 export interface ExportIncomingRow {
@@ -132,6 +146,82 @@ export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Prom
       error: r.errorMessage ?? '',
     });
   }
+
+  const raw = await wb.xlsx.writeBuffer();
+  return Buffer.from(raw);
+}
+
+export async function exportCampaignReportXlsx(
+  summary: ExportCampaignReportSummary,
+  rows: ExportOutgoingRow[],
+): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Finenumbers SMS';
+
+  const ws = wb.addWorksheet('Результаты рассылки');
+  ws.columns = [
+    { header: 'Время отправки', key: 'createdAt', width: 20 },
+    { header: 'Отправитель', key: 'sender', width: 20 },
+    { header: 'Получатель', key: 'recipient', width: 20 },
+    { header: 'Оператор связи', key: 'recipientOperator', width: 28 },
+    { header: 'Территория ГАР', key: 'recipientGar', width: 28 },
+    { header: 'Текст', key: 'text', width: 48 },
+    { header: 'PDU', key: 'pdu', width: 8 },
+    { header: 'Статус доставки', key: 'status', width: 18 },
+    { header: 'Финансовый статус', key: 'billingStatus', width: 18 },
+    { header: 'Сумма (₽)', key: 'amountRub', width: 14 },
+    { header: 'Время доставки', key: 'deliveredAt', width: 20 },
+    { header: 'Примечание', key: 'error', width: 32 },
+  ];
+
+  ws.getRow(1).font = { bold: true };
+
+  let totalPdu = 0;
+  let totalChargedKopeks = 0;
+
+  for (const r of rows) {
+    totalPdu += r.pdu;
+    const chargedKopeks = r.billingStatus === 'captured' ? r.chargedKopeks : 0;
+    totalChargedKopeks += chargedKopeks;
+    ws.addRow({
+      createdAt: formatDateRu(r.createdAt),
+      sender: formatPhoneDisplay(r.senderNumber),
+      recipient: formatPhoneDisplay(r.recipientNumber),
+      recipientOperator: r.recipientOperator ?? '',
+      recipientGar: r.recipientGar ?? '',
+      text: r.text,
+      pdu: r.pdu,
+      status: STATUS_LABELS[r.status] ?? r.status,
+      billingStatus: BILLING_LABELS[r.billingStatus] ?? r.billingStatus,
+      amountRub: Number((chargedKopeks / 100).toFixed(2)),
+      deliveredAt: r.deliveredAt ? formatDateRu(r.deliveredAt) : '',
+      error: r.errorMessage ?? '',
+    });
+  }
+
+  const summarySheet = wb.addWorksheet('Сводка');
+  summarySheet.columns = [
+    { header: 'Показатель', key: 'label', width: 26 },
+    { header: 'Значение', key: 'value', width: 40 },
+  ];
+  summarySheet.getRow(1).font = { bold: true };
+  summarySheet.addRows([
+    { label: 'ID рассылки', value: summary.campaignId },
+    { label: 'Название рассылки', value: summary.campaignName },
+    { label: 'Исходный файл', value: summary.sourceFilename },
+    { label: 'Отправитель', value: formatPhoneDisplay(summary.senderNumber) },
+    { label: 'Дата запуска', value: formatDateRu(summary.createdAt) },
+    {
+      label: 'Дата завершения',
+      value: summary.completedAt ? formatDateRu(summary.completedAt) : '',
+    },
+    { label: 'Получатели', value: summary.totalRecipients },
+    { label: 'Доставлено', value: summary.deliveredCount },
+    { label: 'Ошибка', value: summary.failedCount },
+    { label: 'Истёк срок', value: summary.expiredCount },
+    { label: 'Всего PDU', value: totalPdu },
+    { label: 'Списано (₽)', value: Number((totalChargedKopeks / 100).toFixed(2)) },
+  ]);
 
   const raw = await wb.xlsx.writeBuffer();
   return Buffer.from(raw);

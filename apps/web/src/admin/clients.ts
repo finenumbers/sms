@@ -43,10 +43,10 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
             <tr>
               <th>Компания / Пользователь</th>
               <th>Тариф</th>
-              <th class="fn-col-stretch">Назначенные номера</th>
+              <th>Назначенные номера</th>
               <th>Баланс / Резерв</th>
               <th>Статус</th>
-              <th>Действия</th>
+              <th class="fn-col-stretch">Действия</th>
             </tr>
           </thead>
           <tbody id="admin-clients-tbody">
@@ -139,10 +139,13 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         const userInfo = c.users
           .map((u) => `${escapeHtml(u.fullName || u.email)} (${escapeHtml(u.email)})`)
           .join('<br/>');
-        const numPills =
+        const assignedNumbersHtml =
           c.numbers.length > 0
-            ? `<div class="fn-number-pills">${c.numbers
-                .map((n) => `<span class="fn-number-pill">${escapeHtml(formatPhoneDisplay(n))}</span>`)
+            ? `<div class="fn-assigned-numbers tabular">${c.numbers
+                .map(
+                  (n) =>
+                    `<div class="fn-assigned-number">${escapeHtml(formatPhoneDisplay(n))}</div>`,
+                )
                 .join('')}</div>`
             : `<span class="fn-field-hint">Не назначены</span>`;
         const canImpersonate = c.isActive && c.users.some((u) => u.isActive);
@@ -163,7 +166,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
               <div style="font-weight:500">${escapeHtml(c.tariffName)}</div>
               <div class="fn-field-hint tabular">${escapeHtml(formatKopeks(c.priceRuKopeks))}/PDU</div>
             </td>
-            <td class="fn-col-stretch">${numPills}</td>
+            <td>${assignedNumbersHtml}</td>
             <td class="tabular">
               <div style="font-weight:600">${escapeHtml(formatKopeks(c.balanceKopeks))}</div>
               <div class="fn-field-hint">Доступно: ${escapeHtml(formatKopeks(c.availableKopeks))}</div>
@@ -180,7 +183,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
                   : `<span class="fn-status" data-variant="danger">Заблокирован</span>`
               }
             </td>
-            <td>
+            <td class="fn-col-stretch">
               <div class="fn-actions-row">
                 <button type="button" class="fn-btn-dark fn-btn-sm" data-action="impersonate" data-id="${c.id}" ${
                   canImpersonate ? '' : 'disabled'
@@ -286,7 +289,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
                             <input type="checkbox" name="numbers" value="${escapeHtml(n.phoneNumber)}" />
                             <span class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</span>
                             <span class="fn-field-hint">
-                              ${escapeHtml(n.cityName || n.regionName || '')}
+                              ${escapeHtml(n.garTerritory || n.cityName || n.regionName || '')}
                               · SMS: ${n.smsDomOut ? 'РФ ✓' : 'РФ ✗'} / ${n.smsIntOut ? 'МН ✓' : 'МН ✗'}
                             </span>
                           </label>
@@ -430,7 +433,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
                             } />
                             <span class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</span>
                             <span class="fn-field-hint">
-                              ${escapeHtml(n.cityName || n.regionName || '')}
+                              ${escapeHtml(n.garTerritory || n.cityName || n.regionName || '')}
                               · SMS: ${n.smsDomOut ? 'РФ ✓' : 'РФ ✗'} / ${n.smsIntOut ? 'МН ✓' : 'МН ✗'} / ${n.smsIn ? 'Вх ✓' : 'Вх ✗'}
                             </span>
                           </label>

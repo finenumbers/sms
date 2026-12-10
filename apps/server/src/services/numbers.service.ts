@@ -1,10 +1,12 @@
-import { formatPhoneDisplay, type AdminNumberDto } from '@finenumbers/shared';
+import { formatPhoneDisplay, normalizePhone, type AdminNumberDto } from '@finenumbers/shared';
 import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { clientNumbers, clients, runexisNumbers } from '../db/schema.js';
+import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import { getProviderRegistry, type ProviderRegistry } from '../integrations/runexis/factory.js';
 import { badRequest, conflict } from '../lib/errors.js';
 import type { DbTx } from './billing.service.js';
+import { lookupPhoneCarriersBatch } from './pstn.service.js';
 import { getRawSettings, touchSyncTimestamp } from './settings.service.js';
 
 export function canSendSms(flags: { smsDomOut: boolean; smsIntOut: boolean }): boolean {
@@ -152,6 +154,7 @@ export async function listAdminNumbers(
   filters: {
     status?: 'all' | 'free' | 'assigned';
     search?: string;
+    pstnProvider?: PstnLookupProvider;
   } = {},
 ): Promise<AdminNumberDto[]> {
   const allNums = await db
@@ -170,27 +173,39 @@ export async function listAdminNumbers(
     .where(isNull(clientNumbers.unassignedAt));
 
   const assignMap = new Map(activeAssignments.map((a) => [a.phoneNumber, a]));
+  const sendableNums = allNums.filter((n) => canSendSms(n));
+  const carrierMap = await lookupPhoneCarriersBatch(
+    db,
+    sendableNums.map((n) => n.phoneNumber),
+    { provider: filters.pstnProvider },
+  );
 
-  let result: AdminNumberDto[] = allNums
-    .filter((n) => canSendSms(n))
-    .map((n) => {
-      const assigned = assignMap.get(n.phoneNumber);
-      return {
-        phoneNumber: n.phoneNumber,
-        regionCode: n.regionCode || null,
-        regionName: n.regionName || null,
-        cityName: n.cityName || null,
-        blockStatus: n.blockStatus || null,
-        dataStatus: n.dataStatus || null,
-        smsIn: n.smsIn,
-        smsDomOut: n.smsDomOut,
-        smsIntOut: n.smsIntOut,
-        smsInMass: n.smsInMass,
-        assignedClientId: assigned?.clientId ?? null,
-        assignedClientName: assigned?.companyName ?? null,
-        lastSyncedAt: n.lastSyncedAt.toISOString(),
-      };
-    });
+  let result: AdminNumberDto[] = sendableNums.map((n) => {
+    const assigned = assignMap.get(n.phoneNumber);
+    const norm = normalizePhone(n.phoneNumber);
+    const key = norm.valid && norm.normalized ? norm.normalized : n.phoneNumber;
+    const carrier = carrierMap.get(key);
+    const operator = carrier?.found && carrier.operator ? carrier.operator : null;
+    const garTerritory = carrier?.found && carrier.garTerritory ? carrier.garTerritory : null;
+
+    return {
+      phoneNumber: n.phoneNumber,
+      regionCode: n.regionCode || null,
+      regionName: n.regionName || null,
+      cityName: n.cityName || null,
+      operator,
+      garTerritory,
+      blockStatus: n.blockStatus || null,
+      dataStatus: n.dataStatus || null,
+      smsIn: n.smsIn,
+      smsDomOut: n.smsDomOut,
+      smsIntOut: n.smsIntOut,
+      smsInMass: n.smsInMass,
+      assignedClientId: assigned?.clientId ?? null,
+      assignedClientName: assigned?.companyName ?? null,
+      lastSyncedAt: n.lastSyncedAt.toISOString(),
+    };
+  });
 
   if (filters.status === 'free') {
     result = result.filter((n) => n.assignedClientId === null);
@@ -206,6 +221,8 @@ export async function listAdminNumbers(
         n.phoneNumber.toLowerCase().includes(q) ||
         formatPhoneDisplay(n.phoneNumber).toLowerCase().includes(q) ||
         (qDigits.length >= 2 && n.phoneNumber.includes(qDigits)) ||
+        (n.operator?.toLowerCase().includes(q) ?? false) ||
+        (n.garTerritory?.toLowerCase().includes(q) ?? false) ||
         (n.cityName?.toLowerCase().includes(q) ?? false) ||
         (n.regionName?.toLowerCase().includes(q) ?? false) ||
         (n.assignedClientName?.toLowerCase().includes(q) ?? false),

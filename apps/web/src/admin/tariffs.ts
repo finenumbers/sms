@@ -23,12 +23,12 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
         <table class="fn-table fn-table--fit">
           <thead>
             <tr>
-              <th class="fn-col-stretch">Название</th>
+              <th>Название</th>
               <th>Цена РФ (1 PDU)</th>
               <th>Международные</th>
               <th>Статус</th>
               <th>Обновлён</th>
-              <th>Действия</th>
+              <th class="fn-col-stretch">Действия</th>
             </tr>
           </thead>
           <tbody id="admin-tariffs-tbody">
@@ -64,7 +64,7 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
       .map(
         (t) => `
           <tr>
-            <td class="fn-col-stretch" style="font-weight:600">${escapeHtml(t.name)}</td>
+            <td style="font-weight:600">${escapeHtml(t.name)}</td>
             <td class="tabular" style="font-weight:600">${escapeHtml(formatKopeks(t.priceRuKopeks))}</td>
             <td class="tabular">
               ${
@@ -81,7 +81,7 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
               }
             </td>
             <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(t.updatedAt))}</td>
-            <td>
+            <td class="fn-col-stretch">
               <button type="button" class="outline fn-btn-sm" data-edit-tariff="${t.id}">Редактировать</button>
             </td>
           </tr>

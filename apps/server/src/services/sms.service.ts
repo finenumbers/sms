@@ -633,8 +633,7 @@ export async function launchCampaign(
   const skippedRows = totalRows - prepared.length;
   const totalPduEstimated = prepared.reduce((acc, item) => acc + item.estimatedPdu, 0);
   const totalEstimatedCost = prepared.reduce((acc, item) => acc + item.costKopeks, 0);
-  const campaignName =
-    params.name?.trim() || `Рассылка ${upload.filename || new Date().toISOString().slice(0, 10)}`;
+  const explicitCampaignName = params.name?.trim() || '';
   const expiresAt = new Date(Date.now() + settings.dlrTtlHours * 3600 * 1000);
 
   const created = await db.transaction(async (tx) => {
@@ -652,6 +651,15 @@ export async function launchCampaign(
           availableKopeks: lockedClient.availableKopeks,
         },
       );
+    }
+
+    let campaignName = explicitCampaignName;
+    if (!campaignName) {
+      const [countRes] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(campaigns)
+        .where(eq(campaigns.clientId, params.clientId));
+      campaignName = String((countRes?.count ?? 0) + 1);
     }
 
     const [campaign] = await tx

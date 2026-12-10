@@ -384,7 +384,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     const seq = ++requestSeq;
     try {
       const res = await apiRequest<PaginatedResponse<ClientOutgoingMessageDto>>(
-        `/api/client/outgoing${buildQuery({ page: 1, limit: 15 })}`,
+        `/api/client/outgoing${buildQuery({ page: 1, limit: 15, campaignId: 'single' })}`,
       );
       if (seq !== requestSeq) return;
 
@@ -412,7 +412,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
       lastSignature = nextSignature;
 
       if (res.items.length === 0) {
-        recentTbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Исходящих SMS пока нет</td></tr>`;
+        recentTbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Одиночных исходящих SMS пока нет</td></tr>`;
         return;
       }
 

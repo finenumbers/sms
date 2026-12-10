@@ -3618,4 +3618,133 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     });
     expect(crossTenantRes.statusCode).toBe(404);
   });
+
+  it('numbers unnamed campaigns sequentially per client (1, 2, ...) and filters single outgoing SMS via campaignId=single', async () => {
+    const { tariff, client, email, password } = await seedTestClientFixture(100_000);
+    const clientAuth = await loginAsClient(email, password);
+
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Sheet1');
+    ws.columns = [
+      { header: 'phone', key: 'phone' },
+      { header: 'name', key: 'name' },
+    ];
+    ws.addRow({ phone: '79991112233', name: 'Анна' });
+    const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+
+    // Client 1: unnamed #1 -> "1"
+    const p1 = await parseXlsxUpload(db, {
+      clientId: client.id,
+      filename: 'test.xlsx',
+      buffer: xlsxBuf,
+    });
+    const c1 = await launchCampaign(db, {
+      clientId: client.id,
+      uploadId: p1.uploadId,
+      senderNumber: '79391125968',
+      phoneColumn: 'phone',
+      templateText: 'Привет, {{name}}',
+    });
+    expect(c1.campaign.name).toBe('1');
+
+    // Client 1: explicit name #2 -> "Пример"
+    const p2 = await parseXlsxUpload(db, {
+      clientId: client.id,
+      filename: 'test.xlsx',
+      buffer: xlsxBuf,
+    });
+    const c2 = await launchCampaign(db, {
+      clientId: client.id,
+      uploadId: p2.uploadId,
+      name: 'Пример',
+      senderNumber: '79391125968',
+      phoneColumn: 'phone',
+      templateText: 'Привет, {{name}}',
+    });
+    expect(c2.campaign.name).toBe('Пример');
+
+    // Client 1: whitespace-only name #3 -> "3"
+    const p3 = await parseXlsxUpload(db, {
+      clientId: client.id,
+      filename: 'finenumbers-sms-template.xlsx',
+      buffer: xlsxBuf,
+    });
+    const c3 = await launchCampaign(db, {
+      clientId: client.id,
+      uploadId: p3.uploadId,
+      name: '   ',
+      senderNumber: '79391125968',
+      phoneColumn: 'phone',
+      templateText: 'Привет, {{name}}',
+    });
+    expect(c3.campaign.name).toBe('3');
+
+    // Client 2 starts its own sequence at "1"
+    const [otherClient] = await db
+      .insert(clients)
+      .values({
+        companyName: 'ООО «Гамма Тест»',
+        contactName: 'Ольга Тестова',
+        tariffId: tariff.id,
+        balanceKopeks: 50_000,
+        heldKopeks: 0,
+        isActive: true,
+      })
+      .returning();
+    await db.insert(clientNumbers).values({
+      clientId: otherClient.id,
+      phoneNumber: '79391125969',
+    });
+    const pOther = await parseXlsxUpload(db, {
+      clientId: otherClient.id,
+      filename: 'other.xlsx',
+      buffer: xlsxBuf,
+    });
+    const cOther = await launchCampaign(db, {
+      clientId: otherClient.id,
+      uploadId: pOther.uploadId,
+      senderNumber: '79391125969',
+      phoneColumn: 'phone',
+      templateText: 'Привет, {{name}}',
+    });
+    expect(cOther.campaign.name).toBe('1');
+
+    // Send one single outgoing SMS for client 1
+    const singleRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '+7 (999) 123-45-67',
+        text: 'Одиночное сообщение',
+      },
+    });
+    expect(singleRes.statusCode).toBe(200);
+    const singleId = singleRes.json().message.id as string;
+
+    // GET /api/client/outgoing?campaignId=single returns ONLY the single SMS (excludes 3 bulk SMS)
+    const singleOnlyRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/outgoing?page=1&limit=15&campaignId=single',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(singleOnlyRes.statusCode).toBe(200);
+    expect(singleOnlyRes.json().total).toBe(1);
+    expect(singleOnlyRes.json().items).toHaveLength(1);
+    expect(singleOnlyRes.json().items[0].id).toBe(singleId);
+    expect(singleOnlyRes.json().items[0].campaignId).toBeNull();
+
+    // GET /api/client/outgoing without campaignId still returns all 4 outgoing SMS (1 single + 3 bulk)
+    const allOutRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/outgoing?page=1&limit=15',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(allOutRes.statusCode).toBe(200);
+    expect(allOutRes.json().total).toBe(4);
+  });
 });

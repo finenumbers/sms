@@ -264,6 +264,27 @@ CREATE TABLE IF NOT EXISTS campaign_source_files (
   file_data BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+WITH numbered AS (
+  SELECT
+    id,
+    ROW_NUMBER() OVER (PARTITION BY client_id ORDER BY created_at ASC, id ASC) AS seq_num
+  FROM campaigns
+)
+UPDATE campaigns c
+SET name = numbered.seq_num::text
+FROM numbered
+WHERE c.id = numbered.id
+  AND (
+    trim(c.name) = ''
+    OR (
+      c.source_filename <> ''
+      AND (
+        c.name = c.source_filename
+        OR c.name = 'Рассылка ' || c.source_filename
+      )
+    )
+  );
 `;
 
 export async function runMigrations(pool: Pool = getPool()): Promise<void> {

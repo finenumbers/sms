@@ -927,6 +927,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       const nextSig = JSON.stringify(
         res.items.map((c) => [
           c.id,
+          c.name,
           c.status,
           c.queuedCount ?? 0,
           c.sentCount ?? 0,
@@ -975,10 +976,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
           return `
             <tr>
               <td class="tabular">${renderDateTimeCell(c.createdAt)}</td>
-              <td>
-                <div style="font-weight:500">${escapeHtml(c.name)}</div>
-                <div class="fn-field-hint">${escapeHtml(c.sourceFilename)}</div>
-              </td>
+              <td style="font-weight:500">${escapeHtml(c.name)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(c.senderNumber))}</td>
               <td>${renderStatusBadge(c.status)}</td>
               <td class="tabular">
@@ -1041,7 +1039,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         method: 'POST',
         body: {
           uploadId: parsedFile.uploadId,
-          name: nameInput.value.trim() || parsedFile.filename,
+          name: nameInput.value.trim() || undefined,
           senderNumber: senderSelect.value,
           phoneColumn: phoneColSelect.value,
           templateText: templateTextarea.value,

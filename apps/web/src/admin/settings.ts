@@ -16,6 +16,13 @@ import {
 } from '../lib/dom';
 import type { AdminAppContext } from './main';
 
+const QUEUE_DESCRIPTIONS: Record<string, string> = {
+  'sms.send': 'отправка исходящих SMS',
+  'sms.poll': 'опрос статусов и входящих SMS',
+  'billing.ttl-expire': 'возврат просроченных холдов и очистка',
+  'numbers.sync': 'синхронизация номеров Runexis',
+};
+
 export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext): () => void {
   let settings: SystemSettingsDto | null = null;
   let hasActiveQueueJobs = false;
@@ -340,17 +347,20 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
         queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Нет активных очередей</td></tr>`;
       } else {
         queueTbody.innerHTML = queues
-          .map(
-            (q) => `
+          .map((q) => {
+            const desc = QUEUE_DESCRIPTIONS[q.name];
+            return `
               <tr>
-                <td class="fn-col-stretch"><code>${escapeHtml(q.name)}</code></td>
+                <td class="fn-col-stretch"><code>${escapeHtml(q.name)}</code>${
+                  desc ? ` <span class="fn-field-hint">(${escapeHtml(desc)})</span>` : ''
+                }</td>
                 <td class="tabular">${q.created}</td>
                 <td class="tabular">${q.active}</td>
                 <td class="tabular">${q.completed}</td>
                 <td class="tabular" style="${q.failed > 0 ? 'color:var(--fn-danger);font-weight:600' : ''}">${q.failed}</td>
               </tr>
-            `,
-          )
+            `;
+          })
           .join('');
       }
 

@@ -475,11 +475,10 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                   <th>Текст</th>
                   <th>PDU / Финансы</th>
                   <th>Статус</th>
-                  <th>Provider ID</th>
                 </tr>
               </thead>
               <tbody id="adm-out-tbody">
-                <tr><td colspan="9" class="fn-loading-state">Загрузка исходящих SMS…</td></tr>
+                <tr><td colspan="8" class="fn-loading-state">Загрузка исходящих SMS…</td></tr>
               </tbody>
             </table>
           </div>
@@ -534,11 +533,10 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                   <th>Текст</th>
                   <th>PDU / Финансы</th>
                   <th>Статус</th>
-                  <th>Provider ID</th>
                 </tr>
               </thead>
               <tbody id="adm-in-tbody">
-                <tr><td colspan="9" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
+                <tr><td colspan="8" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
               </tbody>
             </table>
           </div>
@@ -817,7 +815,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       lastOutgoingSig = nextSig;
 
       if (res.items.length === 0) {
-        outTbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Исходящих SMS не найдено</td></tr>`;
+        outTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Исходящих SMS не найдено</td></tr>`;
         outPagination.hidden = true;
         return;
       }
@@ -856,9 +854,6 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                 ${extraMark}
                 ${errMark}
               </td>
-              <td class="tabular" style="font-size:12px;white-space:nowrap">
-                ${t.providerMessageId ? `<code>${escapeHtml(t.providerMessageId)}</code>` : '<span class="fn-field-hint">—</span>'}
-              </td>
             </tr>
           `;
         })
@@ -873,7 +868,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       outNextBtn.disabled = res.page >= totalPages;
     } catch (err) {
       if (!isBackground && lastOutgoingSig === '') {
-        outTbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Не удалось загрузить исходящие SMS</td></tr>`;
+        outTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Не удалось загрузить исходящие SMS</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;
@@ -918,7 +913,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       lastIncomingSig = nextSig;
 
       if (res.items.length === 0) {
-        inTbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Входящих SMS не найдено</td></tr>`;
+        inTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Входящих SMS не найдено</td></tr>`;
         inPagination.hidden = true;
         return;
       }
@@ -951,9 +946,6 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                 ${renderStatusBadge(t.status)}
                 ${extraMark}
               </td>
-              <td class="tabular" style="font-size:12px;white-space:nowrap">
-                ${t.providerMessageId ? `<code>${escapeHtml(t.providerMessageId)}</code>` : '<span class="fn-field-hint">—</span>'}
-              </td>
             </tr>
           `;
         })
@@ -968,7 +960,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       inNextBtn.disabled = res.page >= totalPages;
     } catch (err) {
       if (!isBackground && lastIncomingSig === '') {
-        inTbody.innerHTML = `<tr><td colspan="9" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
+        inTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;

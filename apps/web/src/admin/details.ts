@@ -16,6 +16,7 @@ import {
   renderBillingBadge,
   renderCarrierCell,
   renderDateTimeCell,
+  renderPrimaryPhoneCell,
   renderStatusBadge,
   showToast,
   txTypeLabel,
@@ -841,7 +842,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                 ${t.campaignName ? `<div class="fn-field-hint">Рассылка: ${escapeHtml(t.campaignName)}</div>` : ''}
               </td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(t.senderNumber))}</td>
-              <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(t.recipientNumber))}</td>
+              <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(t.recipientNumber, 'outgoing')}</td>
               <td class="fn-col-carrier">${renderCarrierCell(t.recipientOperator, t.recipientGar, {
                 direction: normalizePhone(t.recipientNumber).direction,
               })}</td>
@@ -930,7 +931,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
               <td class="fn-col-campaign">
                 <div style="font-weight:500">${escapeHtml(t.clientCompanyName)}</div>
               </td>
-              <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(t.senderNumber))}</td>
+              <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(t.senderNumber, 'incoming')}</td>
               <td class="fn-col-carrier">${renderCarrierCell(t.senderOperator, t.senderGar, {
                 direction: normalizePhone(t.senderNumber).direction,
               })}</td>

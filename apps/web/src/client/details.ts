@@ -17,6 +17,7 @@ import {
   renderBillingBadge,
   renderCarrierCell,
   renderDateTimeCell,
+  renderPrimaryPhoneCell,
   renderStatusBadge,
   txTypeLabel,
 } from '../lib/dom';
@@ -514,7 +515,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
             <tr>
               <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
-              <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(msg.recipientNumber))}</td>
+              <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.recipientNumber, 'outgoing')}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
               <td>${renderStatusBadge(msg.status)}${errHint}</td>
               <td class="tabular fn-col-finance">
@@ -595,7 +596,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
           (msg) => `
             <tr>
               <td class="tabular">${renderDateTimeCell(msg.receivedAt)}</td>
-              <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
+              <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.senderNumber, 'incoming')}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.senderOperator, msg.senderGar, {
                 direction: normalizePhone(msg.senderNumber).direction,
               })}</td>

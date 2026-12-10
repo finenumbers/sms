@@ -969,6 +969,27 @@ table.fn-table--compact .fn-text-preview {
   white-space: nowrap;
 }
 
+.fn-phone-with-dir {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.fn-phone-dir-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.fn-phone-dir-icon.is-outgoing {
+  color: #2563eb;
+}
+
+.fn-phone-dir-icon.is-incoming {
+  color: var(--fn-success);
+}
+
 .fn-datetime-cell {
   display: flex;
   flex-direction: column;

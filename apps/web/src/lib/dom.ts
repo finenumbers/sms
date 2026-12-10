@@ -1,4 +1,4 @@
-import { formatKopeks } from '@finenumbers/shared';
+import { formatKopeks, formatPhoneDisplay } from '@finenumbers/shared';
 
 export function escapeHtml(value: unknown): string {
   return String(value ?? '')
@@ -30,6 +30,18 @@ export function renderDateTimeCell(input: string | Date | null | undefined): str
       <div class="fn-datetime-time">${timePart}</div>
     </div>
   `;
+}
+
+export function renderPrimaryPhoneCell(
+  phoneNumber: string,
+  direction: 'outgoing' | 'incoming',
+): string {
+  const formatted = escapeHtml(formatPhoneDisplay(phoneNumber));
+  const icon =
+    direction === 'outgoing'
+      ? `<svg class="fn-phone-dir-icon is-outgoing" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 11.5L11.5 4.5M6 4.5h5.5V10"/></svg>`
+      : `<svg class="fn-phone-dir-icon is-incoming" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 4.5L4.5 11.5M10 11.5H4.5V6"/></svg>`;
+  return `<span class="fn-phone-with-dir">${icon}<span>${formatted}</span></span>`;
 }
 
 export function renderStatusBadge(status: string): string {

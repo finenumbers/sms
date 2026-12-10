@@ -18,7 +18,7 @@ import {
   type ParsedXlsxResponse,
   type SendSingleSmsResponse,
 } from '@finenumbers/shared';
-import { and, asc, desc, eq, gte, ilike, inArray, lt, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, ilike, inArray, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import {
   balanceTransactions,
@@ -50,10 +50,10 @@ import {
 } from '../lib/cursor.js';
 import { badRequest, conflict, forbidden, notFound, sanitizeClientError } from '../lib/errors.js';
 import {
-  adjustHold,
   captureHold,
   createHoldInTx,
   lockClientForUpdate,
+  markOutgoingSentAndAdjustHold,
   releaseHold,
 } from './billing.service.js';
 import { findActiveClientIdByPhoneNumber, getClientActiveNumber } from './numbers.service.js';
@@ -64,6 +64,7 @@ export interface ParsedXlsxSession extends ParsedXlsxResponse {
   clientId: number;
   createdAtMs: number;
   sourceFileBuffer: Buffer;
+  inFlight?: boolean;
 }
 
 const UPLOAD_TTL_MS = 30 * 60 * 1000;
@@ -524,6 +525,9 @@ export async function launchCampaign(
   if (!upload || upload.clientId !== params.clientId) {
     throw notFound('Загруженный файл не найден или срок его хранения истёк. Загрузите файл заново.');
   }
+  if (upload.inFlight) {
+    throw conflict('Запуск этой рассылки уже выполняется. Подождите завершения.');
+  }
 
   if (!upload.columns.includes(params.phoneColumn)) {
     throw badRequest('Выбранная колонка с номером телефона не найдена в файле');
@@ -533,11 +537,16 @@ export async function launchCampaign(
     throw badRequest('Текст рассылки не может быть пустым');
   }
 
-  const settings = await getRawSettings(db);
-  const sender = await getClientActiveNumber(db, params.clientId, params.senderNumber);
-  if (!sender) {
-    throw forbidden('Выбранный номер отправителя не закреплён за вашим аккаунтом');
-  }
+  // Synchronously claim uploadId before the first await to prevent concurrent double-launches
+  upload.inFlight = true;
+  let committed = false;
+
+  try {
+    const settings = await getRawSettings(db);
+    const sender = await getClientActiveNumber(db, params.clientId, params.senderNumber);
+    if (!sender) {
+      throw forbidden('Выбранный номер отправителя не закреплён за вашим аккаунтом');
+    }
 
   const [clientRow] = await db
     .select({
@@ -763,6 +772,7 @@ export async function launchCampaign(
     };
   });
 
+  committed = true;
   uploadStore.delete(params.uploadId);
 
   if (created.messageIds.length > 0) {
@@ -818,6 +828,11 @@ export async function launchCampaign(
     queuedCount: created.messageIds.length,
     balance: created.balance,
   };
+  } finally {
+    if (!committed) {
+      upload.inFlight = false;
+    }
+  }
 }
 
 export function isTransientSendError(err: unknown): boolean {
@@ -833,17 +848,19 @@ export async function dispatchOutgoingMessage(
   registry: ProviderRegistry = getProviderRegistry(),
   options: { allowRetry?: boolean; pstnProvider?: PstnLookupProvider } = {},
 ): Promise<{ status: string; providerMessageId?: string }> {
+  const claimNow = new Date();
   const claimed = await db
     .update(outgoingMessages)
     .set({
       status: 'sending',
-      updatedAt: new Date(),
+      updatedAt: claimNow,
     })
     .where(
       and(
         eq(outgoingMessages.id, messageId),
         eq(outgoingMessages.status, 'queued'),
         eq(outgoingMessages.billingStatus, 'held'),
+        gt(outgoingMessages.expiresAt, claimNow),
       ),
     )
     .returning();
@@ -867,58 +884,15 @@ export async function dispatchOutgoingMessage(
   const settings = await getRawSettings(db);
   const provider = registry.getClient(settings);
 
+  // Isolate ONLY provider.sendSms() inside the failure/retry catch block so post-send
+  // DB glitches can NEVER refund an already-sent SMS or re-send a duplicate.
+  let result: Awaited<ReturnType<typeof provider.sendSms>>;
   try {
-    const result = await provider.sendSms({
+    result = await provider.sendSms({
       fromNumber: msg.senderNumber,
       toNumber: msg.recipientNumber,
       text: msg.text,
     });
-
-    const actualPdu = Math.max(1, result.pdu);
-    const oldHold = Number(msg.heldKopeks);
-    const newHold = calculateSmsCostKopeks(actualPdu, msg.pricePerPduKopeks);
-
-    await db
-      .update(outgoingMessages)
-      .set({
-        providerMessageId: result.id,
-        actualPdu,
-        providerSent: true,
-        status: 'sent',
-        sentAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(outgoingMessages.id, msg.id), eq(outgoingMessages.status, 'sending')));
-
-    if (newHold !== oldHold) {
-      await adjustHold(db, {
-        clientId: msg.clientId,
-        outgoingMessageId: msg.id,
-        oldHoldKopeks: oldHold,
-        newHoldKopeks: newHold,
-        actualPdu,
-      });
-    }
-
-    const rawEnvelope = result.rawResponse as Record<string, unknown> | undefined;
-    const rawDataObj =
-      rawEnvelope && typeof rawEnvelope === 'object' && 'data' in rawEnvelope
-        ? rawEnvelope.data
-        : rawEnvelope;
-    const extraFields = extractUndocumentedFields(rawDataObj, DOCUMENTED_SEND_KEYS);
-
-    await recordProcedureEvent(db, {
-      direction: 'outgoing',
-      outgoingMessageId: msg.id,
-      providerMessageId: result.id,
-      eventType: 'send_response',
-      source: 'api_send',
-      statusSummary: `Отправлено в Runexis (sms_id=${result.id}, pdu=${actualPdu})${newHold !== oldHold ? `, скорректирован резерв ${oldHold}→${newHold} коп.` : ''}`,
-      rawPayload: result.rawResponse ?? { id: result.id, pdu: actualPdu },
-      extraFields,
-    });
-
-    return { status: 'sent', providerMessageId: result.id };
   } catch (err) {
     const rawError =
       err instanceof RunexisApiError
@@ -938,28 +912,32 @@ export async function dispatchOutgoingMessage(
 
     const shouldRetry = Boolean(options.allowRetry) && isTransientSendError(err);
 
-    await recordProcedureEvent(db, {
-      direction: 'outgoing',
-      outgoingMessageId: msg.id,
-      eventType: 'send_error',
-      source: 'api_send',
-      statusSummary: shouldRetry ? `${rawError} (запланирован повтор)` : rawError,
-      rawPayload:
-        err instanceof RunexisApiError
-          ? {
-              statusCode: err.statusCode,
-              message: err.message,
-              requestId: err.requestId ?? null,
-              parsedBody: parsedErrorBody,
-              willRetry: shouldRetry,
-            }
-          : { message: rawError, willRetry: shouldRetry },
-      rawText: err instanceof RunexisApiError ? (err.rawBody ?? null) : null,
-      extraFields:
-        parsedErrorBody && typeof parsedErrorBody === 'object' && !Array.isArray(parsedErrorBody)
-          ? (parsedErrorBody as Record<string, unknown>)
-          : null,
-    });
+    try {
+      await recordProcedureEvent(db, {
+        direction: 'outgoing',
+        outgoingMessageId: msg.id,
+        eventType: 'send_error',
+        source: 'api_send',
+        statusSummary: shouldRetry ? `${rawError} (запланирован повтор)` : rawError,
+        rawPayload:
+          err instanceof RunexisApiError
+            ? {
+                statusCode: err.statusCode,
+                message: err.message,
+                requestId: err.requestId ?? null,
+                parsedBody: parsedErrorBody,
+                willRetry: shouldRetry,
+              }
+            : { message: rawError, willRetry: shouldRetry },
+        rawText: err instanceof RunexisApiError ? (err.rawBody ?? null) : null,
+        extraFields:
+          parsedErrorBody && typeof parsedErrorBody === 'object' && !Array.isArray(parsedErrorBody)
+            ? (parsedErrorBody as Record<string, unknown>)
+            : null,
+      });
+    } catch (eventErr) {
+      console.error('Failed to record send_error procedure event:', eventErr);
+    }
 
     if (shouldRetry) {
       await db
@@ -991,6 +969,67 @@ export async function dispatchOutgoingMessage(
 
     return { status: 'failed' };
   }
+
+  // Provider accepted & sent the SMS — persist providerMessageId + status='sent' + hold adjustment
+  // in ONE atomic transaction with bounded retry on transient DB hiccups.
+  const actualPdu = Math.max(1, result.pdu);
+  const newHold = calculateSmsCostKopeks(actualPdu, msg.pricePerPduKopeks);
+
+  let persisted: Awaited<ReturnType<typeof markOutgoingSentAndAdjustHold>> | null = null;
+  let lastPersistErr: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      persisted = await markOutgoingSentAndAdjustHold(db, {
+        clientId: msg.clientId,
+        outgoingMessageId: msg.id,
+        providerMessageId: result.id,
+        actualPdu,
+        newHoldKopeks: newHold,
+      });
+      lastPersistErr = null;
+      break;
+    } catch (dbErr) {
+      lastPersistErr = dbErr;
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * 150));
+      }
+    }
+  }
+
+  if (lastPersistErr) {
+    console.error(
+      `CRITICAL: SMS ${msg.id} was sent to provider (sms_id=${result.id}) but DB persistence failed after 3 attempts:`,
+      lastPersistErr,
+    );
+    return { status: 'sent', providerMessageId: result.id };
+  }
+
+  const rawEnvelope = result.rawResponse as Record<string, unknown> | undefined;
+  const rawDataObj =
+    rawEnvelope && typeof rawEnvelope === 'object' && 'data' in rawEnvelope
+      ? rawEnvelope.data
+      : rawEnvelope;
+  const extraFields = extractUndocumentedFields(rawDataObj, DOCUMENTED_SEND_KEYS);
+
+  const oldHold = persisted?.oldHoldKopeks ?? Number(msg.heldKopeks);
+  const effectiveHold = persisted?.newHoldKopeks ?? newHold;
+
+  try {
+    await recordProcedureEvent(db, {
+      direction: 'outgoing',
+      outgoingMessageId: msg.id,
+      providerMessageId: result.id,
+      eventType: 'send_response',
+      source: 'api_send',
+      statusSummary: `Отправлено в Runexis (sms_id=${result.id}, pdu=${actualPdu})${effectiveHold !== oldHold ? `, скорректирован резерв ${oldHold}→${effectiveHold} коп.` : ''}`,
+      rawPayload: result.rawResponse ?? { id: result.id, pdu: actualPdu },
+      extraFields,
+    });
+  } catch (eventErr) {
+    console.error('Failed to record send_response procedure event:', eventErr);
+  }
+
+  return { status: 'sent', providerMessageId: result.id };
 }
 
 export async function processDlrEvent(
@@ -1338,6 +1377,10 @@ export async function cleanupExpiredSessionsAndOldWebhooks(
 }
 
 export async function expireStaleHolds(db: Database): Promise<{ expiredCount: number }> {
+  const now = new Date();
+  // Never expire an in-flight 'sending' row that was claimed within the last 3 minutes
+  const sendingGraceCutoff = new Date(now.getTime() - 3 * 60 * 1000);
+
   const stale = await db
     .select({
       id: outgoingMessages.id,
@@ -1348,9 +1391,11 @@ export async function expireStaleHolds(db: Database): Promise<{ expiredCount: nu
       and(
         eq(outgoingMessages.billingStatus, 'held'),
         inArray(outgoingMessages.status, ['queued', 'sending', 'sent']),
-        lte(outgoingMessages.expiresAt, new Date()),
+        lte(outgoingMessages.expiresAt, now),
+        or(ne(outgoingMessages.status, 'sending'), lte(outgoingMessages.updatedAt, sendingGraceCutoff)),
       ),
     )
+    .orderBy(asc(outgoingMessages.expiresAt))
     .limit(500);
 
   let expiredCount = 0;

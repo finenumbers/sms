@@ -166,9 +166,11 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
     workers,
     registry,
     close: async () => {
+      // Stop accepting new HTTP requests first so no request can commit a hold
+      // and then fail to enqueue into a stopping pg-boss runtime.
+      await app.close();
       await workers.stop();
       registry.dispose();
-      await app.close();
     },
   };
 }

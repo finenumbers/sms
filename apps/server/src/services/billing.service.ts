@@ -1,3 +1,4 @@
+import { calculateSmsCostKopeks } from '@finenumbers/shared';
 import { eq, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import {
@@ -19,10 +20,10 @@ export interface LockedClientBalance {
   tariffId: number;
 }
 
-export async function lockClientForUpdate(
+export async function lockClientForUpdateOrNull(
   tx: DbTx,
   clientId: number,
-): Promise<LockedClientBalance> {
+): Promise<LockedClientBalance | null> {
   const res = await tx.execute(sql`
     SELECT id, balance_kopeks, held_kopeks, is_active, tariff_id
     FROM clients
@@ -41,7 +42,7 @@ export async function lockClientForUpdate(
     | undefined;
 
   if (!row) {
-    throw notFound('Клиент не найден');
+    return null;
   }
 
   const balanceKopeks = Number(row.balance_kopeks);
@@ -55,6 +56,17 @@ export async function lockClientForUpdate(
     isActive: Boolean(row.is_active),
     tariffId: Number(row.tariff_id),
   };
+}
+
+export async function lockClientForUpdate(
+  tx: DbTx,
+  clientId: number,
+): Promise<LockedClientBalance> {
+  const locked = await lockClientForUpdateOrNull(tx, clientId);
+  if (!locked) {
+    throw notFound('Клиент не найден');
+  }
+  return locked;
 }
 
 export async function createHoldInTx(
@@ -127,6 +139,32 @@ export async function adjustHold(
   const newHold = Math.max(0, Math.round(params.newHoldKopeks));
 
   return db.transaction(async (tx) => {
+    // Non-locking pre-check to determine client_id, then lock clients BEFORE outgoing_messages
+    // to maintain a single canonical lock order across all transactions (prevents AB-BA deadlocks).
+    const preRes = await tx.execute(sql`
+      SELECT client_id, billing_status
+      FROM outgoing_messages
+      WHERE id = ${params.outgoingMessageId}
+    `);
+
+    const pre = preRes.rows[0] as
+      | { client_id: number | string; billing_status: string }
+      | undefined;
+
+    if (!pre || pre.billing_status !== 'held') {
+      return { applied: false, deltaKopeks: 0 };
+    }
+
+    const preClientId = Number(pre.client_id);
+    if (preClientId !== params.clientId) {
+      throw badRequest('Несовпадение владельца сообщения');
+    }
+
+    const client = await lockClientForUpdateOrNull(tx, preClientId);
+    if (!client) {
+      return { applied: false, deltaKopeks: 0 };
+    }
+
     const msgRes = await tx.execute(sql`
       SELECT id, client_id, held_kopeks, billing_status
       FROM outgoing_messages
@@ -143,6 +181,10 @@ export async function adjustHold(
     }
 
     const msgClientId = Number(msg.client_id);
+    if (msgClientId !== params.clientId) {
+      throw badRequest('Несовпадение владельца сообщения');
+    }
+
     const currentHeld = Number(msg.held_kopeks);
     const delta = newHold - currentHeld;
 
@@ -156,8 +198,7 @@ export async function adjustHold(
       return { applied: false, deltaKopeks: 0 };
     }
 
-    const client = await lockClientForUpdate(tx, msgClientId);
-    const nextClientHeld = Math.max(0, client.heldKopeks + delta);
+    const nextClientHeld = client.heldKopeks + delta;
 
     await tx
       .update(clients)
@@ -190,6 +231,132 @@ export async function adjustHold(
     });
 
     return { applied: true, deltaKopeks: delta };
+  });
+}
+
+/**
+ * Atomically marks an outgoing SMS as 'sent' with its providerMessageId/actualPdu
+ * AND adjusts the held balance if actualPdu changed the cost — in a single transaction
+ * using canonical lock order (clients -> outgoing_messages), eliminating any race with
+ * fast DLR webhooks arriving between send response and hold adjustment.
+ */
+export async function markOutgoingSentAndAdjustHold(
+  db: Database,
+  params: {
+    clientId: number;
+    outgoingMessageId: string;
+    providerMessageId: string;
+    actualPdu: number;
+    newHoldKopeks: number;
+  },
+): Promise<{
+  applied: boolean;
+  oldHoldKopeks: number;
+  newHoldKopeks: number;
+  deltaKopeks: number;
+}> {
+  const newHold = Math.max(0, Math.round(params.newHoldKopeks));
+  const now = new Date();
+
+  return db.transaction(async (tx) => {
+    const client = await lockClientForUpdateOrNull(tx, params.clientId);
+    if (!client) {
+      return { applied: false, oldHoldKopeks: 0, newHoldKopeks: 0, deltaKopeks: 0 };
+    }
+
+    const msgRes = await tx.execute(sql`
+      SELECT id, client_id, status, billing_status, held_kopeks, provider_message_id
+      FROM outgoing_messages
+      WHERE id = ${params.outgoingMessageId}
+      FOR UPDATE
+    `);
+
+    const msg = msgRes.rows[0] as
+      | {
+          id: string;
+          client_id: number | string;
+          status: string;
+          billing_status: string;
+          held_kopeks: string | number;
+          provider_message_id: string | null;
+        }
+      | undefined;
+
+    if (!msg || Number(msg.client_id) !== params.clientId) {
+      return { applied: false, oldHoldKopeks: 0, newHoldKopeks: 0, deltaKopeks: 0 };
+    }
+
+    const currentHeld = Number(msg.held_kopeks);
+
+    if (msg.status !== 'sending') {
+      // Idempotent guard: do not clobber already-finalized rows, only backfill providerMessageId if missing
+      if (!msg.provider_message_id) {
+        await tx
+          .update(outgoingMessages)
+          .set({
+            providerMessageId: params.providerMessageId,
+            providerSent: true,
+            updatedAt: now,
+          })
+          .where(eq(outgoingMessages.id, msg.id));
+      }
+      return {
+        applied: false,
+        oldHoldKopeks: currentHeld,
+        newHoldKopeks: currentHeld,
+        deltaKopeks: 0,
+      };
+    }
+
+    let delta = 0;
+    let effectiveHold = currentHeld;
+
+    if (msg.billing_status === 'held' && newHold !== currentHeld) {
+      delta = newHold - currentHeld;
+      effectiveHold = newHold;
+      const nextClientHeld = client.heldKopeks + delta;
+
+      await tx
+        .update(clients)
+        .set({
+          heldKopeks: nextClientHeld,
+          updatedAt: now,
+        })
+        .where(eq(clients.id, params.clientId));
+
+      await tx.insert(balanceTransactions).values({
+        clientId: params.clientId,
+        outgoingMessageId: msg.id,
+        txType: 'hold_adjust',
+        amountKopeks: -delta,
+        balanceAfterKopeks: client.balanceKopeks,
+        heldAfterKopeks: nextClientHeld,
+        comment:
+          delta > 0
+            ? 'Корректировка резерва по фактическому числу сегментов (увеличение)'
+            : 'Корректировка резерва по фактическому числу сегментов (уменьшение)',
+      });
+    }
+
+    await tx
+      .update(outgoingMessages)
+      .set({
+        providerMessageId: params.providerMessageId,
+        actualPdu: params.actualPdu,
+        heldKopeks: effectiveHold,
+        providerSent: true,
+        status: 'sent',
+        sentAt: now,
+        updatedAt: now,
+      })
+      .where(eq(outgoingMessages.id, msg.id));
+
+    return {
+      applied: true,
+      oldHoldKopeks: currentHeld,
+      newHoldKopeks: effectiveHold,
+      deltaKopeks: delta,
+    };
   });
 }
 
@@ -234,8 +401,43 @@ export async function captureHold(
   },
 ): Promise<{ applied: boolean; chargedKopeks: number; campaignId: number | null }> {
   const result = await db.transaction(async (tx) => {
+    // Non-locking pre-check to resolve client_id, then lock clients BEFORE outgoing_messages
+    const preRes = await tx.execute(sql`
+      SELECT client_id, campaign_id, billing_status
+      FROM outgoing_messages
+      WHERE id = ${params.outgoingMessageId}
+    `);
+
+    const pre = preRes.rows[0] as
+      | {
+          client_id: number | string;
+          campaign_id: number | string | null;
+          billing_status: string;
+        }
+      | undefined;
+
+    if (!pre) {
+      return { applied: false, chargedKopeks: 0, campaignId: null };
+    }
+
+    const preClientId = Number(pre.client_id);
+    const preCampaignId = pre.campaign_id !== null ? Number(pre.campaign_id) : null;
+
+    if (params.clientId !== undefined && preClientId !== params.clientId) {
+      throw badRequest('Несовпадение владельца сообщения');
+    }
+
+    if (pre.billing_status !== 'held') {
+      return { applied: false, chargedKopeks: 0, campaignId: preCampaignId };
+    }
+
+    const client = await lockClientForUpdateOrNull(tx, preClientId);
+    if (!client) {
+      return { applied: false, chargedKopeks: 0, campaignId: null };
+    }
+
     const msgRes = await tx.execute(sql`
-      SELECT id, client_id, campaign_id, held_kopeks, billing_status, actual_pdu
+      SELECT id, client_id, campaign_id, held_kopeks, billing_status, actual_pdu, price_per_pdu_kopeks
       FROM outgoing_messages
       WHERE id = ${params.outgoingMessageId}
       FOR UPDATE
@@ -249,6 +451,7 @@ export async function captureHold(
           held_kopeks: string | number;
           billing_status: string;
           actual_pdu: number | null;
+          price_per_pdu_kopeks: number | string;
         }
       | undefined;
 
@@ -259,7 +462,7 @@ export async function captureHold(
     const msgClientId = Number(msg.client_id);
     const campaignId = msg.campaign_id !== null ? Number(msg.campaign_id) : null;
 
-    if (params.clientId !== undefined && msgClientId !== params.clientId) {
+    if (msgClientId !== preClientId || (params.clientId !== undefined && msgClientId !== params.clientId)) {
       throw badRequest('Несовпадение владельца сообщения');
     }
 
@@ -267,11 +470,21 @@ export async function captureHold(
       return { applied: false, chargedKopeks: 0, campaignId };
     }
 
-    const client = await lockClientForUpdate(tx, msgClientId);
-    const charge = Number(msg.held_kopeks);
+    const heldAmount = Number(msg.held_kopeks);
+    const validParamPdu =
+      params.actualPdu !== undefined &&
+      Number.isInteger(params.actualPdu) &&
+      params.actualPdu >= 1
+        ? params.actualPdu
+        : undefined;
+    const pricePerPdu = Number(msg.price_per_pdu_kopeks);
+    const charge =
+      validParamPdu !== undefined
+        ? calculateSmsCostKopeks(validParamPdu, pricePerPdu)
+        : heldAmount;
 
     const nextBalance = client.balanceKopeks - charge;
-    const nextHeld = Math.max(0, client.heldKopeks - charge);
+    const nextHeld = client.heldKopeks - heldAmount;
 
     await tx
       .update(clients)
@@ -293,7 +506,7 @@ export async function captureHold(
         billingStatus: 'captured',
         status: 'delivered',
         chargedKopeks: charge,
-        actualPdu: params.actualPdu ?? msg.actual_pdu ?? undefined,
+        actualPdu: validParamPdu ?? msg.actual_pdu ?? undefined,
         providerSent: true,
         providerDelivered: true,
         deliveredAt: effectiveDeliveredAt,
@@ -334,6 +547,41 @@ export async function releaseHold(
   },
 ): Promise<{ applied: boolean; releasedKopeks: number; campaignId: number | null }> {
   const result = await db.transaction(async (tx) => {
+    // Non-locking pre-check to resolve client_id, then lock clients BEFORE outgoing_messages
+    const preRes = await tx.execute(sql`
+      SELECT client_id, campaign_id, billing_status
+      FROM outgoing_messages
+      WHERE id = ${params.outgoingMessageId}
+    `);
+
+    const pre = preRes.rows[0] as
+      | {
+          client_id: number | string;
+          campaign_id: number | string | null;
+          billing_status: string;
+        }
+      | undefined;
+
+    if (!pre) {
+      return { applied: false, releasedKopeks: 0, campaignId: null };
+    }
+
+    const preClientId = Number(pre.client_id);
+    const preCampaignId = pre.campaign_id !== null ? Number(pre.campaign_id) : null;
+
+    if (params.clientId !== undefined && preClientId !== params.clientId) {
+      throw badRequest('Несовпадение владельца сообщения');
+    }
+
+    if (pre.billing_status !== 'held') {
+      return { applied: false, releasedKopeks: 0, campaignId: preCampaignId };
+    }
+
+    const client = await lockClientForUpdateOrNull(tx, preClientId);
+    if (!client) {
+      return { applied: false, releasedKopeks: 0, campaignId: null };
+    }
+
     const msgRes = await tx.execute(sql`
       SELECT id, client_id, campaign_id, held_kopeks, billing_status
       FROM outgoing_messages
@@ -358,7 +606,7 @@ export async function releaseHold(
     const msgClientId = Number(msg.client_id);
     const campaignId = msg.campaign_id !== null ? Number(msg.campaign_id) : null;
 
-    if (params.clientId !== undefined && msgClientId !== params.clientId) {
+    if (msgClientId !== preClientId || (params.clientId !== undefined && msgClientId !== params.clientId)) {
       throw badRequest('Несовпадение владельца сообщения');
     }
 
@@ -366,9 +614,8 @@ export async function releaseHold(
       return { applied: false, releasedKopeks: 0, campaignId };
     }
 
-    const client = await lockClientForUpdate(tx, msgClientId);
     const releaseAmount = Number(msg.held_kopeks);
-    const nextHeld = Math.max(0, client.heldKopeks - releaseAmount);
+    const nextHeld = client.heldKopeks - releaseAmount;
 
     await tx
       .update(clients)
@@ -446,7 +693,7 @@ export async function manualBalanceOperation(
     const client = await lockClientForUpdate(tx, params.clientId);
     const nextBalance = client.balanceKopeks + amount;
 
-    if (nextBalance < client.heldKopeks) {
+    if (amount < 0 && nextBalance < client.heldKopeks) {
       throw badRequest(
         'Баланс после операции не может быть меньше текущей суммы активного резерва',
       );

@@ -19,7 +19,13 @@ async function main() {
     databaseUrl: cfg.DATABASE_URL,
   });
 
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) {
+      instance.app.log.info(`Ignoring duplicate ${signal} during shutdown`);
+      return;
+    }
+    shuttingDown = true;
     instance.app.log.info(`Received ${signal}, shutting down gracefully...`);
     try {
       await instance.close();

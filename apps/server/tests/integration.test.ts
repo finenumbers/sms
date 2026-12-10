@@ -10,6 +10,7 @@ import { createIsolatedDb, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import {
   adminAuditLogs,
+  admins,
   balanceTransactions,
   campaigns,
   clientNumbers,
@@ -46,7 +47,13 @@ import type {
 } from '../src/integrations/runexis/types.js';
 import { hashPassword } from '../src/lib/crypto.js';
 import { resetAllLoginRateLimits } from '../src/lib/rate-limit.js';
-import { adjustHold, captureHold, releaseHold } from '../src/services/billing.service.js';
+import {
+  adjustHold,
+  captureHold,
+  manualBalanceOperation,
+  releaseHold,
+} from '../src/services/billing.service.js';
+import { deleteClientCompletely } from '../src/services/clients.service.js';
 import {
   listAdminNumbers,
   setClientNumbers,
@@ -287,6 +294,13 @@ function buildMultipartForm(filename: string, buffer: Buffer): {
 }
 
 const dbReady = await isDatabaseAvailable();
+const requireDbTests = process.env.CI === 'true' || process.env.REQUIRE_DB_TESTS === 'true';
+
+if (!dbReady && requireDbTests) {
+  throw new Error(
+    `PostgreSQL integration tests are required (CI/REQUIRE_DB_TESTS=true), but database is unreachable at ${DATABASE_URL}`,
+  );
+}
 
 describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', () => {
   const testSchema = `fn_test_${crypto.randomBytes(6).toString('hex')}`;
@@ -3261,9 +3275,9 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
   });
 
   it('21. Admin numbers resolve GAR from PSTN API, and campaign XLSX report is gated until all SMS are finalized', async () => {
-    const { client, userEmail, userPassword } = await seedTestClientFixture(50000);
+    const { client, email, password } = await seedTestClientFixture(50000);
     const adminAuth = await loginAsAdmin();
-    const clientAuth = await loginAsClient(userEmail, userPassword);
+    const clientAuth = await loginAsClient(email, password);
 
     // 1. Admin numbers list includes operator & garTerritory from PSTN API (79391125968 -> ПАО "Ростелеком", Московская область)
     const numbersRes = await instance!.app.inject({
@@ -3938,5 +3952,211 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     const hookIds = await walkAll('/api/admin/settings/webhook-logs', adminAuth.cookie, 2);
     expect(hookIds).toHaveLength(5);
     expect(new Set(hookIds).size).toBe(5);
+  });
+
+  it('24. Wave 1 hardening: billing atomicity, topup under deficit, double-launch guard, sending grace, FK index & lock order', async () => {
+    const { client } = await seedTestClientFixture(1000);
+    const [adminRow] = await db.select().from(admins).limit(1);
+    expect(adminRow).toBeDefined();
+
+    // 1. Verify idx_balance_tx_outgoing_msg_id index exists in pg_indexes
+    const idxRes = await pool.query(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'balance_transactions' AND indexname = 'idx_balance_tx_outgoing_msg_id'`,
+      [testSchema],
+    );
+    expect(idxRes.rows).toHaveLength(1);
+
+    // 2. Single SMS with actualPdu > estimatedPdu adjusts hold atomically in one tx,
+    //    and even if held > balance, positive topup is allowed while downward adjustment is rejected
+    fakeProvider.sendSmsImpl = async () => ({
+      id: 'wave1-pdu-up-1',
+      pdu: 4, // 4 * 350 = 1400 > balance 1000 -> deficit of 400
+      rawResponse: { id: 'wave1-pdu-up-1', pdu: 4 },
+    });
+
+    const single = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79001112233',
+      text: 'Hello',
+      enqueueSend: async (msgId) => {
+        await dispatchOutgoingMessage(db, msgId, registry, { pstnProvider: fakePstn });
+      },
+      pstnProvider: fakePstn,
+    });
+
+    const [cAfterSend] = await db.select().from(clients).where(eq(clients.id, client.id));
+    expect(Number(cAfterSend.balanceKopeks)).toBe(1000);
+    expect(Number(cAfterSend.heldKopeks)).toBe(1400);
+
+    // Partial positive topup (+200) must NOT be blocked by hold deficit (1200 < 1400)
+    const topupRes = await manualBalanceOperation(db, {
+      clientId: client.id,
+      adminId: adminRow.id,
+      txType: 'topup',
+      amountKopeks: 200,
+      comment: 'Частичное пополнение при дефиците резерва',
+    });
+    expect(topupRes.balanceKopeks).toBe(1200);
+    expect(topupRes.heldKopeks).toBe(1400);
+
+    // Downward adjustment below heldKopeks must still be rejected
+    await expect(
+      manualBalanceOperation(db, {
+        clientId: client.id,
+        adminId: adminRow.id,
+        txType: 'adjustment',
+        amountKopeks: -100,
+        comment: 'Попытка списать ниже резерва',
+      }),
+    ).rejects.toThrow();
+
+    // adjustHold must reject wrong clientId
+    await expect(
+      adjustHold(db, {
+        clientId: client.id + 999,
+        outgoingMessageId: single.message.id,
+        oldHoldKopeks: 1400,
+        newHoldKopeks: 700,
+        actualPdu: 2,
+      }),
+    ).rejects.toThrow();
+
+    // captureHold with explicit actualPdu reconciles balance by actualPdu * price and clears exact held_kopeks
+    const capRes = await captureHold(db, {
+      clientId: client.id,
+      outgoingMessageId: single.message.id,
+      actualPdu: 3, // 3 * 350 = 1050 charged, 1400 held released
+    });
+    expect(capRes.applied).toBe(true);
+    expect(capRes.chargedKopeks).toBe(1050);
+
+    const [cAfterCapture] = await db.select().from(clients).where(eq(clients.id, client.id));
+    expect(Number(cAfterCapture.balanceKopeks)).toBe(150); // 1200 - 1050
+    expect(Number(cAfterCapture.heldKopeks)).toBe(0); // 1400 - 1400
+
+    // 3. Concurrent launchCampaign with the same uploadId allows only 1 campaign
+    await manualBalanceOperation(db, {
+      clientId: client.id,
+      adminId: adminRow.id,
+      txType: 'topup',
+      amountKopeks: 10000,
+      comment: 'Пополнение для теста двойного запуска',
+    });
+    const wb = new ExcelJS.Workbook();
+    const sheet = wb.addWorksheet('Sheet1');
+    sheet.addRow(['phone', 'name']);
+    sheet.addRow(['79001112233', 'Иван']);
+    const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+    const parsed = await parseXlsxUpload(db, {
+      clientId: client.id,
+      filename: 'double-launch.xlsx',
+      buffer: xlsxBuf,
+    });
+
+    const [r1, r2] = await Promise.allSettled([
+      launchCampaign(db, {
+        clientId: client.id,
+        uploadId: parsed.uploadId,
+        name: 'Double Launch Test',
+        senderNumber: '79391125968',
+        phoneColumn: 'phone',
+        templateText: 'Привет, {{name}}',
+      }),
+      launchCampaign(db, {
+        clientId: client.id,
+        uploadId: parsed.uploadId,
+        name: 'Double Launch Test',
+        senderNumber: '79391125968',
+        phoneColumn: 'phone',
+        templateText: 'Привет, {{name}}',
+      }),
+    ]);
+    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+    const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    // 4. dispatchOutgoingMessage skips already-expired queued SMS; expireStaleHolds respects fresh 'sending' grace
+    const pastExpiry = new Date(Date.now() - 60_000);
+    const [expiredQueued] = await db
+      .insert(outgoingMessages)
+      .values({
+        clientId: client.id,
+        senderNumber: '79391125968',
+        recipientNumber: '79001112244',
+        text: 'Expired queued',
+        direction: 'ru',
+        estimatedPdu: 1,
+        pricePerPduKopeks: 350,
+        heldKopeks: 350,
+        status: 'queued',
+        billingStatus: 'held',
+        expiresAt: pastExpiry,
+      })
+      .returning();
+
+    const [freshSending] = await db
+      .insert(outgoingMessages)
+      .values({
+        clientId: client.id,
+        senderNumber: '79391125968',
+        recipientNumber: '79001112255',
+        text: 'Fresh sending',
+        direction: 'ru',
+        estimatedPdu: 1,
+        pricePerPduKopeks: 350,
+        heldKopeks: 350,
+        status: 'sending',
+        billingStatus: 'held',
+        expiresAt: pastExpiry,
+        updatedAt: new Date(),
+      })
+      .returning();
+
+    // Update client heldKopeks to account for the two manual inserts (350 + 350)
+    await db
+      .update(clients)
+      .set({ heldKopeks: sql`${clients.heldKopeks} + 700` })
+      .where(eq(clients.id, client.id));
+
+    let providerCalledForExpired = false;
+    fakeProvider.sendSmsImpl = async () => {
+      providerCalledForExpired = true;
+      return { id: 'should-not-happen', pdu: 1, rawResponse: {} };
+    };
+    const skipRes = await dispatchOutgoingMessage(db, expiredQueued.id, registry, {
+      pstnProvider: fakePstn,
+    });
+    fakeProvider.sendSmsImpl = null;
+    expect(skipRes.status).toBe('skipped');
+    expect(providerCalledForExpired).toBe(false);
+
+    // expireStaleHolds must expire expiredQueued, but NOT freshSending (updatedAt < 3 min ago)
+    await expireStaleHolds(db);
+    const [expiredQueuedAfter] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, expiredQueued.id));
+    const [freshSendingAfter] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, freshSending.id));
+    expect(expiredQueuedAfter.status).toBe('expired');
+    expect(freshSendingAfter.status).toBe('sending');
+
+    // 5. Concurrent captureHold + deleteClientCompletely serializes cleanly without deadlock
+    const [delTargetClient] = await db
+      .select()
+      .from(clients)
+      .where(eq(clients.id, client.id));
+    expect(delTargetClient).toBeDefined();
+    const [capConcurrent, delConcurrent] = await Promise.allSettled([
+      captureHold(db, { clientId: client.id, outgoingMessageId: freshSending.id }),
+      deleteClientCompletely(db, client.id),
+    ]);
+    expect(delConcurrent.status).toBe('fulfilled');
+    // captureHold either succeeded before deletion or returned applied:false after deletion, never 40P01 deadlock
+    expect(capConcurrent.status).toBe('fulfilled');
   });
 });

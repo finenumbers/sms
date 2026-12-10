@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS balance_transactions (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_balance_tx_msg_type
   ON balance_transactions(outgoing_message_id, tx_type)
   WHERE outgoing_message_id IS NOT NULL AND tx_type IN ('hold', 'capture', 'release');
+CREATE INDEX IF NOT EXISTS idx_balance_tx_outgoing_msg_id ON balance_transactions(outgoing_message_id);
 CREATE INDEX IF NOT EXISTS idx_balance_tx_client_created ON balance_transactions(client_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS system_settings (

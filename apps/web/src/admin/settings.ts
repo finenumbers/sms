@@ -8,6 +8,8 @@ import type {
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
 import {
+  bindGuardedClick,
+  bindGuardedSubmit,
   closeDialog,
   escapeHtml,
   formatDateTime,
@@ -460,26 +462,29 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   });
 
   // Save Card 1: Runexis access
-  container.querySelector<HTMLFormElement>('#form-runexis-access')!.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const body: Record<string, unknown> = {
-      runexisBaseUrl: baseUrlInput.value.trim(),
-      runexisEmail: emailInput.value.trim(),
-    };
-    if (passwordInput.value.trim().length > 0) {
-      body.runexisPassword = passwordInput.value;
-    }
-    try {
-      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
-        method: 'PUT',
-        body,
-      });
-      populateSettings(updated);
-      showToast('Настройки доступа Runexis сохранены', 'success');
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения настроек', 'danger');
-    }
-  });
+  bindGuardedSubmit(
+    container.querySelector<HTMLFormElement>('#form-runexis-access'),
+    async () => {
+      const body: Record<string, unknown> = {
+        runexisBaseUrl: baseUrlInput.value.trim(),
+        runexisEmail: emailInput.value.trim(),
+      };
+      if (passwordInput.value.trim().length > 0) {
+        body.runexisPassword = passwordInput.value;
+      }
+      try {
+        const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
+          method: 'PUT',
+          body,
+        });
+        populateSettings(updated);
+        showToast('Настройки доступа Runexis сохранены', 'success');
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения настроек', 'danger');
+      }
+    },
+    'Сохранение…',
+  );
 
   // Test connection
   testConnBtn.addEventListener('click', async () => {
@@ -509,43 +514,49 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   });
 
   // Save Card 2: Billing & limits
-  container.querySelector<HTMLFormElement>('#form-billing-limits')!.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
-        method: 'PUT',
-        body: {
-          dlrTtlHours: Number(ttlInput.value),
-          sendRatePerSec: Number(rateInput.value),
-          maxXlsxRows: Number(maxRowsInput.value),
-          maxSmsPdu: Number(maxPduInput.value),
-        },
-      });
-      populateSettings(updated);
-      showToast('Параметры биллинга и лимитов сохранены', 'success');
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения лимитов', 'danger');
-    }
-  });
+  bindGuardedSubmit(
+    container.querySelector<HTMLFormElement>('#form-billing-limits'),
+    async () => {
+      try {
+        const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
+          method: 'PUT',
+          body: {
+            dlrTtlHours: Number(ttlInput.value),
+            sendRatePerSec: Number(rateInput.value),
+            maxXlsxRows: Number(maxRowsInput.value),
+            maxSmsPdu: Number(maxPduInput.value),
+          },
+        });
+        populateSettings(updated);
+        showToast('Параметры биллинга и лимитов сохранены', 'success');
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения лимитов', 'danger');
+      }
+    },
+    'Сохранение…',
+  );
 
   // Save Card 3: Sync & Webhooks
-  container.querySelector<HTMLFormElement>('#form-sync-webhooks')!.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
-        method: 'PUT',
-        body: {
-          pollIntervalSec: Number(pollSecInput.value),
-          numbersSyncIntervalMin: Number(numMinInput.value),
-          publicBaseUrl: publicUrlInput.value.trim(),
-        },
-      });
-      populateSettings(updated);
-      showToast('Настройки синхронизации сохранены', 'success');
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения синхронизации', 'danger');
-    }
-  });
+  bindGuardedSubmit(
+    container.querySelector<HTMLFormElement>('#form-sync-webhooks'),
+    async () => {
+      try {
+        const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
+          method: 'PUT',
+          body: {
+            pollIntervalSec: Number(pollSecInput.value),
+            numbersSyncIntervalMin: Number(numMinInput.value),
+            publicBaseUrl: publicUrlInput.value.trim(),
+          },
+        });
+        populateSettings(updated);
+        showToast('Настройки синхронизации сохранены', 'success');
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения синхронизации', 'danger');
+      }
+    },
+    'Сохранение…',
+  );
 
   container.querySelector<HTMLButtonElement>('#apply-webhooks-btn')!.addEventListener('click', () => {
     if (!settings?.publicBaseUrl?.trim()) {
@@ -601,59 +612,96 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     });
   });
 
-  container.querySelector<HTMLButtonElement>('#regen-secret-btn')!.addEventListener('click', async () => {
-    try {
-      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings/regenerate-webhook-secret', {
-        method: 'POST',
-      });
-      if (updated && updated.webhookSecret) {
-        populateSettings(updated);
-      } else {
-        await loadSettings();
+  container.querySelector<HTMLButtonElement>('#regen-secret-btn')!.addEventListener('click', () => {
+    const dialog = openDialog(
+      'admin-dialog',
+      'Перегенерировать секрет вебхуков?',
+      `
+        <div class="fn-form-stack">
+          <div class="fn-alert" data-variant="warning">
+            Текущие URL вебхуков доставки и входящих SMS <strong>немедленно перестанут приниматься</strong> (HTTP 403).
+            После перегенерации потребуется повторно нажать «Применить глобальные вебхуки в Runexis».
+          </div>
+          <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="outline" data-close-dialog>Отмена</button>
+            <button type="button" class="fn-btn-danger" id="confirm-regen-secret-btn">Перегенерировать секрет</button>
+          </div>
+        </div>
+      `,
+    );
+
+    const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-regen-secret-btn');
+    bindGuardedClick(
+      confirmBtn,
+      async () => {
+        try {
+          const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings/regenerate-webhook-secret', {
+            method: 'POST',
+          });
+          closeDialog('admin-dialog');
+          if (updated && updated.webhookSecret) {
+            populateSettings(updated);
+          } else {
+            await loadSettings();
+          }
+          showToast('Секрет вебхуков перегенерирован. Не забудьте применить новые URL в Runexis.', 'success');
+        } catch (err) {
+          showToast(err instanceof ApiError ? err.message : 'Ошибка перегенерации секрета', 'danger');
+        }
+      },
+      'Перегенерация…',
+    );
+  });
+
+  bindGuardedClick(
+    container.querySelector<HTMLButtonElement>('#manual-sync-numbers'),
+    async () => {
+      try {
+        const res = await apiRequest<{ smsEnabledCount?: number; syncedCount?: number; synced?: number }>(
+          '/api/admin/numbers/sync',
+          { method: 'POST' },
+        );
+        const count = res.smsEnabledCount ?? res.syncedCount ?? res.synced ?? 0;
+        showToast(`Синхронизировано SMS-номеров: ${count}`, 'success');
+        void loadQueueHealth(true).catch(() => {});
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации номеров', 'danger');
       }
-      showToast('Секрет вебхуков перегенерирован', 'success');
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка перегенерации секрета', 'danger');
-    }
-  });
+    },
+    'Синхронизация…',
+  );
 
-  container.querySelector<HTMLButtonElement>('#manual-sync-numbers')!.addEventListener('click', async () => {
-    try {
-      const res = await apiRequest<{ smsEnabledCount?: number; syncedCount?: number; synced?: number }>(
-        '/api/admin/numbers/sync',
-        { method: 'POST' },
-      );
-      const count = res.smsEnabledCount ?? res.syncedCount ?? res.synced ?? 0;
-      showToast(`Синхронизировано SMS-номеров: ${count}`, 'success');
-      void loadQueueHealth(true);
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации номеров', 'danger');
-    }
-  });
+  bindGuardedClick(
+    container.querySelector<HTMLButtonElement>('#manual-sync-stats'),
+    async () => {
+      try {
+        await apiRequest('/api/admin/settings/sync-statistics', { method: 'POST' });
+        showToast('Статистика и входящие SMS синхронизированы', 'success');
+        void Promise.all([loadQueueHealth(true).catch(() => {}), logsTable.refresh(true).catch(() => {})]);
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации статистики', 'danger');
+      }
+    },
+    'Синхронизация…',
+  );
 
-  container.querySelector<HTMLButtonElement>('#manual-sync-stats')!.addEventListener('click', async () => {
-    try {
-      await apiRequest('/api/admin/settings/sync-statistics', { method: 'POST' });
-      showToast('Статистика и входящие SMS синхронизированы', 'success');
-      void Promise.all([loadQueueHealth(true), logsTable.refresh(true).catch(() => {})]);
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации статистики', 'danger');
-    }
-  });
-
-  container.querySelector<HTMLButtonElement>('#manual-expire-holds')!.addEventListener('click', async () => {
-    try {
-      const res = await apiRequest<{ expired?: number; released?: number }>(
-        '/api/admin/settings/expire-holds',
-        { method: 'POST' },
-      );
-      const count = res.expired ?? res.released ?? 0;
-      showToast(`Проверка холдов завершена (возвращено: ${count})`, 'success');
-      void loadQueueHealth(true);
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка проверки холдов', 'danger');
-    }
-  });
+  bindGuardedClick(
+    container.querySelector<HTMLButtonElement>('#manual-expire-holds'),
+    async () => {
+      try {
+        const res = await apiRequest<{ expired?: number; released?: number }>(
+          '/api/admin/settings/expire-holds',
+          { method: 'POST' },
+        );
+        const count = res.expired ?? res.released ?? 0;
+        showToast(`Проверка холдов завершена (возвращено: ${count})`, 'success');
+        void loadQueueHealth(true).catch(() => {});
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка проверки холдов', 'danger');
+      }
+    },
+    'Проверка…',
+  );
 
   container.querySelector<HTMLButtonElement>('#webhook-logs-refresh')!.addEventListener('click', () => {
     void logsTable

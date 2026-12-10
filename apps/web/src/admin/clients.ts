@@ -11,7 +11,13 @@ import {
 } from '@finenumbers/shared';
 import { apiRequest, ApiError } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
-import { closeDialog, escapeHtml, openDialog, showToast } from '../lib/dom';
+import {
+  bindGuardedSubmit,
+  closeDialog,
+  escapeHtml,
+  openDialog,
+  showToast,
+} from '../lib/dom';
 import { createClientChunkedTable } from '../lib/infinite-list';
 import type { AdminAppContext } from './main';
 
@@ -22,6 +28,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   let isLoading = true;
   let lastClientsSig = '';
   let clientsReqSeq = 0;
+  let fetchAllSeq = 0;
 
   const dialogEl = document.getElementById('admin-dialog') as HTMLDialogElement | null;
 
@@ -168,12 +175,14 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     );
 
   const fetchClientsOnly = async (isBackground = true) => {
+    // Do not race with an active full reload (clients + tariffs + numbers)
+    if (isLoading) return;
     const seq = ++clientsReqSeq;
     try {
       const clientsRes = await apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>(
         '/api/admin/clients',
       );
-      if (seq !== clientsReqSeq) return;
+      if (seq !== clientsReqSeq || isLoading) return;
       const nextClients = Array.isArray(clientsRes) ? clientsRes : clientsRes.items ?? [];
       const nextSig = computeClientsSig(nextClients);
       clients = nextClients;
@@ -193,7 +202,9 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   };
 
   const fetchAll = async () => {
-    const seq = ++clientsReqSeq;
+    const seq = ++fetchAllSeq;
+    // Invalidate any in-flight background fetchClientsOnly request
+    clientsReqSeq += 1;
     isLoading = true;
     try {
       const [clientsRes, tariffsRes, numbersRes] = await Promise.all([
@@ -201,20 +212,22 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         apiRequest<AdminTariffDto[] | { items: AdminTariffDto[] }>('/api/admin/tariffs'),
         apiRequest<AdminNumberDto[] | { items: AdminNumberDto[] }>('/api/admin/numbers'),
       ]);
-      if (seq !== clientsReqSeq) return;
+      if (seq !== fetchAllSeq) return;
       clients = Array.isArray(clientsRes) ? clientsRes : clientsRes.items ?? [];
       tariffs = Array.isArray(tariffsRes) ? tariffsRes : tariffsRes.items ?? [];
       numbers = Array.isArray(numbersRes) ? numbersRes : numbersRes.items ?? [];
-      isLoading = false;
       const hadPrev = lastClientsSig !== '';
       lastClientsSig = computeClientsSig(clients);
       renderTable(hadPrev);
     } catch (err) {
-      isLoading = false;
-      if (lastClientsSig === '') {
+      if (seq === fetchAllSeq && lastClientsSig === '') {
         tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить клиентов</td></tr>`;
       }
       console.error(err);
+    } finally {
+      if (seq === fetchAllSeq) {
+        isLoading = false;
+      }
     }
   };
 
@@ -314,42 +327,45 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     );
 
     const form = dialog?.querySelector<HTMLFormElement>('#create-client-form');
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      const selectedNums = fd.getAll('numbers').map(String);
-      const rubRaw = String(fd.get('initialBalanceRub') ?? '0').trim() || '0';
+    bindGuardedSubmit(
+      form,
+      async () => {
+        const fd = new FormData(form!);
+        const selectedNums = fd.getAll('numbers').map(String);
+        const rubRaw = String(fd.get('initialBalanceRub') ?? '0').trim() || '0';
 
-      let initialBalanceKopeks = 0;
-      try {
-        initialBalanceKopeks = rubToKopeks(rubRaw);
-      } catch {
-        showToast('Некорректная сумма стартового баланса', 'danger');
-        return;
-      }
+        let initialBalanceKopeks = 0;
+        try {
+          initialBalanceKopeks = rubToKopeks(rubRaw);
+        } catch {
+          showToast('Некорректная сумма стартового баланса', 'danger');
+          return;
+        }
 
-      try {
-        await apiRequest('/api/admin/clients', {
-          method: 'POST',
-          body: {
-            companyName: String(fd.get('companyName') ?? '').trim(),
-            contactName: String(fd.get('contactName') ?? '').trim(),
-            fullName: String(fd.get('contactName') ?? '').trim(),
-            email: String(fd.get('email') ?? '').trim(),
-            password: String(fd.get('password') ?? ''),
-            tariffId: Number(fd.get('tariffId')),
-            numbers: selectedNums,
-            initialBalanceKopeks,
-            initialBalanceComment: String(fd.get('initialBalanceComment') ?? '').trim() || undefined,
-          },
-        });
-        closeDialog('admin-dialog');
-        showToast('Клиент создан', 'success');
-        await fetchAll();
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : 'Ошибка создания клиента', 'danger');
-      }
-    });
+        try {
+          await apiRequest('/api/admin/clients', {
+            method: 'POST',
+            body: {
+              companyName: String(fd.get('companyName') ?? '').trim(),
+              contactName: String(fd.get('contactName') ?? '').trim(),
+              fullName: String(fd.get('contactName') ?? '').trim(),
+              email: String(fd.get('email') ?? '').trim(),
+              password: String(fd.get('password') ?? ''),
+              tariffId: Number(fd.get('tariffId')),
+              numbers: selectedNums,
+              initialBalanceKopeks,
+              initialBalanceComment: String(fd.get('initialBalanceComment') ?? '').trim() || undefined,
+            },
+          });
+          closeDialog('admin-dialog');
+          showToast('Клиент создан', 'success');
+          await fetchAll();
+        } catch (err) {
+          showToast(err instanceof ApiError ? err.message : 'Ошибка создания клиента', 'danger');
+        }
+      },
+      'Создание…',
+    );
   };
 
   const openEditDialog = (client: AdminClientDto) => {
@@ -390,26 +406,29 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     );
 
     const form = dialog?.querySelector<HTMLFormElement>('#edit-client-form');
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      try {
-        await apiRequest(`/api/admin/clients/${client.id}`, {
-          method: 'PATCH',
-          body: {
-            companyName: String(fd.get('companyName') ?? '').trim(),
-            contactName: String(fd.get('contactName') ?? '').trim(),
-            tariffId: Number(fd.get('tariffId')),
-            isActive: fd.get('isActive') === 'on',
-          },
-        });
-        closeDialog('admin-dialog');
-        showToast('Данные клиента обновлены', 'success');
-        await fetchAll();
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : 'Ошибка обновления клиента', 'danger');
-      }
-    });
+    bindGuardedSubmit(
+      form,
+      async () => {
+        const fd = new FormData(form!);
+        try {
+          await apiRequest(`/api/admin/clients/${client.id}`, {
+            method: 'PATCH',
+            body: {
+              companyName: String(fd.get('companyName') ?? '').trim(),
+              contactName: String(fd.get('contactName') ?? '').trim(),
+              tariffId: Number(fd.get('tariffId')),
+              isActive: fd.get('isActive') === 'on',
+            },
+          });
+          closeDialog('admin-dialog');
+          showToast('Данные клиента обновлены', 'success');
+          await fetchAll();
+        } catch (err) {
+          showToast(err instanceof ApiError ? err.message : 'Ошибка обновления клиента', 'danger');
+        }
+      },
+      'Сохранение…',
+    );
   };
 
   const openNumbersDialog = (client: AdminClientDto) => {
@@ -450,29 +469,36 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
           }
           <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
             <button type="button" class="outline" data-close-dialog>Отмена</button>
-            <button type="submit" class="fn-btn-yellow">Сохранить номера</button>
+            <button type="submit" class="fn-btn-yellow" ${isLoading ? 'disabled' : ''}>Сохранить номера</button>
           </div>
         </form>
       `,
     );
 
     const form = dialog?.querySelector<HTMLFormElement>('#assign-numbers-form');
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      const selected = fd.getAll('numbers').map(String);
-      try {
-        await apiRequest(`/api/admin/clients/${client.id}/numbers`, {
-          method: 'PUT',
-          body: { numbers: selected },
-        });
-        closeDialog('admin-dialog');
-        showToast('Привязка номеров обновлена', 'success');
-        await fetchAll();
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : 'Ошибка привязки номеров', 'danger');
-      }
-    });
+    bindGuardedSubmit(
+      form,
+      async () => {
+        if (isLoading) {
+          showToast('Дождитесь окончания загрузки списка SMS-номеров', 'info');
+          return;
+        }
+        const fd = new FormData(form!);
+        const selected = fd.getAll('numbers').map(String);
+        try {
+          await apiRequest(`/api/admin/clients/${client.id}/numbers`, {
+            method: 'PUT',
+            body: { numbers: selected },
+          });
+          closeDialog('admin-dialog');
+          showToast('Привязка номеров обновлена', 'success');
+          await fetchAll();
+        } catch (err) {
+          showToast(err instanceof ApiError ? err.message : 'Ошибка привязки номеров', 'danger');
+        }
+      },
+      'Сохранение…',
+    );
   };
 
   const openTopupDialog = (client: AdminClientDto) => {
@@ -499,37 +525,40 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     );
 
     const form = dialog?.querySelector<HTMLFormElement>('#quick-topup-form');
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      let amountKopeks = 0;
-      try {
-        amountKopeks = rubToKopeks(String(fd.get('amountRub') ?? '').trim());
-      } catch {
-        showToast('Некорректная сумма', 'danger');
-        return;
-      }
-      if (amountKopeks <= 0) {
-        showToast('Сумма пополнения должна быть больше 0', 'danger');
-        return;
-      }
-      try {
-        await apiRequest('/api/admin/billing/adjust', {
-          method: 'POST',
-          body: {
-            clientId: client.id,
-            txType: 'topup',
-            amountKopeks,
-            comment: String(fd.get('comment') ?? '').trim(),
-          },
-        });
-        closeDialog('admin-dialog');
-        showToast(`Баланс пополнен на ${formatKopeks(amountKopeks)}`, 'success');
-        await fetchAll();
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : 'Ошибка пополнения баланса', 'danger');
-      }
-    });
+    bindGuardedSubmit(
+      form,
+      async () => {
+        const fd = new FormData(form!);
+        let amountKopeks = 0;
+        try {
+          amountKopeks = rubToKopeks(String(fd.get('amountRub') ?? '').trim());
+        } catch {
+          showToast('Некорректная сумма', 'danger');
+          return;
+        }
+        if (amountKopeks <= 0) {
+          showToast('Сумма пополнения должна быть больше 0', 'danger');
+          return;
+        }
+        try {
+          await apiRequest('/api/admin/billing/adjust', {
+            method: 'POST',
+            body: {
+              clientId: client.id,
+              txType: 'topup',
+              amountKopeks,
+              comment: String(fd.get('comment') ?? '').trim(),
+            },
+          });
+          closeDialog('admin-dialog');
+          showToast(`Баланс пополнен на ${formatKopeks(amountKopeks)}`, 'success');
+          await fetchAll();
+        } catch (err) {
+          showToast(err instanceof ApiError ? err.message : 'Ошибка пополнения баланса', 'danger');
+        }
+      },
+      'Пополнение…',
+    );
   };
 
   const openPasswordDialog = (client: AdminClientDto) => {
@@ -563,25 +592,28 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     );
 
     const form = dialog?.querySelector<HTMLFormElement>('#reset-password-form');
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      const userIdRaw = String(fd.get('userId') ?? '');
-      const password = String(fd.get('password') ?? '');
-      try {
-        await apiRequest(`/api/admin/clients/${client.id}/reset-password`, {
-          method: 'POST',
-          body: {
-            userId: userIdRaw ? Number(userIdRaw) : undefined,
-            password,
-          },
-        });
-        closeDialog('admin-dialog');
-        showToast('Пароль успешно обновлён', 'success');
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : 'Ошибка сброса пароля', 'danger');
-      }
-    });
+    bindGuardedSubmit(
+      form,
+      async () => {
+        const fd = new FormData(form!);
+        const userIdRaw = String(fd.get('userId') ?? '');
+        const password = String(fd.get('password') ?? '');
+        try {
+          await apiRequest(`/api/admin/clients/${client.id}/reset-password`, {
+            method: 'POST',
+            body: {
+              userId: userIdRaw ? Number(userIdRaw) : undefined,
+              password,
+            },
+          });
+          closeDialog('admin-dialog');
+          showToast('Пароль успешно обновлён', 'success');
+        } catch (err) {
+          showToast(err instanceof ApiError ? err.message : 'Ошибка сброса пароля', 'danger');
+        }
+      },
+      'Сохранение…',
+    );
   };
 
   const openImpersonateDialog = (client: AdminClientDto) => {

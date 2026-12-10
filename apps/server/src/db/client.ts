@@ -17,6 +17,9 @@ export function getPool(databaseUrl?: string): Pool {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
     });
+    poolInstance.on('error', (err) => {
+      console.error('Unexpected PostgreSQL pool error:', err);
+    });
   }
   return poolInstance;
 }
@@ -44,6 +47,9 @@ export function createIsolatedDb(
     connectionString: databaseUrl,
     max: 10,
     ...(options?.searchPath ? { options: `-c search_path=${options.searchPath}` } : {}),
+  });
+  pool.on('error', (err) => {
+    console.error('Unexpected isolated PostgreSQL pool error:', err);
   });
   const db = drizzle(pool, { schema });
   return { pool, db };

@@ -291,6 +291,7 @@ export const balanceTransactions = pgTable(
       .where(
         sql`${table.outgoingMessageId} IS NOT NULL AND ${table.txType} IN ('hold', 'capture', 'release')`,
       ),
+    index('idx_balance_tx_outgoing_msg_id').on(table.outgoingMessageId),
     index('idx_balance_tx_client_created').on(table.clientId, table.createdAt),
   ],
 );

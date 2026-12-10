@@ -41,6 +41,7 @@ services:
   app:
     image: ${APP_IMAGE:-ghcr.io/finenumbers/sms:latest}
     pull_policy: always
+    init: true
     restart: unless-stopped
     stop_grace_period: 30s
     depends_on:

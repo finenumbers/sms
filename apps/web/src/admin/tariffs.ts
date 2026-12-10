@@ -1,6 +1,6 @@
 import { formatKopeks, rubToKopeks, type AdminTariffDto } from '@finenumbers/shared';
 import { apiRequest, ApiError } from '../lib/api';
-import { closeDialog, escapeHtml, formatDateTime, openDialog, showToast } from '../lib/dom';
+import { bindGuardedSubmit, closeDialog, escapeHtml, formatDateTime, openDialog, showToast } from '../lib/dom';
 import type { AdminAppContext } from './main';
 
 export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext): () => void {
@@ -145,66 +145,69 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
       }
     });
 
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(form);
-      const allowIntl = fd.get('allowIntl') === 'on';
-      let priceRuKopeks = 0;
-      let priceIntlKopeks: number | null = null;
-      try {
-        priceRuKopeks = rubToKopeks(String(fd.get('priceRuRub') ?? '').trim());
-        const intlStr = String(fd.get('priceIntlRub') ?? '').trim();
-        if (allowIntl) {
-          if (!intlStr) {
-            showToast('Укажите цену за 1 PDU для международных SMS', 'danger');
-            return;
+    bindGuardedSubmit(
+      form,
+      async () => {
+        const fd = new FormData(form!);
+        const allowIntl = fd.get('allowIntl') === 'on';
+        let priceRuKopeks = 0;
+        let priceIntlKopeks: number | null = null;
+        try {
+          priceRuKopeks = rubToKopeks(String(fd.get('priceRuRub') ?? '').trim());
+          const intlStr = String(fd.get('priceIntlRub') ?? '').trim();
+          if (allowIntl) {
+            if (!intlStr) {
+              showToast('Укажите цену за 1 PDU для международных SMS', 'danger');
+              return;
+            }
+            priceIntlKopeks = rubToKopeks(intlStr);
+          } else {
+            priceIntlKopeks = null;
           }
-          priceIntlKopeks = rubToKopeks(intlStr);
-        } else {
-          priceIntlKopeks = null;
+        } catch {
+          showToast('Некорректный формат цены', 'danger');
+          return;
         }
-      } catch {
-        showToast('Некорректный формат цены', 'danger');
-        return;
-      }
 
-      if (priceRuKopeks < 0 || (priceIntlKopeks !== null && priceIntlKopeks < 0)) {
-        showToast('Цена не может быть отрицательной', 'danger');
-        return;
-      }
-
-      try {
-        if (isEdit && existing) {
-          await apiRequest(`/api/admin/tariffs/${existing.id}`, {
-            method: 'PATCH',
-            body: {
-              name: String(fd.get('name') ?? '').trim(),
-              priceRuKopeks,
-              priceIntlKopeks,
-              allowIntl,
-              isActive: fd.get('isActive') === 'on',
-            },
-          });
-          showToast('Тариф обновлён', 'success');
-        } else {
-          await apiRequest('/api/admin/tariffs', {
-            method: 'POST',
-            body: {
-              name: String(fd.get('name') ?? '').trim(),
-              priceRuKopeks,
-              priceIntlKopeks,
-              allowIntl,
-              isActive: fd.get('isActive') === 'on',
-            },
-          });
-          showToast('Тариф создан', 'success');
+        if (priceRuKopeks < 0 || (priceIntlKopeks !== null && priceIntlKopeks < 0)) {
+          showToast('Цена не может быть отрицательной', 'danger');
+          return;
         }
-        closeDialog('admin-dialog');
-        await fetchTariffs();
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения тарифа', 'danger');
-      }
-    });
+
+        try {
+          if (isEdit && existing) {
+            await apiRequest(`/api/admin/tariffs/${existing.id}`, {
+              method: 'PATCH',
+              body: {
+                name: String(fd.get('name') ?? '').trim(),
+                priceRuKopeks,
+                priceIntlKopeks,
+                allowIntl,
+                isActive: fd.get('isActive') === 'on',
+              },
+            });
+            showToast('Тариф обновлён', 'success');
+          } else {
+            await apiRequest('/api/admin/tariffs', {
+              method: 'POST',
+              body: {
+                name: String(fd.get('name') ?? '').trim(),
+                priceRuKopeks,
+                priceIntlKopeks,
+                allowIntl,
+                isActive: fd.get('isActive') === 'on',
+              },
+            });
+            showToast('Тариф создан', 'success');
+          }
+          closeDialog('admin-dialog');
+          await fetchTariffs();
+        } catch (err) {
+          showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения тарифа', 'danger');
+        }
+      },
+      'Сохранение…',
+    );
   };
 
   refreshBtn.addEventListener('click', () => void fetchTariffs());

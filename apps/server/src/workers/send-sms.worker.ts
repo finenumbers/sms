@@ -43,19 +43,33 @@ export async function registerSendSmsWorker(
   registry: ProviderRegistry,
   pstnProvider?: PstnLookupProvider,
 ): Promise<void> {
+  const expireInSeconds = 300;
+  // Stop starting new jobs in a batch well before pg-boss expires the active lock
+  const batchSafetyWindowMs = (expireInSeconds - 60) * 1000;
+
   await boss.createQueue(SMS_SEND_QUEUE, {
     name: SMS_SEND_QUEUE,
     retryLimit: 2,
     retryDelay: 5,
     retryBackoff: true,
-    expireInSeconds: 120,
+    expireInSeconds,
   });
 
   await boss.work<SendSmsJobData>(
     SMS_SEND_QUEUE,
-    { batchSize: 10, pollingIntervalSeconds: 1, includeMetadata: true },
+    { batchSize: 5, pollingIntervalSeconds: 0.5, includeMetadata: true },
     async (jobs) => {
+      const batchDeadlineMs = Date.now() + batchSafetyWindowMs;
       for (const job of jobs) {
+        if (Date.now() >= batchDeadlineMs) {
+          if (jobs.length === 1) {
+            throw new Error('Batch deadline exceeded before dispatch');
+          }
+          await boss.fail(SMS_SEND_QUEUE, job.id, {
+            message: 'Batch deadline exceeded before dispatch',
+          });
+          continue;
+        }
         await throttleByDynamicRate(db);
         const canRetry = job.retryCount < job.retryLimit;
         try {

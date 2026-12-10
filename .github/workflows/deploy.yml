@@ -91,6 +91,7 @@ jobs:
         env:
           NODE_ENV: test
           ENABLE_WORKERS: 'false'
+          REQUIRE_DB_TESTS: 'true'
           DATABASE_URL: postgres://finenumbers:finenumbers_ci_password@127.0.0.1:5432/finenumbers_sms
         run: npm run test:server
 
@@ -111,18 +112,25 @@ jobs:
 
       - name: Prepare release image metadata
         id: img
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           IMAGE_BASE="ghcr.io/${REPO_LOWER}"
           SHORT_SHA="${GITHUB_SHA::7}"
 
           if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
-            RAW_TAG="${{ github.event.release.tag_name }}"
+            RAW_TAG="${RELEASE_TAG}"
           else
-            RAW_TAG="${{ inputs.version }}"
+            RAW_TAG="${INPUT_VERSION}"
           fi
 
           if [[ -n "${RAW_TAG}" ]]; then
+            if [[ ! "${RAW_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid version tag format: ${RAW_TAG}"
+              exit 1
+            fi
             CLEAN_VER="${RAW_TAG#v}"
             APP_VER="${CLEAN_VER}"
             TAGS="${IMAGE_BASE}:${RAW_TAG},${IMAGE_BASE}:${CLEAN_VER},${IMAGE_BASE}:latest"
@@ -131,8 +139,10 @@ jobs:
             TAGS="${IMAGE_BASE}:sha-${SHORT_SHA},${IMAGE_BASE}:latest"
           fi
 
-          echo "app_version=${APP_VER}" >> "${GITHUB_OUTPUT}"
-          echo "tags=${TAGS}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "app_version=${APP_VER}"
+            echo "tags=${TAGS}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Configure Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -172,11 +182,14 @@ jobs:
           echo "Portainer stack webhook triggered successfully."
 
       - name: Write deployment summary
+        env:
+          APP_VERSION: ${{ steps.img.outputs.app_version }}
+          IMAGE_TAGS: ${{ steps.img.outputs.tags }}
         run: |
-          cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
-          ## Release published to GHCR
-
-          - **Version**: \`${{ steps.img.outputs.app_version }}\`
-          - **Tags**: \`${{ steps.img.outputs.tags }}\`
-          - **Portainer default image**: \`ghcr.io/finenumbers/sms:latest\`
-          EOF
+          {
+            echo "## Release published to GHCR"
+            echo ""
+            echo "- **Version**: \`${APP_VERSION}\`"
+            echo "- **Tags**: \`${IMAGE_TAGS}\`"
+            echo "- **Portainer default image**: \`ghcr.io/finenumbers/sms:latest\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

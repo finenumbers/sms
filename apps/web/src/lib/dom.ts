@@ -210,3 +210,58 @@ export function insertAtCursor(textarea: HTMLTextAreaElement, textToInsert: stri
   textarea.setSelectionRange(nextPos, nextPos);
   textarea.dispatchEvent(new Event('input', { bubbles: true }));
 }
+
+export function bindGuardedSubmit(
+  form: HTMLFormElement | null | undefined,
+  handler: (e: SubmitEvent) => Promise<void>,
+  busyLabel?: string,
+): void {
+  if (!form) return;
+  let inFlight = false;
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (inFlight) return;
+    inFlight = true;
+    const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+    const prevDisabled = submitBtn?.disabled ?? false;
+    const prevText = submitBtn?.textContent ?? '';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      if (busyLabel) submitBtn.textContent = busyLabel;
+    }
+    try {
+      await handler(e);
+    } finally {
+      inFlight = false;
+      if (submitBtn && submitBtn.isConnected) {
+        submitBtn.disabled = prevDisabled;
+        if (busyLabel) submitBtn.textContent = prevText;
+      }
+    }
+  });
+}
+
+export function bindGuardedClick(
+  button: HTMLButtonElement | null | undefined,
+  handler: (e: MouseEvent) => Promise<void>,
+  busyLabel?: string,
+): void {
+  if (!button) return;
+  let inFlight = false;
+  button.addEventListener('click', async (e) => {
+    if (inFlight || button.disabled) return;
+    inFlight = true;
+    const prevText = button.textContent ?? '';
+    button.disabled = true;
+    if (busyLabel) button.textContent = busyLabel;
+    try {
+      await handler(e);
+    } finally {
+      inFlight = false;
+      if (button.isConnected) {
+        button.disabled = false;
+        if (busyLabel) button.textContent = prevText;
+      }
+    }
+  });
+}

@@ -3,6 +3,7 @@ import '@knadh/oat/oat.min.js';
 import type { AdminMeResponse } from '@finenumbers/shared';
 import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
 import { showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
+import { initWindowScrollHelpers } from '../lib/infinite-list';
 import { mountAdminClients } from './clients';
 import { mountAdminTariffs } from './tariffs';
 import { mountAdminNumbers } from './numbers';
@@ -77,6 +78,7 @@ function renderRoute(): void {
 async function bootstrap(): Promise<void> {
   wireDialogClose('admin-dialog');
   wireMobileSidebarToggle();
+  initWindowScrollHelpers();
 
   try {
     const me = await apiRequest<AdminMeResponse>('/api/admin/auth/me');

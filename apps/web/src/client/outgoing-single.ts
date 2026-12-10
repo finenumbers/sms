@@ -23,6 +23,7 @@ import {
   renderStatusBadge,
   showToast,
 } from '../lib/dom';
+import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { ClientAppContext } from './main';
 
 export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContext): () => void {
@@ -123,7 +124,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
           <button type="button" class="outline fn-btn-sm" id="single-refresh-btn">Обновить</button>
         </div>
 
-        <div class="fn-table-wrap">
+        <div class="fn-table-wrap" id="single-recent-wrap">
           <table class="fn-table fn-table--fit">
             <thead>
               <tr>
@@ -160,6 +161,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   const calcCost = container.querySelector<HTMLElement>('#calc-cost')!;
   const carrierOpEl = container.querySelector<HTMLElement>('#single-carrier-op')!;
   const carrierGarEl = container.querySelector<HTMLElement>('#single-carrier-gar')!;
+  const recentTableWrap = container.querySelector<HTMLElement>('#single-recent-wrap')!;
   const recentTbody = container.querySelector<HTMLElement>('#single-recent-tbody')!;
   const refreshBtn = container.querySelector<HTMLButtonElement>('#single-refresh-btn')!;
 
@@ -168,9 +170,6 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   }
 
   let isSubmitting = false;
-  let latestItems: ClientOutgoingMessageDto[] = [];
-  let lastSignature = '';
-  let requestSeq = 0;
   let openDialogMsgId: string | null = null;
 
   const carrierCache = new Map<string, PhoneCarrierInfoDto>();
@@ -380,94 +379,82 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   const onBalanceEvent = () => recalculate();
   window.addEventListener('fn:balance-updated', onBalanceEvent);
 
-  const loadRecent = async (isBackground = false) => {
-    const seq = ++requestSeq;
-    try {
-      const res = await apiRequest<PaginatedResponse<ClientOutgoingMessageDto>>(
-        `/api/client/outgoing${buildQuery({ page: 1, limit: 15, campaignId: 'single' })}`,
-      );
-      if (seq !== requestSeq) return;
-
-      latestItems = res.items;
-      const nextSignature = JSON.stringify(
-        res.items.map((m) => [
-          m.id,
-          m.status,
-          m.billingStatus,
-          m.actualPdu,
-          m.estimatedPdu,
-          m.heldKopeks,
-          m.chargedKopeks,
-          m.errorMessage,
-          m.deliveredAt,
-          m.recipientOperator,
-          m.recipientGar,
-        ]),
-      );
-
-      if (nextSignature === lastSignature && lastSignature !== '') {
-        return;
-      }
-      const hadPrevious = lastSignature !== '';
-      lastSignature = nextSignature;
-
-      if (res.items.length === 0) {
-        recentTbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Одиночных исходящих SMS пока нет</td></tr>`;
-        return;
-      }
-
-      recentTbody.innerHTML = res.items
-        .map((msg) => {
-          const pdu = msg.actualPdu ?? msg.estimatedPdu;
-          const billingHtml = renderBillingBadge(msg.billingStatus, msg.heldKopeks, msg.chargedKopeks);
-          return `
-            <tr>
-              <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
-              <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.recipientNumber, 'outgoing')}</td>
-              <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
-              <td class="tabular fn-col-finance">
-                <div>${pdu} PDU</div>
-                <div>${billingHtml}</div>
-              </td>
-              <td>${renderStatusBadge(msg.status)}</td>
-              <td class="fn-col-text">
-                <div class="fn-text-cell">
-                  <div class="fn-text-preview fn-text-clickable" data-msg-id="${escapeHtml(msg.id)}" title="Нажмите для полного текста">${escapeHtml(msg.text)}</div>
-                </div>
-              </td>
-            </tr>
-          `;
-        })
-        .join('');
-
-      recentTbody.querySelectorAll<HTMLElement>('[data-msg-id]').forEach((el) => {
-        el.addEventListener('click', () => {
-          const found = latestItems.find((item) => item.id === el.dataset.msgId);
-          if (!found) return;
-          openDialogMsgId = found.id;
-          renderMessageModal(found);
-        });
-      });
-
+  const recentTable = createCursorInfiniteTable<ClientOutgoingMessageDto>({
+    tbody: recentTbody,
+    tableWrap: recentTableWrap,
+    colSpan: 7,
+    pageSize: 30,
+    visibilityEl: container,
+    emptyText: 'Одиночных исходящих SMS пока нет',
+    errorText: 'Не удалось загрузить исходящие SMS',
+    loadingText: 'Загрузка…',
+    getId: (m) => m.id,
+    getItemSignature: (m) => [
+      m.id,
+      m.status,
+      m.billingStatus,
+      m.actualPdu,
+      m.estimatedPdu,
+      m.heldKopeks,
+      m.chargedKopeks,
+      m.errorMessage,
+      m.deliveredAt,
+      m.recipientOperator,
+      m.recipientGar,
+    ],
+    fetchPage: ({ cursor, limit }) =>
+      apiRequest<PaginatedResponse<ClientOutgoingMessageDto>>(
+        `/api/client/outgoing${buildQuery({
+          limit,
+          cursor: cursor ?? undefined,
+          campaignId: 'single',
+        })}`,
+      ),
+    renderRow: (msg) => {
+      const pdu = msg.actualPdu ?? msg.estimatedPdu;
+      const billingHtml = renderBillingBadge(msg.billingStatus, msg.heldKopeks, msg.chargedKopeks);
+      return `
+        <tr>
+          <td class="tabular">${renderDateTimeCell(msg.createdAt)}</td>
+          <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
+          <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.recipientNumber, 'outgoing')}</td>
+          <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
+          <td class="tabular fn-col-finance">
+            <div>${pdu} PDU</div>
+            <div>${billingHtml}</div>
+          </td>
+          <td>${renderStatusBadge(msg.status)}</td>
+          <td class="fn-col-text">
+            <div class="fn-text-cell">
+              <div class="fn-text-preview fn-text-clickable" data-msg-id="${escapeHtml(msg.id)}" title="Нажмите для полного текста">${escapeHtml(msg.text)}</div>
+            </div>
+          </td>
+        </tr>
+      `;
+    },
+    onAfterRender: (items) => {
       if (openDialogMsgId && dialogEl?.open) {
-        const updatedOpen = latestItems.find((item) => item.id === openDialogMsgId);
+        const updatedOpen = items.find((item) => item.id === openDialogMsgId);
         if (updatedOpen) {
           renderMessageModal(updatedOpen);
         }
       }
-
-      if (isBackground && hadPrevious) {
+    },
+    onDataChanged: (_items, isBackground) => {
+      if (isBackground) {
         void ctx.refreshBalance();
       }
-    } catch (err) {
-      if (!isBackground && lastSignature === '') {
-        recentTbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить исходящие SMS</td></tr>`;
-      }
-      console.error(err);
-      if (isBackground) throw err;
-    }
-  };
+    },
+  });
+
+  recentTbody.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-msg-id]');
+    if (!target) return;
+    const found = recentTable.getItems().find((item) => item.id === target.dataset.msgId);
+    if (!found) return;
+    openDialogMsgId = found.id;
+    renderMessageModal(found);
+  });
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -503,7 +490,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
       textArea.value = '';
       recipientInput.value = '';
       showToast('SMS принято в отправку', 'success');
-      await loadRecent(false);
+      await recentTable.reset({ showLoading: false });
       poller.reschedule();
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Не удалось отправить SMS';
@@ -517,30 +504,41 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   });
 
   const poller = createAutoRefresh({
-    task: (isBackground) => loadRecent(isBackground),
+    task: async (isBackground) => {
+      await recentTable.refresh(isBackground);
+    },
     fastIntervalMs: 4_000,
     idleIntervalMs: 12_000,
     watchVisibilityEl: container,
     isHot: () =>
-      latestItems.some(
-        (m) =>
-          m.billingStatus === 'held' ||
-          m.status === 'queued' ||
-          m.status === 'sending' ||
-          m.status === 'sent',
-      ),
+      recentTable
+        .getItems()
+        .some(
+          (m) =>
+            m.billingStatus === 'held' ||
+            m.status === 'queued' ||
+            m.status === 'sending' ||
+            m.status === 'sent',
+        ),
   });
 
   refreshBtn.addEventListener('click', () => {
-    void loadRecent(false).then(() => poller.reschedule());
+    void recentTable
+      .reset({ showLoading: false })
+      .catch(() => {})
+      .then(() => poller.reschedule());
     void ctx.refreshBalance();
   });
 
   recalculate();
-  void loadRecent(false).then(() => poller.start(false));
+  void recentTable
+    .reset({ showLoading: true })
+    .catch(() => {})
+    .then(() => poller.start(false));
 
   return () => {
     poller.stop();
+    recentTable.destroy();
     cancelCarrierLookup();
     dialogEl?.removeEventListener('close', onDialogClose);
     window.removeEventListener('fn:balance-updated', onBalanceEvent);

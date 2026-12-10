@@ -42,6 +42,12 @@ import {
   DOCUMENTED_STAT_KEYS,
   extractUndocumentedFields,
 } from '../integrations/runexis/webhook-parser.js';
+import {
+  decodeTimeIntIdCursor,
+  decodeTimeTextIdCursor,
+  decodeTimeUuidCursor,
+  encodeTimeIdCursor,
+} from '../lib/cursor.js';
 import { badRequest, conflict, forbidden, notFound, sanitizeClientError } from '../lib/errors.js';
 import {
   adjustHold,
@@ -1397,6 +1403,7 @@ export async function queryClientOutgoing(
     page?: number;
     limit?: number;
     maxLimit?: number;
+    cursor?: string;
     pstnProvider?: PstnLookupProvider;
     maxLivePstnLookups?: number;
   },
@@ -1404,7 +1411,8 @@ export async function queryClientOutgoing(
   const page = Math.max(1, filters.page ?? 1);
   const maxLimit = Math.max(1, filters.maxLimit ?? 200);
   const limit = Math.min(maxLimit, Math.max(1, filters.limit ?? 30));
-  const offset = (page - 1) * limit;
+  const cursor = decodeTimeUuidCursor(filters.cursor);
+  const offset = cursor ? 0 : (page - 1) * limit;
 
   const conditions = [eq(outgoingMessages.clientId, clientId)];
   const fromDate = parseDateFilterBound(filters.from, false);
@@ -1450,23 +1458,36 @@ export async function queryClientOutgoing(
   }
 
   const whereClause = and(...conditions);
+  const dataConditions = cursor
+    ? [
+        ...conditions,
+        sql`(${outgoingMessages.createdAt}, ${outgoingMessages.id}) < (${cursor.ts}::timestamptz, ${cursor.id}::uuid)`,
+      ]
+    : conditions;
 
   const [countRes] = await db
     .select({ count: sql<number>`count(*)::int` })
     .from(outgoingMessages)
     .where(whereClause);
 
-  const rows = await db
+  const rawRows = await db
     .select({
       msg: outgoingMessages,
       campaignName: campaigns.name,
+      cursorTs: sql<string>`to_char(${outgoingMessages.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
     })
     .from(outgoingMessages)
     .leftJoin(campaigns, eq(outgoingMessages.campaignId, campaigns.id))
-    .where(whereClause)
-    .orderBy(desc(outgoingMessages.createdAt))
-    .limit(limit)
+    .where(and(...dataConditions))
+    .orderBy(desc(outgoingMessages.createdAt), desc(outgoingMessages.id))
+    .limit(limit + 1)
     .offset(offset);
+
+  const hasMore = rawRows.length > limit;
+  const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
+  const lastRow = rows[rows.length - 1];
+  const nextCursor =
+    hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursorTs, lastRow.msg.id) : null;
 
   const items = rows.map((r) => toClientOutgoingDto(r.msg, r.campaignName));
 
@@ -1495,8 +1516,10 @@ export async function queryClientOutgoing(
   return {
     items,
     total: countRes?.count ?? 0,
-    page,
+    page: cursor ? 1 : page,
     limit,
+    nextCursor,
+    hasMore,
   };
 }
 
@@ -1511,6 +1534,7 @@ export async function queryClientIncoming(
     page?: number;
     limit?: number;
     maxLimit?: number;
+    cursor?: string;
     pstnProvider?: PstnLookupProvider;
     maxLivePstnLookups?: number;
   },
@@ -1518,7 +1542,8 @@ export async function queryClientIncoming(
   const page = Math.max(1, filters.page ?? 1);
   const maxLimit = Math.max(1, filters.maxLimit ?? 200);
   const limit = Math.min(maxLimit, Math.max(1, filters.limit ?? 30));
-  const offset = (page - 1) * limit;
+  const cursor = decodeTimeIntIdCursor(filters.cursor);
+  const offset = cursor ? 0 : (page - 1) * limit;
 
   const conditions = [eq(incomingMessages.clientId, clientId)];
   const fromDate = parseDateFilterBound(filters.from, false);
@@ -1552,23 +1577,38 @@ export async function queryClientIncoming(
   }
 
   const whereClause = and(...conditions);
+  const dataConditions = cursor
+    ? [
+        ...conditions,
+        sql`(${incomingMessages.receivedAt}, ${incomingMessages.id}) < (${cursor.ts}::timestamptz, ${cursor.id}::int)`,
+      ]
+    : conditions;
 
   const [countRes] = await db
     .select({ count: sql<number>`count(*)::int` })
     .from(incomingMessages)
     .where(whereClause);
 
-  const rows = await db
-    .select()
+  const rawRows = await db
+    .select({
+      msg: incomingMessages,
+      cursorTs: sql<string>`to_char(${incomingMessages.receivedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+    })
     .from(incomingMessages)
-    .where(whereClause)
-    .orderBy(desc(incomingMessages.receivedAt))
-    .limit(limit)
+    .where(and(...dataConditions))
+    .orderBy(desc(incomingMessages.receivedAt), desc(incomingMessages.id))
+    .limit(limit + 1)
     .offset(offset);
+
+  const hasMore = rawRows.length > limit;
+  const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
+  const lastRow = rows[rows.length - 1];
+  const nextCursor =
+    hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursorTs, lastRow.msg.id) : null;
 
   const senderCarriers = await lookupPhoneCarriersBatch(
     db,
-    rows.map((r) => r.senderNumber),
+    rows.map((r) => r.msg.senderNumber),
     {
       provider: filters.pstnProvider,
       maxLiveLookups: filters.maxLivePstnLookups,
@@ -1576,7 +1616,7 @@ export async function queryClientIncoming(
   );
 
   return {
-    items: rows.map((r) => {
+    items: rows.map(({ msg: r }) => {
       const norm = normalizePhone(r.senderNumber);
       const key = norm.valid && norm.normalized ? norm.normalized : r.senderNumber;
       const info = senderCarriers.get(key);
@@ -1592,8 +1632,10 @@ export async function queryClientIncoming(
       };
     }),
     total: countRes?.count ?? 0,
-    page,
+    page: cursor ? 1 : page,
     limit,
+    nextCursor,
+    hasMore,
   };
 }
 
@@ -1802,12 +1844,14 @@ export async function queryAdminSmsTasks(
     search?: string;
     page?: number;
     limit?: number;
+    cursor?: string;
     pstnProvider?: PstnLookupProvider;
   } = {},
 ): Promise<PaginatedResponse<AdminSmsTaskDto>> {
   const page = Math.max(1, filters.page ?? 1);
   const limit = Math.min(200, Math.max(1, filters.limit ?? 30));
-  const offset = (page - 1) * limit;
+  const cursor = decodeTimeTextIdCursor(filters.cursor);
+  const offset = cursor ? 0 : (page - 1) * limit;
 
   const whereParts: SQL[] = [];
 
@@ -1861,6 +1905,14 @@ export async function queryAdminSmsTasks(
 
   const whereSql =
     whereParts.length > 0 ? sql`WHERE ${sql.join(whereParts, sql` AND `)}` : sql``;
+  const dataWhereParts = cursor
+    ? [
+        ...whereParts,
+        sql`(t.created_at, t.id) < (${cursor.ts}::timestamptz, ${cursor.id}::text)`,
+      ]
+    : whereParts;
+  const dataWhereSql =
+    dataWhereParts.length > 0 ? sql`WHERE ${sql.join(dataWhereParts, sql` AND `)}` : sql``;
 
   const cteSql = sql`
     WITH unified_tasks AS (
@@ -1966,39 +2018,47 @@ export async function queryAdminSmsTasks(
 
   const dataRes = await db.execute(sql`
     ${cteSql}
-    SELECT *
+    SELECT
+      t.*,
+      to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
     FROM unified_tasks t
-    ${whereSql}
+    ${dataWhereSql}
     ORDER BY t.created_at DESC, t.id DESC
-    LIMIT ${limit}
+    LIMIT ${limit + 1}
     OFFSET ${offset}
   `);
 
-  const items: AdminSmsTaskDto[] = (
-    dataRes.rows as Array<{
-      kind: AdminSmsTaskKind;
-      id: string;
-      client_id: number | string;
-      client_company_name: string;
-      campaign_id: number | string | null;
-      campaign_name: string | null;
-      sender_number: string;
-      recipient_number: string;
-      recipient_operator: string | null;
-      recipient_gar: string | null;
-      text: string;
-      pdu: number | string;
-      status: AdminSmsTaskDto['status'];
-      billing_status: AdminSmsTaskDto['billingStatus'];
-      held_kopeks: number | string;
-      charged_kopeks: number | string;
-      provider_message_id: string | null;
-      provider_error_raw: string | null;
-      events_count: number | string;
-      has_undocumented_data: boolean;
-      created_at: Date | string;
-    }>
-  ).map((r) => ({
+  const rawRows = dataRes.rows as Array<{
+    kind: AdminSmsTaskKind;
+    id: string;
+    client_id: number | string;
+    client_company_name: string;
+    campaign_id: number | string | null;
+    campaign_name: string | null;
+    sender_number: string;
+    recipient_number: string;
+    recipient_operator: string | null;
+    recipient_gar: string | null;
+    text: string;
+    pdu: number | string;
+    status: AdminSmsTaskDto['status'];
+    billing_status: AdminSmsTaskDto['billingStatus'];
+    held_kopeks: number | string;
+    charged_kopeks: number | string;
+    provider_message_id: string | null;
+    provider_error_raw: string | null;
+    events_count: number | string;
+    has_undocumented_data: boolean;
+    created_at: Date | string;
+    cursor_ts: string;
+  }>;
+
+  const hasMore = rawRows.length > limit;
+  const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+  const lastRow = pageRows[pageRows.length - 1];
+  const nextCursor = hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursor_ts, lastRow.id) : null;
+
+  const items: AdminSmsTaskDto[] = pageRows.map((r) => ({
     kind: r.kind,
     id: r.id,
     clientId: Number(r.client_id),
@@ -2066,8 +2126,10 @@ export async function queryAdminSmsTasks(
   return {
     items,
     total,
-    page,
+    page: cursor ? 1 : page,
     limit,
+    nextCursor,
+    hasMore,
   };
 }
 

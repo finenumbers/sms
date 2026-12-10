@@ -15,12 +15,11 @@ import {
   renderPrimaryPhoneCell,
   renderStatusBadge,
 } from '../lib/dom';
+import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { ClientAppContext } from './main';
 
 export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): () => void {
   const numbers = ctx.me.numbers;
-  let page = 1;
-  const limit = 25;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -59,7 +58,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
         <button type="button" class="fn-btn-dark" id="inc-apply-btn">Применить</button>
       </div>
 
-      <div class="fn-table-wrap">
+      <div class="fn-table-wrap" id="incoming-table-wrap">
         <table class="fn-table fn-table--fit">
           <thead>
             <tr>
@@ -77,14 +76,6 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
           </tbody>
         </table>
       </div>
-
-      <div class="fn-pagination" id="incoming-pagination" hidden>
-        <span id="incoming-page-info"></span>
-        <div class="fn-actions-row">
-          <button type="button" class="outline fn-btn-sm" id="inc-prev">← Назад</button>
-          <button type="button" class="outline fn-btn-sm" id="inc-next">Вперёд →</button>
-        </div>
-      </div>
     </article>
   `;
 
@@ -94,11 +85,8 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
   const searchInput = container.querySelector<HTMLInputElement>('#inc-search')!;
   const applyBtn = container.querySelector<HTMLButtonElement>('#inc-apply-btn')!;
   const refreshBtn = container.querySelector<HTMLButtonElement>('#incoming-refresh-btn')!;
+  const tableWrap = container.querySelector<HTMLElement>('#incoming-table-wrap')!;
   const tbody = container.querySelector<HTMLElement>('#incoming-tbody')!;
-  const pagination = container.querySelector<HTMLElement>('#incoming-pagination')!;
-  const pageInfo = container.querySelector<HTMLElement>('#incoming-page-info')!;
-  const prevBtn = container.querySelector<HTMLButtonElement>('#inc-prev')!;
-  const nextBtn = container.querySelector<HTMLButtonElement>('#inc-next')!;
 
   let appliedFilters = {
     from: '',
@@ -106,9 +94,6 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
     receiver: '',
     search: '',
   };
-  let latestItems: ClientIncomingMessageDto[] = [];
-  let lastSignature = '';
-  let requestSeq = 0;
 
   const syncFiltersFromInputs = () => {
     appliedFilters = {
@@ -119,143 +104,108 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
     };
   };
 
-  const loadData = async (isBackground = false) => {
-    const seq = ++requestSeq;
-    try {
-      const qs = buildQuery({
-        ...appliedFilters,
-        page,
-        limit,
-      });
-      const res = await apiRequest<PaginatedResponse<ClientIncomingMessageDto>>(
-        `/api/client/incoming${qs}`,
-      );
-      if (seq !== requestSeq) return;
+  const incomingTable = createCursorInfiniteTable<ClientIncomingMessageDto>({
+    tbody,
+    tableWrap,
+    colSpan: 7,
+    pageSize: 30,
+    emptyText: 'Входящих SMS за выбранный период нет',
+    errorText: 'Не удалось загрузить входящие SMS',
+    loadingText: 'Загрузка входящих SMS…',
+    getId: (m) => String(m.id),
+    getItemSignature: (m) => [m.id, m.receivedAt, m.pdu, m.senderOperator, m.senderGar],
+    fetchPage: ({ cursor, limit }) =>
+      apiRequest<PaginatedResponse<ClientIncomingMessageDto>>(
+        `/api/client/incoming${buildQuery({
+          ...appliedFilters,
+          limit,
+          cursor: cursor ?? undefined,
+        })}`,
+      ),
+    renderRow: (msg) => `
+      <tr>
+        <td class="tabular">${renderDateTimeCell(msg.receivedAt)}</td>
+        <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.senderNumber, 'incoming')}</td>
+        <td class="fn-col-carrier">${renderCarrierCell(msg.senderOperator, msg.senderGar, {
+          direction: normalizePhone(msg.senderNumber).direction,
+        })}</td>
+        <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
+        <td class="tabular fn-col-finance">
+          <div>${msg.pdu} PDU</div>
+          <div class="fn-money-muted">0,00 ₽</div>
+        </td>
+        <td>${renderStatusBadge('received')}</td>
+        <td class="fn-col-text">
+          <div class="fn-text-cell">
+            <div class="fn-text-preview fn-text-clickable" data-inc-id="${msg.id}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
+          </div>
+        </td>
+      </tr>
+    `,
+  });
 
-      latestItems = res.items;
-      const nextSignature = JSON.stringify({
-        total: res.total,
-        page: res.page,
-        items: res.items.map((m) => [m.id, m.receivedAt, m.pdu, m.senderOperator, m.senderGar]),
-      });
-
-      if (nextSignature === lastSignature && lastSignature !== '') {
-        return;
-      }
-      lastSignature = nextSignature;
-
-      if (res.items.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Входящих SMS за выбранный период нет</td></tr>`;
-        pagination.hidden = true;
-        return;
-      }
-
-      tbody.innerHTML = res.items
-        .map(
-          (msg) => `
-            <tr>
-              <td class="tabular">${renderDateTimeCell(msg.receivedAt)}</td>
-              <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.senderNumber, 'incoming')}</td>
-              <td class="fn-col-carrier">${renderCarrierCell(msg.senderOperator, msg.senderGar, {
-                direction: normalizePhone(msg.senderNumber).direction,
-              })}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
-              <td class="tabular fn-col-finance">
-                <div>${msg.pdu} PDU</div>
-                <div class="fn-money-muted">0,00 ₽</div>
-              </td>
-              <td>${renderStatusBadge('received')}</td>
-              <td class="fn-col-text">
-                <div class="fn-text-cell">
-                  <div class="fn-text-preview fn-text-clickable" data-inc-id="${msg.id}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
-                </div>
-              </td>
-            </tr>
-          `,
-        )
-        .join('');
-
-      tbody.querySelectorAll<HTMLElement>('[data-inc-id]').forEach((el) => {
-        el.addEventListener('click', () => {
-          const id = Number(el.dataset.incId);
-          const found = latestItems.find((item) => item.id === id);
-          if (!found) return;
-          const senderDir = normalizePhone(found.senderNumber).direction;
-          openDialog(
-            'client-dialog',
-            `Входящее SMS от ${formatPhoneDisplay(found.senderNumber)}`,
-            `
-              <div class="fn-form-stack">
-                <div class="fn-actions-row">
-                  <span><strong>Отправитель:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
-                  <span><strong>Получатель:</strong> ${escapeHtml(formatPhoneDisplay(found.receiverNumber))}</span>
-                </div>
-                ${
-                  found.senderOperator || senderDir === 'intl'
-                    ? `<div><div class="fn-field-hint" style="margin-bottom:2px">Оператор связи</div>${renderCarrierCell(found.senderOperator, found.senderGar, { direction: senderDir })}</div>`
-                    : ''
-                }
-                <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
-                <div class="fn-field-hint">Получено: ${escapeHtml(formatDateTime(found.receivedAt))}</div>
-              </div>
-            `,
-          );
-        });
-      });
-
-      const totalPages = Math.max(1, Math.ceil(res.total / res.limit));
-      pagination.hidden = res.total <= res.limit && page === 1;
-      pageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
-      prevBtn.disabled = res.page <= 1;
-      nextBtn.disabled = res.page >= totalPages;
-    } catch (err) {
-      if (!isBackground && lastSignature === '') {
-        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
-      }
-      console.error(err);
-      if (isBackground) throw err;
-    }
-  };
+  tbody.addEventListener('click', (e) => {
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-inc-id]');
+    if (!target) return;
+    const id = Number(target.dataset.incId);
+    const found = incomingTable.getItems().find((item) => item.id === id);
+    if (!found) return;
+    const senderDir = normalizePhone(found.senderNumber).direction;
+    openDialog(
+      'client-dialog',
+      `Входящее SMS от ${formatPhoneDisplay(found.senderNumber)}`,
+      `
+        <div class="fn-form-stack">
+          <div class="fn-actions-row">
+            <span><strong>Отправитель:</strong> ${escapeHtml(formatPhoneDisplay(found.senderNumber))}</span>
+            <span><strong>Получатель:</strong> ${escapeHtml(formatPhoneDisplay(found.receiverNumber))}</span>
+          </div>
+          ${
+            found.senderOperator || senderDir === 'intl'
+              ? `<div><div class="fn-field-hint" style="margin-bottom:2px">Оператор связи</div>${renderCarrierCell(found.senderOperator, found.senderGar, { direction: senderDir })}</div>`
+              : ''
+          }
+          <pre class="fn-pre-box">${escapeHtml(found.text)}</pre>
+          <div class="fn-field-hint">Получено: ${escapeHtml(formatDateTime(found.receivedAt))}</div>
+        </div>
+      `,
+    );
+  });
 
   const poller = createAutoRefresh({
-    task: (isBackground) => loadData(isBackground),
+    task: async (isBackground) => {
+      await incomingTable.refresh(isBackground);
+    },
     fastIntervalMs: 10_000,
     idleIntervalMs: 10_000,
   });
 
-  applyBtn.addEventListener('click', () => {
+  const applyAndReload = () => {
     syncFiltersFromInputs();
-    page = 1;
-    lastSignature = '';
-    void loadData(false).then(() => poller.reschedule());
-  });
+    void incomingTable
+      .reset({ showLoading: true })
+      .catch(() => {})
+      .then(() => poller.reschedule());
+  };
+
+  applyBtn.addEventListener('click', applyAndReload);
   searchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      syncFiltersFromInputs();
-      page = 1;
-      lastSignature = '';
-      void loadData(false).then(() => poller.reschedule());
-    }
+    if (e.key === 'Enter') applyAndReload();
   });
   refreshBtn.addEventListener('click', () => {
-    void loadData(false).then(() => poller.reschedule());
-  });
-  prevBtn.addEventListener('click', () => {
-    if (page > 1) {
-      page -= 1;
-      lastSignature = '';
-      void loadData(false).then(() => poller.reschedule());
-    }
-  });
-  nextBtn.addEventListener('click', () => {
-    page += 1;
-    lastSignature = '';
-    void loadData(false).then(() => poller.reschedule());
+    void incomingTable
+      .reset({ showLoading: false })
+      .catch(() => {})
+      .then(() => poller.reschedule());
   });
 
-  void loadData(false).then(() => poller.start(false));
+  void incomingTable
+    .reset({ showLoading: true })
+    .catch(() => {})
+    .then(() => poller.start(false));
 
   return () => {
     poller.stop();
+    incomingTable.destroy();
   };
 }

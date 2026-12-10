@@ -2,6 +2,7 @@ import { formatPhoneDisplay, type AdminNumberDto } from '@finenumbers/shared';
 import { apiRequest, ApiError } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
 import { escapeHtml, formatDateTime, showToast } from '../lib/dom';
+import { createClientChunkedTable } from '../lib/infinite-list';
 import type { AdminAppContext } from './main';
 
 export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext): () => void {
@@ -37,7 +38,7 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
         <button type="button" class="outline fn-btn-sm" id="num-refresh-btn">Обновить список</button>
       </div>
 
-      <div class="fn-table-wrap">
+      <div class="fn-table-wrap" id="admin-numbers-wrap">
         <table class="fn-table fn-table--fit">
           <thead>
             <tr>
@@ -62,7 +63,66 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
   const filterSelect = container.querySelector<HTMLSelectElement>('#num-filter')!;
   const searchInput = container.querySelector<HTMLInputElement>('#num-search')!;
   const refreshBtn = container.querySelector<HTMLButtonElement>('#num-refresh-btn')!;
+  const tableWrap = container.querySelector<HTMLElement>('#admin-numbers-wrap')!;
   const tbody = container.querySelector<HTMLElement>('#admin-numbers-tbody')!;
+
+  const flag = (label: string, on: boolean) =>
+    `<span class="${on ? 'fn-flag-on' : 'fn-flag-off'}">${label}:${on ? '✓' : '✗'}</span>`;
+
+  const numbersTable = createClientChunkedTable<AdminNumberDto>({
+    tbody,
+    tableWrap,
+    colSpan: 7,
+    chunkSize: 50,
+    emptyText: 'Номера с поддержкой отправки SMS не найдены. Нажмите «Синхронизировать с API».',
+    renderRow: (n) => `
+      <tr>
+        <td class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</td>
+        <td style="font-weight:700">${escapeHtml(n.operator || '—')}</td>
+        <td>${escapeHtml(n.garTerritory || '—')}</td>
+        <td>
+          <span class="fn-status" data-variant="${n.blockStatus === 'active' ? 'success' : 'neutral'}">
+            ${escapeHtml(n.blockStatus || 'active')}
+          </span>
+        </td>
+        <td style="font-size:12px">
+          <div style="display:flex;gap:8px;white-space:nowrap">
+            ${flag('in', n.smsIn)}
+            ${flag('dom_out', n.smsDomOut)}
+            ${flag('int_out', n.smsIntOut)}
+            ${flag('in_mass', n.smsInMass)}
+          </div>
+        </td>
+        <td>
+          ${
+            n.assignedClientName
+              ? `<span class="fn-status" data-variant="success">${escapeHtml(n.assignedClientName)}</span>`
+              : `<span class="fn-field-hint">Свободен</span>`
+          }
+        </td>
+        <td class="tabular fn-col-stretch" style="white-space:nowrap">${escapeHtml(formatDateTime(n.lastSyncedAt))}</td>
+      </tr>
+    `,
+  });
+
+  const renderTable = (preserveRenderedCount = false) => {
+    const f = filterSelect.value;
+    const q = searchInput.value.trim().toLowerCase();
+
+    const filtered = numbers.filter((n) => {
+      if (f === 'free' && n.assignedClientId !== null) return false;
+      if (f === 'assigned' && n.assignedClientId === null) return false;
+      if (q) {
+        const qDigits = q.replace(/\D/g, '');
+        const formatted = formatPhoneDisplay(n.phoneNumber);
+        const hay = `${n.phoneNumber} ${formatted} ${n.assignedClientName ?? ''} ${n.operator ?? ''} ${n.garTerritory ?? ''} ${n.regionName ?? ''} ${n.cityName ?? ''}`.toLowerCase();
+        if (!hay.includes(q) && !(qDigits.length >= 2 && n.phoneNumber.includes(qDigits))) return false;
+      }
+      return true;
+    });
+
+    numbersTable.setItems(filtered, { preserveRenderedCount });
+  };
 
   const fetchNumbers = async (isBackground = false) => {
     const seq = ++requestSeq;
@@ -93,8 +153,9 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       if (nextSig === lastNumbersSig && lastNumbersSig !== '') {
         return;
       }
+      const hadPrev = lastNumbersSig !== '';
       lastNumbersSig = nextSig;
-      renderTable();
+      renderTable(isBackground && hadPrev);
     } catch (err) {
       if (!isBackground && lastNumbersSig === '') {
         tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить номера</td></tr>`;
@@ -102,64 +163,6 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       console.error(err);
       if (isBackground) throw err;
     }
-  };
-
-  const flag = (label: string, on: boolean) =>
-    `<span class="${on ? 'fn-flag-on' : 'fn-flag-off'}">${label}:${on ? '✓' : '✗'}</span>`;
-
-  const renderTable = () => {
-    const f = filterSelect.value;
-    const q = searchInput.value.trim().toLowerCase();
-
-    const filtered = numbers.filter((n) => {
-      if (f === 'free' && n.assignedClientId !== null) return false;
-      if (f === 'assigned' && n.assignedClientId === null) return false;
-      if (q) {
-        const qDigits = q.replace(/\D/g, '');
-        const formatted = formatPhoneDisplay(n.phoneNumber);
-        const hay = `${n.phoneNumber} ${formatted} ${n.assignedClientName ?? ''} ${n.operator ?? ''} ${n.garTerritory ?? ''} ${n.regionName ?? ''} ${n.cityName ?? ''}`.toLowerCase();
-        if (!hay.includes(q) && !(qDigits.length >= 2 && n.phoneNumber.includes(qDigits))) return false;
-      }
-      return true;
-    });
-
-    if (filtered.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Номера с поддержкой отправки SMS не найдены. Нажмите «Синхронизировать с API».</td></tr>`;
-      return;
-    }
-
-    tbody.innerHTML = filtered
-      .map(
-        (n) => `
-          <tr>
-            <td class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</td>
-            <td style="font-weight:700">${escapeHtml(n.operator || '—')}</td>
-            <td>${escapeHtml(n.garTerritory || '—')}</td>
-            <td>
-              <span class="fn-status" data-variant="${n.blockStatus === 'active' ? 'success' : 'neutral'}">
-                ${escapeHtml(n.blockStatus || 'active')}
-              </span>
-            </td>
-            <td style="font-size:12px">
-              <div style="display:flex;gap:8px;white-space:nowrap">
-                ${flag('in', n.smsIn)}
-                ${flag('dom_out', n.smsDomOut)}
-                ${flag('int_out', n.smsIntOut)}
-                ${flag('in_mass', n.smsInMass)}
-              </div>
-            </td>
-            <td>
-              ${
-                n.assignedClientName
-                  ? `<span class="fn-status" data-variant="success">${escapeHtml(n.assignedClientName)}</span>`
-                  : `<span class="fn-field-hint">Свободен</span>`
-              }
-            </td>
-            <td class="tabular fn-col-stretch" style="white-space:nowrap">${escapeHtml(formatDateTime(n.lastSyncedAt))}</td>
-          </tr>
-        `,
-      )
-      .join('');
   };
 
   syncBtn.addEventListener('click', async () => {
@@ -193,8 +196,8 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
     idleIntervalMs: 30_000,
   });
 
-  filterSelect.addEventListener('change', renderTable);
-  searchInput.addEventListener('input', renderTable);
+  filterSelect.addEventListener('change', () => renderTable(false));
+  searchInput.addEventListener('input', () => renderTable(false));
   refreshBtn.addEventListener('click', () => {
     void fetchNumbers(false).then(() => poller.reschedule());
   });
@@ -203,5 +206,6 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
 
   return () => {
     poller.stop();
+    numbersTable.destroy();
   };
 }

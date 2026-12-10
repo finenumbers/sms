@@ -12,6 +12,7 @@ import {
 import { apiRequest, ApiError } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
 import { closeDialog, escapeHtml, openDialog, showToast } from '../lib/dom';
+import { createClientChunkedTable } from '../lib/infinite-list';
 import type { AdminAppContext } from './main';
 
 export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext): () => void {
@@ -37,7 +38,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     </div>
 
     <article class="card">
-      <div class="fn-table-wrap">
+      <div class="fn-table-wrap" id="admin-clients-wrap">
         <table class="fn-table fn-table--fit">
           <thead>
             <tr>
@@ -57,9 +58,96 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     </article>
   `;
 
+  const tableWrap = container.querySelector<HTMLElement>('#admin-clients-wrap')!;
   const tbody = container.querySelector<HTMLElement>('#admin-clients-tbody')!;
   const refreshBtn = container.querySelector<HTMLButtonElement>('#clients-refresh')!;
   const createBtn = container.querySelector<HTMLButtonElement>('#clients-create-btn')!;
+
+  const clientsTable = createClientChunkedTable<AdminClientDto>({
+    tbody,
+    tableWrap,
+    colSpan: 6,
+    chunkSize: 50,
+    emptyText: 'Клиентов пока нет. Нажмите «+ Создать клиента».',
+    renderRow: (c) => {
+      const userInfo = c.users
+        .map((u) => `${escapeHtml(u.fullName || u.email)} (${escapeHtml(u.email)})`)
+        .join('<br/>');
+      const assignedNumbersHtml =
+        c.numbers.length > 0
+          ? `<div class="fn-assigned-numbers tabular">${c.numbers
+              .map(
+                (n) =>
+                  `<div class="fn-assigned-number">${escapeHtml(formatPhoneDisplay(n))}</div>`,
+              )
+              .join('')}</div>`
+          : `<span class="fn-field-hint">Не назначены</span>`;
+      const canImpersonate = c.isActive && c.users.some((u) => u.isActive);
+      const impersonateTitle = !c.isActive
+        ? 'Клиент заблокирован — сначала активируйте его'
+        : !c.users.some((u) => u.isActive)
+          ? 'У клиента нет активных пользователей'
+          : 'Открыть клиентский кабинет от имени администратора';
+
+      return `
+        <tr>
+          <td>
+            <div style="font-weight:600">${escapeHtml(c.companyName)}</div>
+            <div class="fn-field-hint">${escapeHtml(c.contactName)}</div>
+            ${userInfo ? `<div class="fn-field-hint" style="margin-top:3px">${userInfo}</div>` : ''}
+          </td>
+          <td>
+            <div style="font-weight:500">${escapeHtml(c.tariffName)}</div>
+            <div class="fn-field-hint tabular">${escapeHtml(formatKopeks(c.priceRuKopeks))}/PDU</div>
+          </td>
+          <td>${assignedNumbersHtml}</td>
+          <td class="tabular">
+            <div style="font-weight:600">${escapeHtml(formatKopeks(c.balanceKopeks))}</div>
+            <div class="fn-field-hint">Доступно: ${escapeHtml(formatKopeks(c.availableKopeks))}</div>
+            ${
+              c.heldKopeks > 0
+                ? `<div class="fn-field-hint" style="color:var(--fn-warning)">В резерве: ${escapeHtml(formatKopeks(c.heldKopeks))}</div>`
+                : ''
+            }
+          </td>
+          <td>
+            ${
+              c.isActive
+                ? `<span class="fn-status" data-variant="success">Активен</span>`
+                : `<span class="fn-status" data-variant="danger">Заблокирован</span>`
+            }
+          </td>
+          <td class="fn-col-stretch">
+            <div class="fn-actions-row">
+              <button type="button" class="fn-btn-dark fn-btn-sm" data-action="impersonate" data-id="${c.id}" ${
+                canImpersonate ? '' : 'disabled'
+              } title="${escapeHtml(impersonateTitle)}">Кабинет</button>
+              <button type="button" class="fn-btn-yellow fn-btn-sm" data-action="topup" data-id="${c.id}">Пополнить</button>
+              <button type="button" class="outline fn-btn-sm" data-action="numbers" data-id="${c.id}">Номера</button>
+              <button type="button" class="outline fn-btn-sm" data-action="edit" data-id="${c.id}">Изм.</button>
+              <button type="button" class="outline fn-btn-sm" data-action="password" data-id="${c.id}">Пароль</button>
+              <button type="button" class="fn-btn-danger fn-btn-sm" data-action="delete" data-id="${c.id}" title="Полностью удалить клиента и все связанные данные">Удалить</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    },
+  });
+
+  tbody.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-action]');
+    if (!btn) return;
+    const id = Number(btn.dataset.id);
+    const client = clients.find((c) => c.id === id);
+    if (!client) return;
+    const action = btn.dataset.action;
+    if (action === 'impersonate') openImpersonateDialog(client);
+    else if (action === 'edit') openEditDialog(client);
+    else if (action === 'numbers') openNumbersDialog(client);
+    else if (action === 'topup') openTopupDialog(client);
+    else if (action === 'password') openPasswordDialog(client);
+    else if (action === 'delete') void openDeleteDialog(client);
+  });
 
   const computeClientsSig = (list: AdminClientDto[]): string =>
     JSON.stringify(
@@ -92,8 +180,9 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       if (nextSig === lastClientsSig && lastClientsSig !== '') {
         return;
       }
+      const hadPrev = lastClientsSig !== '';
       lastClientsSig = nextSig;
-      renderTable();
+      renderTable(isBackground && hadPrev);
     } catch (err) {
       if (!isBackground && lastClientsSig === '') {
         tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить клиентов</td></tr>`;
@@ -117,8 +206,9 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       tariffs = Array.isArray(tariffsRes) ? tariffsRes : tariffsRes.items ?? [];
       numbers = Array.isArray(numbersRes) ? numbersRes : numbersRes.items ?? [];
       isLoading = false;
+      const hadPrev = lastClientsSig !== '';
       lastClientsSig = computeClientsSig(clients);
-      renderTable();
+      renderTable(hadPrev);
     } catch (err) {
       isLoading = false;
       if (lastClientsSig === '') {
@@ -128,92 +218,8 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     }
   };
 
-  const renderTable = () => {
-    if (clients.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Клиентов пока нет. Нажмите «+ Создать клиента».</td></tr>`;
-      return;
-    }
-
-    tbody.innerHTML = clients
-      .map((c) => {
-        const userInfo = c.users
-          .map((u) => `${escapeHtml(u.fullName || u.email)} (${escapeHtml(u.email)})`)
-          .join('<br/>');
-        const assignedNumbersHtml =
-          c.numbers.length > 0
-            ? `<div class="fn-assigned-numbers tabular">${c.numbers
-                .map(
-                  (n) =>
-                    `<div class="fn-assigned-number">${escapeHtml(formatPhoneDisplay(n))}</div>`,
-                )
-                .join('')}</div>`
-            : `<span class="fn-field-hint">Не назначены</span>`;
-        const canImpersonate = c.isActive && c.users.some((u) => u.isActive);
-        const impersonateTitle = !c.isActive
-          ? 'Клиент заблокирован — сначала активируйте его'
-          : !c.users.some((u) => u.isActive)
-            ? 'У клиента нет активных пользователей'
-            : 'Открыть клиентский кабинет от имени администратора';
-
-        return `
-          <tr>
-            <td>
-              <div style="font-weight:600">${escapeHtml(c.companyName)}</div>
-              <div class="fn-field-hint">${escapeHtml(c.contactName)}</div>
-              ${userInfo ? `<div class="fn-field-hint" style="margin-top:3px">${userInfo}</div>` : ''}
-            </td>
-            <td>
-              <div style="font-weight:500">${escapeHtml(c.tariffName)}</div>
-              <div class="fn-field-hint tabular">${escapeHtml(formatKopeks(c.priceRuKopeks))}/PDU</div>
-            </td>
-            <td>${assignedNumbersHtml}</td>
-            <td class="tabular">
-              <div style="font-weight:600">${escapeHtml(formatKopeks(c.balanceKopeks))}</div>
-              <div class="fn-field-hint">Доступно: ${escapeHtml(formatKopeks(c.availableKopeks))}</div>
-              ${
-                c.heldKopeks > 0
-                  ? `<div class="fn-field-hint" style="color:var(--fn-warning)">В резерве: ${escapeHtml(formatKopeks(c.heldKopeks))}</div>`
-                  : ''
-              }
-            </td>
-            <td>
-              ${
-                c.isActive
-                  ? `<span class="fn-status" data-variant="success">Активен</span>`
-                  : `<span class="fn-status" data-variant="danger">Заблокирован</span>`
-              }
-            </td>
-            <td class="fn-col-stretch">
-              <div class="fn-actions-row">
-                <button type="button" class="fn-btn-dark fn-btn-sm" data-action="impersonate" data-id="${c.id}" ${
-                  canImpersonate ? '' : 'disabled'
-                } title="${escapeHtml(impersonateTitle)}">Кабинет</button>
-                <button type="button" class="fn-btn-yellow fn-btn-sm" data-action="topup" data-id="${c.id}">Пополнить</button>
-                <button type="button" class="outline fn-btn-sm" data-action="numbers" data-id="${c.id}">Номера</button>
-                <button type="button" class="outline fn-btn-sm" data-action="edit" data-id="${c.id}">Изм.</button>
-                <button type="button" class="outline fn-btn-sm" data-action="password" data-id="${c.id}">Пароль</button>
-                <button type="button" class="fn-btn-danger fn-btn-sm" data-action="delete" data-id="${c.id}" title="Полностью удалить клиента и все связанные данные">Удалить</button>
-              </div>
-            </td>
-          </tr>
-        `;
-      })
-      .join('');
-
-    tbody.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = Number(btn.dataset.id);
-        const client = clients.find((c) => c.id === id);
-        if (!client) return;
-        const action = btn.dataset.action;
-        if (action === 'impersonate') openImpersonateDialog(client);
-        else if (action === 'edit') openEditDialog(client);
-        else if (action === 'numbers') openNumbersDialog(client);
-        else if (action === 'topup') openTopupDialog(client);
-        else if (action === 'password') openPasswordDialog(client);
-        else if (action === 'delete') void openDeleteDialog(client);
-      });
-    });
+  const renderTable = (preserveRenderedCount = false) => {
+    clientsTable.setItems(clients, { preserveRenderedCount });
   };
 
   const openCreateDialog = () => {
@@ -798,6 +804,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
 
   return () => {
     poller.stop();
+    clientsTable.destroy();
     dialogEl?.removeEventListener('close', onDialogClose);
   };
 }

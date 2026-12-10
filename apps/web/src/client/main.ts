@@ -8,6 +8,7 @@ import {
 import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
 import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refresh';
 import { formatDateTime, showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
+import { initWindowScrollHelpers } from '../lib/infinite-list';
 import { mountOutgoingSingle } from './outgoing-single';
 import { mountOutgoingBulk } from './outgoing-bulk';
 import { mountIncoming } from './incoming';
@@ -173,6 +174,7 @@ function renderRoute(): void {
 async function bootstrap(): Promise<void> {
   wireDialogClose('client-dialog');
   wireMobileSidebarToggle();
+  initWindowScrollHelpers();
 
   try {
     const me = await apiRequest<ClientMeResponse>('/api/auth/me');

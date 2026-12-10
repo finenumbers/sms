@@ -5,12 +5,13 @@ import type {
   PaginatedResponse,
   PhoneCarrierInfoDto,
 } from '@finenumbers/shared';
-import { desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Database } from '../db/client.js';
 import { balanceTransactions, campaigns } from '../db/schema.js';
 import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
+import { decodeTimeIntIdCursor, encodeTimeIdCursor } from '../lib/cursor.js';
 import { badRequest, unauthorized } from '../lib/errors.js';
 import {
   ADMIN_SESSION_COOKIE,
@@ -153,6 +154,7 @@ export function registerClientRoutes(
         campaignId: q.campaignId,
         page: parsePositiveInt(q.page, 1),
         limit: parsePositiveInt(q.limit, 30),
+        cursor: q.cursor,
         pstnProvider,
       });
     });
@@ -231,28 +233,51 @@ export function registerClientRoutes(
         const q = request.query as Record<string, string | undefined>;
         const page = parsePositiveInt(q.page, 1);
         const limit = Math.min(100, parsePositiveInt(q.limit, 20));
-        const offset = (page - 1) * limit;
+        const cursor = decodeTimeIntIdCursor(q.cursor);
+        const offset = cursor ? 0 : (page - 1) * limit;
+
+        const baseWhere = eq(campaigns.clientId, ctx.client.id);
+        const dataWhere = cursor
+          ? and(
+              baseWhere,
+              sql`(${campaigns.createdAt}, ${campaigns.id}) < (${cursor.ts}::timestamptz, ${cursor.id}::int)`,
+            )
+          : baseWhere;
 
         const [countRes] = await db
           .select({ count: sql<number>`count(*)::int` })
           .from(campaigns)
-          .where(eq(campaigns.clientId, ctx.client.id));
+          .where(baseWhere);
 
-        const rows = await db
-          .select()
+        const rawRows = await db
+          .select({
+            campaign: campaigns,
+            cursorTs: sql<string>`to_char(${campaigns.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+          })
           .from(campaigns)
-          .where(eq(campaigns.clientId, ctx.client.id))
-          .orderBy(desc(campaigns.createdAt))
-          .limit(limit)
+          .where(dataWhere)
+          .orderBy(desc(campaigns.createdAt), desc(campaigns.id))
+          .limit(limit + 1)
           .offset(offset);
 
-        const items = await mapCampaignsWithProgress(db, rows);
+        const hasMore = rawRows.length > limit;
+        const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+        const lastRow = pageRows[pageRows.length - 1];
+        const nextCursor =
+          hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursorTs, lastRow.campaign.id) : null;
+
+        const items = await mapCampaignsWithProgress(
+          db,
+          pageRows.map((r) => r.campaign),
+        );
 
         return {
           items,
           total: countRes?.count ?? 0,
-          page,
+          page: cursor ? 1 : page,
           limit,
+          nextCursor,
+          hasMore,
         };
       },
     );
@@ -357,6 +382,7 @@ export function registerClientRoutes(
         search: q.search,
         page: parsePositiveInt(q.page, 1),
         limit: parsePositiveInt(q.limit, 30),
+        cursor: q.cursor,
         pstnProvider,
       });
     });
@@ -368,23 +394,41 @@ export function registerClientRoutes(
         const q = request.query as Record<string, string | undefined>;
         const page = parsePositiveInt(q.page, 1);
         const limit = Math.min(200, parsePositiveInt(q.limit, 30));
-        const offset = (page - 1) * limit;
+        const cursor = decodeTimeIntIdCursor(q.cursor);
+        const offset = cursor ? 0 : (page - 1) * limit;
+
+        const baseWhere = eq(balanceTransactions.clientId, ctx.client.id);
+        const dataWhere = cursor
+          ? and(
+              baseWhere,
+              sql`(${balanceTransactions.createdAt}, ${balanceTransactions.id}) < (${cursor.ts}::timestamptz, ${cursor.id}::int)`,
+            )
+          : baseWhere;
 
         const [countRes] = await db
           .select({ count: sql<number>`count(*)::int` })
           .from(balanceTransactions)
-          .where(eq(balanceTransactions.clientId, ctx.client.id));
+          .where(baseWhere);
 
-        const rows = await db
-          .select()
+        const rawRows = await db
+          .select({
+            tx: balanceTransactions,
+            cursorTs: sql<string>`to_char(${balanceTransactions.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+          })
           .from(balanceTransactions)
-          .where(eq(balanceTransactions.clientId, ctx.client.id))
+          .where(dataWhere)
           .orderBy(desc(balanceTransactions.createdAt), desc(balanceTransactions.id))
-          .limit(limit)
+          .limit(limit + 1)
           .offset(offset);
 
+        const hasMore = rawRows.length > limit;
+        const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+        const lastRow = pageRows[pageRows.length - 1];
+        const nextCursor =
+          hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursorTs, lastRow.tx.id) : null;
+
         return {
-          items: rows.map((r) => ({
+          items: pageRows.map(({ tx: r }) => ({
             id: r.id,
             outgoingMessageId: r.outgoingMessageId,
             txType: r.txType,
@@ -395,8 +439,10 @@ export function registerClientRoutes(
             createdAt: r.createdAt.toISOString(),
           })),
           total: countRes?.count ?? 0,
-          page,
+          page: cursor ? 1 : page,
           limit,
+          nextCursor,
+          hasMore,
         };
       },
     );

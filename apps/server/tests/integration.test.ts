@@ -3747,4 +3747,196 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     expect(allOutRes.statusCode).toBe(200);
     expect(allOutRes.json().total).toBe(4);
   });
+
+  it('23. Keyset cursor pagination across all client and admin endpoints: zero drift on live inserts, tie-breaking, and 400 on invalid cursor', async () => {
+    const { client } = await seedTestClientFixture(500_000);
+    const clientAuth = await loginAsClient('alpha@test.local', 'ClientPass123!');
+    const adminAuth = await loginAsAdmin();
+
+    const sameTs = new Date('2026-07-01T10:00:00.123Z');
+    const expiresAt = new Date('2026-07-05T00:00:00.000Z');
+
+    // Insert 7 outgoing messages sharing the EXACT same created_at (tests microsecond + UUID tie-breaking)
+    await db.insert(outgoingMessages).values(
+      Array.from({ length: 7 }, (_, i) => ({
+        clientId: client.id,
+        senderNumber: '79391125968',
+        recipientNumber: `7999700000${i}`,
+        text: `Cursor SMS #${i}`,
+        direction: 'ru' as const,
+        estimatedPdu: 1,
+        actualPdu: 1,
+        pricePerPduKopeks: 350,
+        heldKopeks: 350,
+        chargedKopeks: 350,
+        status: 'delivered' as const,
+        billingStatus: 'captured' as const,
+        expiresAt,
+        createdAt: sameTs,
+      })),
+    );
+
+    // Fetch page 1 (limit=3) of /api/client/outgoing
+    const outP1 = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/outgoing?limit=3',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(outP1.statusCode).toBe(200);
+    const p1Body = outP1.json();
+    expect(p1Body.items).toHaveLength(3);
+    expect(p1Body.total).toBe(7);
+    expect(p1Body.hasMore).toBe(true);
+    expect(typeof p1Body.nextCursor).toBe('string');
+
+    // Insert a BRAND-NEW outgoing SMS at the top BEFORE fetching page 2 via cursor!
+    await db.insert(outgoingMessages).values({
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79997009999',
+      text: 'Brand new live SMS',
+      direction: 'ru',
+      estimatedPdu: 1,
+      actualPdu: 1,
+      pricePerPduKopeks: 350,
+      heldKopeks: 350,
+      chargedKopeks: 350,
+      status: 'delivered',
+      billingStatus: 'captured',
+      expiresAt,
+      createdAt: new Date('2026-07-01T11:00:00.000Z'),
+    });
+
+    // Walk remaining pages via cursor -> must return the remaining 4 original rows with ZERO duplicates and ZERO skips
+    const seenOutIds: string[] = p1Body.items.map((x: { id: string }) => x.id);
+    let cursor: string | null = p1Body.nextCursor;
+    while (cursor) {
+      const nextRes = await instance!.app.inject({
+        method: 'GET',
+        url: `/api/client/outgoing?limit=3&cursor=${encodeURIComponent(cursor)}`,
+        headers: { cookie: clientAuth.cookie },
+      });
+      expect(nextRes.statusCode).toBe(200);
+      const body = nextRes.json();
+      expect(body.total).toBe(8);
+      for (const item of body.items as Array<{ id: string }>) {
+        seenOutIds.push(item.id);
+      }
+      cursor = body.hasMore ? body.nextCursor : null;
+    }
+    expect(seenOutIds).toHaveLength(7);
+    expect(new Set(seenOutIds).size).toBe(7);
+
+    // Invalid cursor returns 400
+    const badCursorRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/outgoing?cursor=invalid-cursor',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(badCursorRes.statusCode).toBe(400);
+
+    // Seed 5 campaigns, 5 incoming messages, 5 balance transactions, 5 webhook logs
+    await db.insert(campaigns).values(
+      Array.from({ length: 5 }, (_, i) => ({
+        clientId: client.id,
+        senderNumber: '79391125968',
+        name: `Camp ${i + 1}`,
+        templateText: 'Hello',
+        sourceFilename: `c${i + 1}.xlsx`,
+        status: 'completed' as const,
+        totalRows: 1,
+        validRows: 1,
+        skippedRows: 0,
+        totalPduEstimated: 1,
+        estimatedCostKopeks: 350,
+        createdAt: sameTs,
+      })),
+    );
+    await db.insert(incomingMessages).values(
+      Array.from({ length: 5 }, (_, i) => ({
+        clientId: client.id,
+        providerMessageId: `cursor-in-${i}`,
+        senderNumber: `7999800000${i}`,
+        receiverNumber: '79391125968',
+        text: `Incoming #${i}`,
+        pdu: 1,
+        receivedAt: sameTs,
+      })),
+    );
+    await db.insert(balanceTransactions).values(
+      Array.from({ length: 5 }, (_, i) => ({
+        clientId: client.id,
+        txType: 'topup' as const,
+        amountKopeks: 1000,
+        balanceAfterKopeks: 500_000 + (i + 1) * 1000,
+        heldAfterKopeks: 0,
+        comment: `Tx #${i}`,
+        createdAt: sameTs,
+      })),
+    );
+    await db.insert(providerWebhookLogs).values(
+      Array.from({ length: 5 }, (_, i) => ({
+        hookType: 'delivery' as const,
+        method: 'POST',
+        path: '/api/hooks/delivery/test',
+        headers: {},
+        rawBody: `{"i":${i}}`,
+        parsedPayload: { i },
+        processed: true,
+        receivedAt: sameTs,
+      })),
+    );
+
+    const walkAll = async (urlBase: string, cookie: string, limit: number): Promise<string[]> => {
+      const collected: string[] = [];
+      let cur: string | null = null;
+      let loops = 0;
+      do {
+        loops += 1;
+        expect(loops).toBeLessThan(20);
+        const sep = urlBase.includes('?') ? '&' : '?';
+        const url = `${urlBase}${sep}limit=${limit}${cur ? `&cursor=${encodeURIComponent(cur)}` : ''}`;
+        const res = await instance!.app.inject({
+          method: 'GET',
+          url,
+          headers: { cookie },
+        });
+        expect(res.statusCode).toBe(200);
+        const body = res.json();
+        for (const item of body.items as Array<{ id: string | number }>) {
+          collected.push(String(item.id));
+        }
+        cur = body.hasMore ? body.nextCursor : null;
+      } while (cur);
+      return collected;
+    };
+
+    const campIds = await walkAll('/api/client/campaigns', clientAuth.cookie, 2);
+    expect(campIds).toHaveLength(5);
+    expect(new Set(campIds).size).toBe(5);
+
+    const incIds = await walkAll('/api/client/incoming', clientAuth.cookie, 2);
+    expect(incIds).toHaveLength(5);
+    expect(new Set(incIds).size).toBe(5);
+
+    const clientLedgerIds = await walkAll('/api/client/ledger', clientAuth.cookie, 2);
+    expect(clientLedgerIds).toHaveLength(5);
+    expect(new Set(clientLedgerIds).size).toBe(5);
+
+    const adminLedgerIds = await walkAll('/api/admin/billing/transactions', adminAuth.cookie, 2);
+    expect(adminLedgerIds).toHaveLength(5);
+    expect(new Set(adminLedgerIds).size).toBe(5);
+
+    const adminOutIds = await walkAll('/api/admin/details?direction=outgoing', adminAuth.cookie, 3);
+    expect(adminOutIds).toHaveLength(8);
+    expect(new Set(adminOutIds).size).toBe(8);
+
+    const adminInIds = await walkAll('/api/admin/details?direction=incoming', adminAuth.cookie, 2);
+    expect(adminInIds).toHaveLength(5);
+    expect(new Set(adminInIds).size).toBe(5);
+
+    const hookIds = await walkAll('/api/admin/settings/webhook-logs', adminAuth.cookie, 2);
+    expect(hookIds).toHaveLength(5);
+    expect(new Set(hookIds).size).toBe(5);
+  });
 });

@@ -26,6 +26,7 @@ import {
 import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import type { ProviderRegistry } from '../integrations/runexis/factory.js';
 import { hashPassword, hashToken } from '../lib/crypto.js';
+import { decodeTimeIntIdCursor, encodeTimeIdCursor } from '../lib/cursor.js';
 import { badRequest, conflict, notFound, unauthorized } from '../lib/errors.js';
 import {
   ADMIN_SESSION_COOKIE,
@@ -684,7 +685,8 @@ export function registerAdminRoutes(
         const q = request.query as Record<string, string | undefined>;
         const page = parsePositiveInt(q.page, 1);
         const limit = Math.min(200, parsePositiveInt(q.limit, 30));
-        const offset = (page - 1) * limit;
+        const cursor = decodeTimeIntIdCursor(q.cursor);
+        const offset = cursor ? 0 : (page - 1) * limit;
 
         const conditions = [];
         if (q.clientId) {
@@ -706,25 +708,39 @@ export function registerAdminRoutes(
         }
 
         const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+        const dataConditions = cursor
+          ? [
+              ...conditions,
+              sql`(${balanceTransactions.createdAt}, ${balanceTransactions.id}) < (${cursor.ts}::timestamptz, ${cursor.id}::int)`,
+            ]
+          : conditions;
+        const dataWhereClause = dataConditions.length > 0 ? and(...dataConditions) : undefined;
 
         const [countRes] = await db
           .select({ count: sql<number>`count(*)::int` })
           .from(balanceTransactions)
           .where(whereClause);
 
-        const rows = await db
+        const rawRows = await db
           .select({
             tx: balanceTransactions,
             clientCompanyName: clients.companyName,
             adminName: admins.fullName,
+            cursorTs: sql<string>`to_char(${balanceTransactions.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
           })
           .from(balanceTransactions)
           .innerJoin(clients, eq(balanceTransactions.clientId, clients.id))
           .leftJoin(admins, eq(balanceTransactions.createdByAdminId, admins.id))
-          .where(whereClause)
+          .where(dataWhereClause)
           .orderBy(desc(balanceTransactions.createdAt), desc(balanceTransactions.id))
-          .limit(limit)
+          .limit(limit + 1)
           .offset(offset);
+
+        const hasMore = rawRows.length > limit;
+        const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
+        const lastRow = rows[rows.length - 1];
+        const nextCursor =
+          hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursorTs, lastRow.tx.id) : null;
 
         return {
           items: rows.map((r) => ({
@@ -742,8 +758,10 @@ export function registerAdminRoutes(
             createdAt: r.tx.createdAt.toISOString(),
           })),
           total: countRes?.count ?? 0,
-          page,
+          page: cursor ? 1 : page,
           limit,
+          nextCursor,
+          hasMore,
         };
       },
     );
@@ -781,6 +799,7 @@ export function registerAdminRoutes(
         search: q.search,
         page: parsePositiveInt(q.page, 1),
         limit: Math.min(200, parsePositiveInt(q.limit, 30)),
+        cursor: q.cursor,
         pstnProvider,
       });
     });
@@ -868,24 +887,59 @@ export function registerAdminRoutes(
       };
     });
 
-    adminScope.get('/api/admin/settings/webhook-logs', async (): Promise<ProviderWebhookLogDto[]> => {
-      const rows = await db
-        .select()
-        .from(providerWebhookLogs)
-        .orderBy(desc(providerWebhookLogs.receivedAt))
-        .limit(100);
+    adminScope.get(
+      '/api/admin/settings/webhook-logs',
+      async (request): Promise<PaginatedResponse<ProviderWebhookLogDto>> => {
+        const q = request.query as Record<string, string | undefined>;
+        const page = parsePositiveInt(q.page, 1);
+        const limit = Math.min(200, parsePositiveInt(q.limit, 30));
+        const cursor = decodeTimeIntIdCursor(q.cursor);
+        const offset = cursor ? 0 : (page - 1) * limit;
 
-      return rows.map((r) => ({
-        id: r.id,
-        hookType: r.hookType,
-        method: r.method,
-        headers: (r.headers ?? {}) as Record<string, unknown>,
-        payload: r.parsedPayload ?? r.rawBody,
-        parsedOk: r.processed,
-        processingError: r.processNote,
-        createdAt: r.receivedAt.toISOString(),
-      }));
-    });
+        const dataWhere = cursor
+          ? sql`(${providerWebhookLogs.receivedAt}, ${providerWebhookLogs.id}) < (${cursor.ts}::timestamptz, ${cursor.id}::int)`
+          : undefined;
+
+        const [countRes] = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(providerWebhookLogs);
+
+        const rawRows = await db
+          .select({
+            log: providerWebhookLogs,
+            cursorTs: sql<string>`to_char(${providerWebhookLogs.receivedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+          })
+          .from(providerWebhookLogs)
+          .where(dataWhere)
+          .orderBy(desc(providerWebhookLogs.receivedAt), desc(providerWebhookLogs.id))
+          .limit(limit + 1)
+          .offset(offset);
+
+        const hasMore = rawRows.length > limit;
+        const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
+        const lastRow = rows[rows.length - 1];
+        const nextCursor =
+          hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursorTs, lastRow.log.id) : null;
+
+        return {
+          items: rows.map(({ log: r }) => ({
+            id: r.id,
+            hookType: r.hookType,
+            method: r.method,
+            headers: (r.headers ?? {}) as Record<string, unknown>,
+            payload: r.parsedPayload ?? r.rawBody,
+            parsedOk: r.processed,
+            processingError: r.processNote,
+            createdAt: r.receivedAt.toISOString(),
+          })),
+          total: countRes?.count ?? 0,
+          page: cursor ? 1 : page,
+          limit,
+          nextCursor,
+          hasMore,
+        };
+      },
+    );
 
     adminScope.get('/api/admin/settings/queue-health', async () => {
       const [health, summaryRes] = await Promise.all([

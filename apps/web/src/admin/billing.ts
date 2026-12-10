@@ -15,16 +15,13 @@ import {
   showToast,
   txTypeLabel,
 } from '../lib/dom';
+import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { AdminAppContext } from './main';
 
 export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext): () => void {
   let clients: AdminClientDto[] = [];
-  let page = 1;
-  const limit = 25;
   let totalHeldKopeks = 0;
   let lastSummarySig = '';
-  let lastTxSig = '';
-  let txReqSeq = 0;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -94,7 +91,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
         </div>
       </div>
 
-      <div class="fn-table-wrap">
+      <div class="fn-table-wrap" id="admin-ledger-wrap">
         <table class="fn-table fn-table--fit">
           <thead>
             <tr>
@@ -112,14 +109,6 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
           </tbody>
         </table>
       </div>
-
-      <div class="fn-pagination" id="admin-ledger-pagination" hidden>
-        <span id="admin-ledger-page-info"></span>
-        <div class="fn-actions-row">
-          <button type="button" class="outline fn-btn-sm" id="al-prev">← Назад</button>
-          <button type="button" class="outline fn-btn-sm" id="al-next">Вперёд →</button>
-        </div>
-      </div>
     </article>
   `;
 
@@ -129,11 +118,8 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   const submitBtn = container.querySelector<HTMLButtonElement>('#ba-submit')!;
   const refreshBtn = container.querySelector<HTMLButtonElement>('#billing-refresh-btn')!;
 
+  const tableWrap = container.querySelector<HTMLElement>('#admin-ledger-wrap')!;
   const tbody = container.querySelector<HTMLElement>('#admin-ledger-tbody')!;
-  const pagination = container.querySelector<HTMLElement>('#admin-ledger-pagination')!;
-  const pageInfo = container.querySelector<HTMLElement>('#admin-ledger-page-info')!;
-  const prevBtn = container.querySelector<HTMLButtonElement>('#al-prev')!;
-  const nextBtn = container.querySelector<HTMLButtonElement>('#al-next')!;
 
   const loadSummary = async (isBackground = false): Promise<boolean> => {
     try {
@@ -183,82 +169,54 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
     }
   };
 
-  const loadTransactions = async (isBackground = false): Promise<boolean> => {
-    const seq = ++txReqSeq;
-    try {
-      const res = await apiRequest<PaginatedResponse<AdminLedgerTransactionDto>>(
+  const ledgerTable = createCursorInfiniteTable<AdminLedgerTransactionDto>({
+    tbody,
+    tableWrap,
+    colSpan: 7,
+    pageSize: 30,
+    emptyText: 'Финансовых операций пока нет',
+    errorText: 'Не удалось загрузить журнал',
+    loadingText: 'Загрузка операций…',
+    getId: (tx) => String(tx.id),
+    getItemSignature: (tx) => [tx.id, tx.balanceAfterKopeks, tx.heldAfterKopeks],
+    fetchPage: ({ cursor, limit }) =>
+      apiRequest<PaginatedResponse<AdminLedgerTransactionDto>>(
         `/api/admin/billing/transactions${buildQuery({
           clientId: filterClientSelect.value,
-          page,
           limit,
+          cursor: cursor ?? undefined,
         })}`,
-      );
-      if (seq !== txReqSeq) return false;
-
-      const nextSig = JSON.stringify({
-        total: res.total,
-        page: res.page,
-        items: res.items.map((tx) => [tx.id, tx.balanceAfterKopeks, tx.heldAfterKopeks]),
-      });
-
-      if (nextSig === lastTxSig && lastTxSig !== '') {
-        return false;
-      }
-      lastTxSig = nextSig;
-
-      if (res.items.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Финансовых операций пока нет</td></tr>`;
-        pagination.hidden = true;
-        return true;
-      }
-
-      tbody.innerHTML = res.items
-        .map((tx) => {
-          const isPos = tx.txType === 'topup' || (tx.txType === 'adjustment' && tx.amountKopeks > 0);
-          const isNeg = tx.txType === 'capture' || (tx.txType === 'adjustment' && tx.amountKopeks < 0);
-          const cls = isPos ? 'fn-money-pos' : isNeg ? 'fn-money-neg' : 'fn-money-neutral';
-          return `
-            <tr>
-              <td class="tabular">${renderDateTimeCell(tx.createdAt)}</td>
-              <td style="font-weight:500">${escapeHtml(tx.clientCompanyName)}</td>
-              <td>${escapeHtml(txTypeLabel(tx.txType))}</td>
-              <td class="${cls}" style="white-space:nowrap">${escapeHtml(formatSignedKopeks(tx.amountKopeks))}</td>
-              <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>
-              <td class="tabular">${escapeHtml(formatKopeks(tx.heldAfterKopeks))}</td>
-              <td class="fn-col-stretch">
-                <div>${escapeHtml(tx.comment || '—')}</div>
-                ${
-                  tx.createdByAdminName
-                    ? `<div class="fn-field-hint">Админ: ${escapeHtml(tx.createdByAdminName)}</div>`
-                    : ''
-                }
-              </td>
-            </tr>
-          `;
-        })
-        .join('');
-
-      const totalPages = Math.max(1, Math.ceil(res.total / res.limit));
-      pagination.hidden = res.total <= res.limit && page === 1;
-      pageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
-      prevBtn.disabled = res.page <= 1;
-      nextBtn.disabled = res.page >= totalPages;
-      return true;
-    } catch (err) {
-      if (!isBackground && lastTxSig === '') {
-        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить журнал</td></tr>`;
-      }
-      console.error(err);
-      if (isBackground) throw err;
-      return false;
-    }
-  };
+      ),
+    renderRow: (tx) => {
+      const isPos = tx.txType === 'topup' || (tx.txType === 'adjustment' && tx.amountKopeks > 0);
+      const isNeg = tx.txType === 'capture' || (tx.txType === 'adjustment' && tx.amountKopeks < 0);
+      const cls = isPos ? 'fn-money-pos' : isNeg ? 'fn-money-neg' : 'fn-money-neutral';
+      return `
+        <tr>
+          <td class="tabular">${renderDateTimeCell(tx.createdAt)}</td>
+          <td style="font-weight:500">${escapeHtml(tx.clientCompanyName)}</td>
+          <td>${escapeHtml(txTypeLabel(tx.txType))}</td>
+          <td class="${cls}" style="white-space:nowrap">${escapeHtml(formatSignedKopeks(tx.amountKopeks))}</td>
+          <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>
+          <td class="tabular">${escapeHtml(formatKopeks(tx.heldAfterKopeks))}</td>
+          <td class="fn-col-stretch">
+            <div>${escapeHtml(tx.comment || '—')}</div>
+            ${
+              tx.createdByAdminName
+                ? `<div class="fn-field-hint">Админ: ${escapeHtml(tx.createdByAdminName)}</div>`
+                : ''
+            }
+          </td>
+        </tr>
+      `;
+    },
+  });
 
   const poller = createAutoRefresh({
     task: async (isBackground) => {
       const [summaryChanged, txChanged] = await Promise.all([
         loadSummary(isBackground),
-        loadTransactions(isBackground),
+        ledgerTable.refresh(isBackground),
       ]);
       if (isBackground && (summaryChanged || txChanged)) {
         void loadClients();
@@ -305,8 +263,11 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
       showToast('Финансовая операция проведена', 'success');
       adjustForm.reset();
       lastSummarySig = '';
-      lastTxSig = '';
-      await Promise.all([loadSummary(false), loadClients(), loadTransactions(false)]);
+      await Promise.all([
+        loadSummary(false),
+        loadClients(),
+        ledgerTable.reset({ showLoading: false }),
+      ]);
       poller.reschedule();
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : 'Ошибка проведения операции', 'danger');
@@ -316,35 +277,28 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   });
 
   filterClientSelect.addEventListener('change', () => {
-    page = 1;
-    lastTxSig = '';
-    void loadTransactions(false).then(() => poller.reschedule());
+    void ledgerTable
+      .reset({ showLoading: true })
+      .catch(() => {})
+      .then(() => poller.reschedule());
   });
   refreshBtn.addEventListener('click', () => {
     lastSummarySig = '';
-    lastTxSig = '';
-    void Promise.all([loadSummary(false), loadClients(), loadTransactions(false)]).then(() =>
-      poller.reschedule(),
-    );
-  });
-  prevBtn.addEventListener('click', () => {
-    if (page > 1) {
-      page -= 1;
-      lastTxSig = '';
-      void loadTransactions(false).then(() => poller.reschedule());
-    }
-  });
-  nextBtn.addEventListener('click', () => {
-    page += 1;
-    lastTxSig = '';
-    void loadTransactions(false).then(() => poller.reschedule());
+    void Promise.all([
+      loadSummary(false),
+      loadClients(),
+      ledgerTable.reset({ showLoading: false }).catch(() => {}),
+    ]).then(() => poller.reschedule());
   });
 
-  void Promise.all([loadSummary(false), loadClients(), loadTransactions(false)]).then(() =>
-    poller.start(false),
-  );
+  void Promise.all([
+    loadSummary(false),
+    loadClients(),
+    ledgerTable.reset({ showLoading: true }).catch(() => {}),
+  ]).then(() => poller.start(false));
 
   return () => {
     poller.stop();
+    ledgerTable.destroy();
   };
 }

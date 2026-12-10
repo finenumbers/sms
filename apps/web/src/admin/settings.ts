@@ -1,10 +1,11 @@
 import type {
+  PaginatedResponse,
   ProviderWebhookLogDto,
   QueueHealthDto,
   SystemSettingsDto,
   TestConnectionResponse,
 } from '@finenumbers/shared';
-import { apiRequest, ApiError } from '../lib/api';
+import { apiRequest, ApiError, buildQuery } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
 import {
   closeDialog,
@@ -14,6 +15,7 @@ import {
   renderStatusBadge,
   showToast,
 } from '../lib/dom';
+import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { AdminAppContext } from './main';
 
 const QUEUE_DESCRIPTIONS: Record<string, string> = {
@@ -27,8 +29,6 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   let settings: SystemSettingsDto | null = null;
   let hasActiveQueueJobs = false;
   let lastQueueSig = '';
-  let lastLogsSig = '';
-  let latestLogs: ProviderWebhookLogDto[] = [];
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -223,7 +223,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
             <h3 class="fn-card-title">Последние сырые вебхуки (provider_webhook_logs)</h3>
             <button type="button" class="outline fn-btn-sm" id="webhook-logs-refresh">Обновить логи</button>
           </div>
-          <div class="fn-table-wrap">
+          <div class="fn-table-wrap" id="webhook-logs-wrap">
             <table class="fn-table fn-table--fit">
               <thead>
                 <tr>
@@ -267,6 +267,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
 
   const queueTbody = container.querySelector<HTMLElement>('#queue-health-tbody')!;
   const statusSummaryTbody = container.querySelector<HTMLElement>('#outgoing-status-summary-tbody')!;
+  const logsWrap = container.querySelector<HTMLElement>('#webhook-logs-wrap')!;
   const logsTbody = container.querySelector<HTMLElement>('#webhook-logs-tbody')!;
 
   const populateSettings = (s: SystemSettingsDto) => {
@@ -392,80 +393,66 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     }
   };
 
-  const loadWebhookLogs = async (isBackground = false) => {
-    try {
-      const res = await apiRequest<ProviderWebhookLogDto[] | { items: ProviderWebhookLogDto[] }>(
-        '/api/admin/settings/webhook-logs',
-      );
-      const logs = Array.isArray(res) ? res : res.items ?? [];
-      latestLogs = logs;
-      const nextSig = JSON.stringify(logs.map((l) => [l.id, l.parsedOk, l.processingError]));
-      if (nextSig === lastLogsSig && lastLogsSig !== '') {
-        return;
-      }
-      lastLogsSig = nextSig;
+  const logsTable = createCursorInfiniteTable<ProviderWebhookLogDto>({
+    tbody: logsTbody,
+    tableWrap: logsWrap,
+    colSpan: 5,
+    pageSize: 30,
+    emptyText: 'Вебхуки ещё не поступали',
+    errorText: 'Не удалось загрузить логи вебхуков',
+    loadingText: 'Загрузка…',
+    getId: (l) => String(l.id),
+    getItemSignature: (l) => [l.id, l.parsedOk, l.processingError],
+    fetchPage: ({ cursor, limit }) =>
+      apiRequest<PaginatedResponse<ProviderWebhookLogDto>>(
+        `/api/admin/settings/webhook-logs${buildQuery({ limit, cursor: cursor ?? undefined })}`,
+      ),
+    renderRow: (log) => `
+      <tr>
+        <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(log.createdAt))}</td>
+        <td><code>${escapeHtml(log.hookType)}</code></td>
+        <td>${escapeHtml(log.method)}</td>
+        <td>
+          ${
+            log.parsedOk
+              ? `<span class="fn-status" data-variant="success">OK</span>`
+              : `<span class="fn-status" data-variant="danger">Ошибка</span>`
+          }
+        </td>
+        <td class="fn-col-stretch">
+          <button type="button" class="outline fn-btn-sm" data-view-hook="${log.id}">Просмотр JSON</button>
+        </td>
+      </tr>
+    `,
+  });
 
-      if (logs.length === 0) {
-        logsTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Вебхуки ещё не поступали</td></tr>`;
-        return;
-      }
-
-      logsTbody.innerHTML = logs
-        .map(
-          (log) => `
-            <tr>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(log.createdAt))}</td>
-              <td><code>${escapeHtml(log.hookType)}</code></td>
-              <td>${escapeHtml(log.method)}</td>
-              <td>
-                ${
-                  log.parsedOk
-                    ? `<span class="fn-status" data-variant="success">OK</span>`
-                    : `<span class="fn-status" data-variant="danger">Ошибка</span>`
-                }
-              </td>
-              <td class="fn-col-stretch">
-                <button type="button" class="outline fn-btn-sm" data-view-hook="${log.id}">Просмотр JSON</button>
-              </td>
-            </tr>
-          `,
-        )
-        .join('');
-
-      logsTbody.querySelectorAll<HTMLButtonElement>('[data-view-hook]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const found = latestLogs.find((l) => l.id === Number(btn.dataset.viewHook));
-          if (!found) return;
-          openDialog(
-            'admin-dialog',
-            `Вебхук #${found.id} (${found.hookType})`,
-            `
-              <div class="fn-form-stack">
-                ${
-                  found.processingError
-                    ? `<div class="fn-alert" data-variant="danger">${escapeHtml(found.processingError)}</div>`
-                    : ''
-                }
-                <div><strong>Payload:</strong></div>
-                <pre class="fn-pre-box">${escapeHtml(JSON.stringify(found.payload, null, 2))}</pre>
-                <div><strong>Headers:</strong></div>
-                <pre class="fn-pre-box">${escapeHtml(JSON.stringify(found.headers, null, 2))}</pre>
-              </div>
-            `,
-          );
-        });
-      });
-    } catch (err) {
-      if (!isBackground && lastLogsSig === '') {
-        logsTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось загрузить логи вебхуков</td></tr>`;
-      }
-      if (isBackground) throw err;
-    }
-  };
+  logsTbody.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-view-hook]');
+    if (!btn) return;
+    const found = logsTable.getItems().find((l) => l.id === Number(btn.dataset.viewHook));
+    if (!found) return;
+    openDialog(
+      'admin-dialog',
+      `Вебхук #${found.id} (${found.hookType})`,
+      `
+        <div class="fn-form-stack">
+          ${
+            found.processingError
+              ? `<div class="fn-alert" data-variant="danger">${escapeHtml(found.processingError)}</div>`
+              : ''
+          }
+          <div><strong>Payload:</strong></div>
+          <pre class="fn-pre-box">${escapeHtml(JSON.stringify(found.payload, null, 2))}</pre>
+          <div><strong>Headers:</strong></div>
+          <pre class="fn-pre-box">${escapeHtml(JSON.stringify(found.headers, null, 2))}</pre>
+        </div>
+      `,
+    );
+  });
 
   const monitoringPoller = createAutoRefresh({
     task: async (isBackground) => {
-      await Promise.all([loadQueueHealth(isBackground), loadWebhookLogs(isBackground)]);
+      await Promise.all([loadQueueHealth(isBackground), logsTable.refresh(isBackground)]);
     },
     fastIntervalMs: 4_000,
     idleIntervalMs: 10_000,
@@ -648,7 +635,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     try {
       await apiRequest('/api/admin/settings/sync-statistics', { method: 'POST' });
       showToast('Статистика и входящие SMS синхронизированы', 'success');
-      void Promise.all([loadQueueHealth(true), loadWebhookLogs(true)]);
+      void Promise.all([loadQueueHealth(true), logsTable.refresh(true).catch(() => {})]);
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации статистики', 'danger');
     }
@@ -669,24 +656,30 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   });
 
   container.querySelector<HTMLButtonElement>('#webhook-logs-refresh')!.addEventListener('click', () => {
-    lastLogsSig = '';
-    void loadWebhookLogs(false).then(() => monitoringPoller.reschedule());
+    void logsTable
+      .reset({ showLoading: false })
+      .catch(() => {})
+      .then(() => monitoringPoller.reschedule());
   });
 
   reloadBtn.addEventListener('click', () => {
     lastQueueSig = '';
-    lastLogsSig = '';
-    void Promise.all([loadSettings(), loadQueueHealth(false), loadWebhookLogs(false)]).then(() =>
-      monitoringPoller.reschedule(),
-    );
+    void Promise.all([
+      loadSettings(),
+      loadQueueHealth(false),
+      logsTable.reset({ showLoading: false }).catch(() => {}),
+    ]).then(() => monitoringPoller.reschedule());
   });
 
-  void Promise.all([loadSettings(), loadQueueHealth(false), loadWebhookLogs(false)]).then(() =>
-    monitoringPoller.start(false),
-  );
+  void Promise.all([
+    loadSettings(),
+    loadQueueHealth(false),
+    logsTable.reset({ showLoading: true }).catch(() => {}),
+  ]).then(() => monitoringPoller.start(false));
 
   return () => {
     monitoringPoller.stop();
+    logsTable.destroy();
     void settings;
   };
 }

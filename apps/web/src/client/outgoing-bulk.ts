@@ -21,6 +21,7 @@ import {
   renderStatusBadge,
   showToast,
 } from '../lib/dom';
+import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { ClientAppContext } from './main';
 
 interface TemplateSkippedRowInfo {
@@ -50,9 +51,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const hasNoNumbers = numbers.length === 0;
 
   let parsedFile: ParsedXlsxResponse | null = null;
-  let latestCampaigns: ClientCampaignDto[] = [];
-  let lastCampaignsSig = '';
-  let campaignsReqSeq = 0;
   let isLaunching = false;
 
   const previewCarrierCache = new Map<string, PhoneCarrierInfoDto>();
@@ -329,7 +327,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
           </div>
           <button type="button" class="outline fn-btn-sm" id="bulk-campaigns-refresh">Обновить</button>
         </div>
-        <div class="fn-table-wrap">
+        <div class="fn-table-wrap" id="bulk-campaigns-wrap">
           <table class="fn-table fn-table--fit">
             <thead>
               <tr>
@@ -397,6 +395,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const launchBtn = container.querySelector<HTMLButtonElement>('#bulk-launch-btn')!;
   const resetBtn = container.querySelector<HTMLButtonElement>('#bulk-reset-btn')!;
 
+  const campaignsTableWrap = container.querySelector<HTMLElement>('#bulk-campaigns-wrap')!;
   const campaignsTbody = container.querySelector<HTMLElement>('#bulk-campaigns-tbody')!;
   const campaignsRefresh = container.querySelector<HTMLButtonElement>('#bulk-campaigns-refresh')!;
 
@@ -915,107 +914,92 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
   resetBtn.addEventListener('click', resetUploadEditor);
 
-  const loadCampaigns = async (isBackground = false) => {
-    const seq = ++campaignsReqSeq;
-    try {
-      const res = await apiRequest<PaginatedResponse<ClientCampaignDto>>(
-        `/api/client/campaigns${buildQuery({ page: 1, limit: 10 })}`,
-      );
-      if (seq !== campaignsReqSeq) return;
+  const campaignsTable = createCursorInfiniteTable<ClientCampaignDto>({
+    tbody: campaignsTbody,
+    tableWrap: campaignsTableWrap,
+    colSpan: 12,
+    pageSize: 20,
+    visibilityEl: container,
+    emptyText: 'Групповых рассылок пока нет',
+    errorText: 'Не удалось загрузить рассылки',
+    loadingText: 'Загрузка…',
+    getId: (c) => String(c.id),
+    getItemSignature: (c) => [
+      c.id,
+      c.name,
+      c.status,
+      c.queuedCount ?? 0,
+      c.sentCount ?? 0,
+      c.deliveredCount ?? 0,
+      c.failedCount ?? 0,
+      c.expiredCount ?? 0,
+      c.completedAt,
+      Boolean(c.hasSourceFile),
+    ],
+    fetchPage: ({ cursor, limit }) =>
+      apiRequest<PaginatedResponse<ClientCampaignDto>>(
+        `/api/client/campaigns${buildQuery({ limit, cursor: cursor ?? undefined })}`,
+      ),
+    renderRow: (c) => {
+      const total = c.validRows;
+      const queued = c.queuedCount ?? 0;
+      const sent = c.sentCount ?? 0;
+      const delivered = c.deliveredCount ?? 0;
+      const failed = c.failedCount ?? 0;
+      const expired = c.expiredCount ?? 0;
+      const completedCount = delivered + failed + expired;
+      const pendingCount = queued + sent;
+      const isFinished =
+        pendingCount === 0 &&
+        (total === 0 || completedCount >= total) &&
+        c.status !== 'processing';
 
-      latestCampaigns = res.items;
-      const nextSig = JSON.stringify(
-        res.items.map((c) => [
-          c.id,
-          c.name,
-          c.status,
-          c.queuedCount ?? 0,
-          c.sentCount ?? 0,
-          c.deliveredCount ?? 0,
-          c.failedCount ?? 0,
-          c.expiredCount ?? 0,
-          c.completedAt,
-          Boolean(c.hasSourceFile),
-        ]),
-      );
+      const sourceHtml = c.hasSourceFile
+        ? `<a href="/api/client/campaigns/${c.id}/source.xlsx" class="fn-report-link" download>Скачать</a>`
+        : `<span class="fn-field-hint" title="Исходный файл не сохранялся для ранее созданных рассылок">—</span>`;
 
-      if (nextSig === lastCampaignsSig && lastCampaignsSig !== '') {
-        return;
-      }
-      const hadPrevious = lastCampaignsSig !== '';
-      lastCampaignsSig = nextSig;
+      const reportHtml = isFinished
+        ? `<a href="/api/client/campaigns/${c.id}/report.xlsx" class="fn-report-link" download>Скачать</a>`
+        : `<span class="fn-report-progress tabular">В процессе отправки, <strong>${completedCount}</strong> из <strong>${total}</strong></span>`;
 
-      if (res.items.length === 0) {
-        campaignsTbody.innerHTML = `<tr><td colspan="12" class="fn-empty-state">Групповых рассылок пока нет</td></tr>`;
-        return;
-      }
-
-      campaignsTbody.innerHTML = res.items
-        .map((c) => {
-          const total = c.validRows;
-          const queued = c.queuedCount ?? 0;
-          const sent = c.sentCount ?? 0;
-          const delivered = c.deliveredCount ?? 0;
-          const failed = c.failedCount ?? 0;
-          const expired = c.expiredCount ?? 0;
-          const completedCount = delivered + failed + expired;
-          const pendingCount = queued + sent;
-          const isFinished =
-            pendingCount === 0 &&
-            (total === 0 || completedCount >= total) &&
-            c.status !== 'processing';
-
-          const sourceHtml = c.hasSourceFile
-            ? `<a href="/api/client/campaigns/${c.id}/source.xlsx" class="fn-report-link" download>Скачать</a>`
-            : `<span class="fn-field-hint" title="Исходный файл не сохранялся для ранее созданных рассылок">—</span>`;
-
-          const reportHtml = isFinished
-            ? `<a href="/api/client/campaigns/${c.id}/report.xlsx" class="fn-report-link" download>Скачать</a>`
-            : `<span class="fn-report-progress tabular">В процессе отправки, <strong>${completedCount}</strong> из <strong>${total}</strong></span>`;
-
-          return `
-            <tr>
-              <td class="tabular">${renderDateTimeCell(c.createdAt)}</td>
-              <td style="font-weight:500">${escapeHtml(c.name)}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(c.senderNumber))}</td>
-              <td>${renderStatusBadge(c.status)}</td>
-              <td class="tabular">
-                <div>${c.totalPduEstimated} PDU</div>
-                <div style="font-weight:600">${escapeHtml(formatKopeks(c.estimatedCostKopeks))}</div>
-              </td>
-              <td class="tabular" style="font-weight:600">${total}</td>
-              <td class="tabular">${sent}</td>
-              <td class="tabular"${delivered > 0 ? ' style="color:var(--fn-success);font-weight:600"' : ''}>${delivered}</td>
-              <td class="tabular"${failed > 0 ? ' style="color:var(--fn-danger);font-weight:600"' : ''}>${failed}</td>
-              <td class="tabular">${expired}</td>
-              <td>${sourceHtml}</td>
-              <td class="fn-col-stretch">${reportHtml}</td>
-            </tr>
-          `;
-        })
-        .join('');
-
-      if (isBackground && hadPrevious) {
+      return `
+        <tr>
+          <td class="tabular">${renderDateTimeCell(c.createdAt)}</td>
+          <td style="font-weight:500">${escapeHtml(c.name)}</td>
+          <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(c.senderNumber))}</td>
+          <td>${renderStatusBadge(c.status)}</td>
+          <td class="tabular">
+            <div>${c.totalPduEstimated} PDU</div>
+            <div style="font-weight:600">${escapeHtml(formatKopeks(c.estimatedCostKopeks))}</div>
+          </td>
+          <td class="tabular" style="font-weight:600">${total}</td>
+          <td class="tabular">${sent}</td>
+          <td class="tabular"${delivered > 0 ? ' style="color:var(--fn-success);font-weight:600"' : ''}>${delivered}</td>
+          <td class="tabular"${failed > 0 ? ' style="color:var(--fn-danger);font-weight:600"' : ''}>${failed}</td>
+          <td class="tabular">${expired}</td>
+          <td>${sourceHtml}</td>
+          <td class="fn-col-stretch">${reportHtml}</td>
+        </tr>
+      `;
+    },
+    onDataChanged: (_items, isBackground) => {
+      if (isBackground) {
         void ctx.refreshBalance();
       }
-    } catch (err) {
-      if (!isBackground && lastCampaignsSig === '') {
-        campaignsTbody.innerHTML = `<tr><td colspan="12" class="fn-empty-state">Не удалось загрузить рассылки</td></tr>`;
-      }
-      console.error(err);
-      if (isBackground) throw err;
-    }
-  };
+    },
+  });
 
   const campaignsPoller = createAutoRefresh({
-    task: (isBackground) => loadCampaigns(isBackground),
+    task: async (isBackground) => {
+      await campaignsTable.refresh(isBackground);
+    },
     fastIntervalMs: 4_000,
     idleIntervalMs: 15_000,
     watchVisibilityEl: container,
     isHot: () =>
-      latestCampaigns.some(
-        (c) => c.status === 'processing' || (c.queuedCount ?? 0) + (c.sentCount ?? 0) > 0,
-      ),
+      campaignsTable
+        .getItems()
+        .some((c) => c.status === 'processing' || (c.queuedCount ?? 0) + (c.sentCount ?? 0) > 0),
   });
 
   launchBtn.addEventListener('click', async () => {
@@ -1051,7 +1035,10 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       showToast(`Рассылка «${camp.name}» запущена (${camp.validRows} получателей)`, 'success');
 
       void ctx.refreshBalance();
-      void loadCampaigns(false).then(() => campaignsPoller.reschedule());
+      void campaignsTable
+        .reset({ showLoading: false })
+        .catch(() => {})
+        .then(() => campaignsPoller.reschedule());
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Не удалось запустить рассылку';
       showToast(msg, 'danger');
@@ -1064,17 +1051,24 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   });
 
   campaignsRefresh.addEventListener('click', () => {
-    void loadCampaigns(false).then(() => campaignsPoller.reschedule());
+    void campaignsTable
+      .reset({ showLoading: false })
+      .catch(() => {})
+      .then(() => campaignsPoller.reschedule());
     void ctx.refreshBalance();
   });
 
   const onBalanceEvent = () => recalculateAllRows();
   window.addEventListener('fn:balance-updated', onBalanceEvent);
 
-  void loadCampaigns(false).then(() => campaignsPoller.start(false));
+  void campaignsTable
+    .reset({ showLoading: true })
+    .catch(() => {})
+    .then(() => campaignsPoller.start(false));
 
   return () => {
     campaignsPoller.stop();
+    campaignsTable.destroy();
     previewObserver.disconnect();
     previewTableWrap.removeEventListener('scroll', onPreviewScroll);
     resetPreviewCarrierLookup();

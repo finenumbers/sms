@@ -18,6 +18,12 @@ import {
   hashPassword,
   verifyPassword,
 } from '../src/lib/crypto.js';
+import {
+  decodeTimeIntIdCursor,
+  decodeTimeTextIdCursor,
+  decodeTimeUuidCursor,
+  encodeTimeIdCursor,
+} from '../src/lib/cursor.js';
 import { sanitizeClientError } from '../src/lib/errors.js';
 import { SlidingWindowRateLimiter } from '../src/lib/rate-limit.js';
 import {
@@ -608,5 +614,33 @@ describe('PSTN client & phone carrier helpers', () => {
 
     const incXlsxBuf = await exportIncomingDetailsXlsx(incomingRows);
     expect(incXlsxBuf.length).toBeGreaterThan(100);
+  });
+});
+
+describe('Keyset cursor codec', () => {
+  it('encodes and decodes microsecond UTC timestamps with text, uuid, and integer ids', () => {
+    const uuid = '550e8400-e29b-41d4-a716-446655440000';
+    const ts = '2026-12-10T14:05:06.123456Z';
+
+    const uuidCur = encodeTimeIdCursor(ts, uuid);
+    expect(decodeTimeUuidCursor(uuidCur)).toEqual({ ts, id: uuid });
+    expect(decodeTimeTextIdCursor(uuidCur)).toEqual({ ts, id: uuid });
+
+    const intCur = encodeTimeIdCursor(ts, 42);
+    expect(decodeTimeIntIdCursor(intCur)).toEqual({ ts, id: 42 });
+
+    expect(decodeTimeUuidCursor(undefined)).toBeNull();
+    expect(decodeTimeIntIdCursor('')).toBeNull();
+    expect(decodeTimeTextIdCursor('   ')).toBeNull();
+  });
+
+  it('rejects malformed cursors with HTTP 400 INVALID_CURSOR', () => {
+    expect(() => decodeTimeTextIdCursor('not-valid-json!')).toThrow(/Некорректный курсор/);
+    const badDate = Buffer.from(JSON.stringify({ t: '2026-99-99', id: '1' })).toString('base64url');
+    expect(() => decodeTimeIntIdCursor(badDate)).toThrow(/Некорректный курсор/);
+    const badUuid = encodeTimeIdCursor('2026-12-10T14:00:00.000Z', 'not-a-uuid');
+    expect(() => decodeTimeUuidCursor(badUuid)).toThrow(/Некорректный курсор/);
+    const badInt = encodeTimeIdCursor('2026-12-10T14:00:00.000Z', '0');
+    expect(() => decodeTimeIntIdCursor(badInt)).toThrow(/Некорректный курсор/);
   });
 });

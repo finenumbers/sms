@@ -22,6 +22,7 @@ import {
   showToast,
   txTypeLabel,
 } from '../lib/dom';
+import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { AdminAppContext } from './main';
 
 function prettyJson(value: unknown): string {
@@ -398,11 +399,6 @@ function renderTaskDetailHtml(detail: AdminSmsTaskDetailDto): string {
 
 export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext): () => void {
   let activeTab: 'outgoing' | 'incoming' = 'outgoing';
-  let outgoingPage = 1;
-  let incomingPage = 1;
-  const limit = 30;
-  let currentOutgoingItems: AdminSmsTaskDto[] = [];
-  let currentIncomingItems: AdminSmsTaskDto[] = [];
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -465,7 +461,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
             <button type="button" class="outline fn-btn-sm" id="adm-out-reset">Сбросить</button>
           </div>
 
-          <div class="fn-table-wrap">
+          <div class="fn-table-wrap" id="adm-out-wrap">
             <table class="fn-table fn-table--compact fn-table--fit">
               <thead>
                 <tr>
@@ -483,14 +479,6 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                 <tr><td colspan="8" class="fn-loading-state">Загрузка исходящих SMS…</td></tr>
               </tbody>
             </table>
-          </div>
-
-          <div class="fn-pagination" id="adm-out-pagination" hidden>
-            <span id="adm-out-page-info"></span>
-            <div class="fn-actions-row">
-              <button type="button" class="outline fn-btn-sm" id="adm-out-prev">← Назад</button>
-              <button type="button" class="outline fn-btn-sm" id="adm-out-next">Вперёд →</button>
-            </div>
           </div>
         </article>
       </div>
@@ -523,7 +511,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
             <button type="button" class="outline fn-btn-sm" id="adm-in-reset">Сбросить</button>
           </div>
 
-          <div class="fn-table-wrap">
+          <div class="fn-table-wrap" id="adm-in-wrap">
             <table class="fn-table fn-table--compact fn-table--fit">
               <thead>
                 <tr>
@@ -541,14 +529,6 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
                 <tr><td colspan="8" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
               </tbody>
             </table>
-          </div>
-
-          <div class="fn-pagination" id="adm-in-pagination" hidden>
-            <span id="adm-in-page-info"></span>
-            <div class="fn-actions-row">
-              <button type="button" class="outline fn-btn-sm" id="adm-in-prev">← Назад</button>
-              <button type="button" class="outline fn-btn-sm" id="adm-in-next">Вперёд →</button>
-            </div>
           </div>
         </article>
       </div>
@@ -569,11 +549,8 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
   const outSearchInput = container.querySelector<HTMLInputElement>('#adm-out-search')!;
   const outApplyBtn = container.querySelector<HTMLButtonElement>('#adm-out-apply')!;
   const outResetBtn = container.querySelector<HTMLButtonElement>('#adm-out-reset')!;
+  const outWrap = container.querySelector<HTMLElement>('#adm-out-wrap')!;
   const outTbody = container.querySelector<HTMLElement>('#adm-out-tbody')!;
-  const outPagination = container.querySelector<HTMLElement>('#adm-out-pagination')!;
-  const outPageInfo = container.querySelector<HTMLElement>('#adm-out-page-info')!;
-  const outPrevBtn = container.querySelector<HTMLButtonElement>('#adm-out-prev')!;
-  const outNextBtn = container.querySelector<HTMLButtonElement>('#adm-out-next')!;
 
   // Incoming elements
   const inClientSelect = container.querySelector<HTMLSelectElement>('#adm-in-client')!;
@@ -582,17 +559,12 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
   const inSearchInput = container.querySelector<HTMLInputElement>('#adm-in-search')!;
   const inApplyBtn = container.querySelector<HTMLButtonElement>('#adm-in-apply')!;
   const inResetBtn = container.querySelector<HTMLButtonElement>('#adm-in-reset')!;
+  const inWrap = container.querySelector<HTMLElement>('#adm-in-wrap')!;
   const inTbody = container.querySelector<HTMLElement>('#adm-in-tbody')!;
-  const inPagination = container.querySelector<HTMLElement>('#adm-in-pagination')!;
-  const inPageInfo = container.querySelector<HTMLElement>('#adm-in-page-info')!;
-  const inPrevBtn = container.querySelector<HTMLButtonElement>('#adm-in-prev')!;
-  const inNextBtn = container.querySelector<HTMLButtonElement>('#adm-in-next')!;
 
   const dialogEl = document.getElementById('admin-dialog') as HTMLDialogElement | null;
   let modalPoller: AutoRefreshController | null = null;
 
-  let lastOutgoingSig = '';
-  let outgoingReqSeq = 0;
   let appliedOutgoingFilters = {
     clientId: '',
     status: '',
@@ -601,8 +573,6 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     search: '',
   };
 
-  let lastIncomingSig = '';
-  let incomingReqSeq = 0;
   let appliedIncomingFilters = {
     clientId: '',
     from: '',
@@ -700,7 +670,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
           bodyEl.scrollTop = prevScrollTop;
         }
         if (isBackground) {
-          void loadOutgoingTasks(true);
+          void outgoingTable.refresh(true);
         }
       }
 
@@ -757,232 +727,187 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     }
   };
 
-  const bindRowHandlers = (tbodyEl: HTMLElement, items: AdminSmsTaskDto[]) => {
-    tbodyEl.querySelectorAll<HTMLTableRowElement>('[data-task-idx]').forEach((tr) => {
-      const trigger = () => {
-        const idx = Number(tr.dataset.taskIdx);
-        const task = items[idx];
-        if (task) void openTaskDetail(task);
-      };
-      tr.addEventListener('click', trigger);
-      tr.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          trigger();
-        }
-      });
+  const attachRowDelegation = (tbodyEl: HTMLElement, getItems: () => AdminSmsTaskDto[]) => {
+    const triggerFromTarget = (el: HTMLElement | null) => {
+      const tr = el?.closest<HTMLTableRowElement>('tr[data-task-id]');
+      if (!tr) return;
+      const taskId = tr.dataset.taskId;
+      const task = getItems().find((item) => item.id === taskId);
+      if (task) void openTaskDetail(task);
+    };
+    tbodyEl.addEventListener('click', (e) => {
+      triggerFromTarget(e.target as HTMLElement | null);
+    });
+    tbodyEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-task-id]');
+        if (!tr) return;
+        e.preventDefault();
+        triggerFromTarget(tr);
+      }
     });
   };
 
-  const loadOutgoingTasks = async (isBackground = false) => {
-    const seq = ++outgoingReqSeq;
-    try {
-      const qs = buildQuery({
-        direction: 'outgoing',
-        clientId: appliedOutgoingFilters.clientId || undefined,
-        status: appliedOutgoingFilters.status || undefined,
-        from: appliedOutgoingFilters.from || undefined,
-        to: appliedOutgoingFilters.to || undefined,
-        search: appliedOutgoingFilters.search || undefined,
-        page: outgoingPage,
-        limit,
-      });
+  const outgoingTable = createCursorInfiniteTable<AdminSmsTaskDto>({
+    tbody: outTbody,
+    tableWrap: outWrap,
+    colSpan: 8,
+    pageSize: 30,
+    visibilityEl: panelOutgoing,
+    emptyText: 'Исходящих SMS не найдено',
+    errorText: 'Не удалось загрузить исходящие SMS',
+    loadingText: 'Загрузка исходящих SMS…',
+    getId: (t) => t.id,
+    getItemSignature: (t) => [
+      t.id,
+      t.status,
+      t.billingStatus,
+      t.pdu,
+      t.heldKopeks,
+      t.chargedKopeks,
+      t.providerMessageId,
+      t.providerErrorRaw,
+      t.eventsCount,
+      t.hasUndocumentedData,
+      t.recipientOperator,
+      t.recipientGar,
+    ],
+    fetchPage: ({ cursor, limit }) =>
+      apiRequest<PaginatedResponse<AdminSmsTaskDto>>(
+        `/api/admin/details${buildQuery({
+          direction: 'outgoing',
+          clientId: appliedOutgoingFilters.clientId || undefined,
+          status: appliedOutgoingFilters.status || undefined,
+          from: appliedOutgoingFilters.from || undefined,
+          to: appliedOutgoingFilters.to || undefined,
+          search: appliedOutgoingFilters.search || undefined,
+          limit,
+          cursor: cursor ?? undefined,
+        })}`,
+      ),
+    renderRow: (t) => {
+      const financeHtml = t.billingStatus
+        ? `<div>${t.pdu} PDU</div><div>${renderBillingBadge(t.billingStatus, t.heldKopeks, t.chargedKopeks)}</div>`
+        : `<div>${t.pdu} PDU</div><div class="fn-money-muted">—</div>`;
+      const extraMark = t.hasUndocumentedData
+        ? `<div class="fn-field-hint" style="color:var(--fn-warning);font-weight:600">Есть неразобранные поля</div>`
+        : '';
+      const errMark =
+        t.providerErrorRaw && t.status === 'failed'
+          ? `<div class="fn-field-hint" style="color:var(--fn-danger);max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escapeHtml(t.providerErrorRaw)}">${escapeHtml(t.providerErrorRaw)}</div>`
+          : '';
 
-      const res = await apiRequest<PaginatedResponse<AdminSmsTaskDto>>(`/api/admin/details${qs}`);
-      if (seq !== outgoingReqSeq) return;
+      return `
+        <tr class="fn-row-clickable" data-task-id="${escapeHtml(t.id)}" tabindex="0" title="Нажмите для подробной информации по процедуре">
+          <td class="tabular">${renderDateTimeCell(t.createdAt)}</td>
+          <td class="fn-col-campaign">
+            <div style="font-weight:500">${escapeHtml(t.clientCompanyName)}</div>
+            ${t.campaignName ? `<div class="fn-field-hint">Рассылка: ${escapeHtml(t.campaignName)}</div>` : ''}
+          </td>
+          <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(t.senderNumber))}</td>
+          <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(t.recipientNumber, 'outgoing')}</td>
+          <td class="fn-col-carrier">${renderCarrierCell(t.recipientOperator, t.recipientGar, {
+            direction: normalizePhone(t.recipientNumber).direction,
+          })}</td>
+          <td class="tabular fn-col-finance">${financeHtml}</td>
+          <td>
+            ${renderStatusBadge(t.status)}
+            ${extraMark}
+            ${errMark}
+          </td>
+          <td class="fn-col-text">
+            <div class="fn-text-cell">
+              <div class="fn-text-preview">${escapeHtml(t.text)}</div>
+            </div>
+          </td>
+        </tr>
+      `;
+    },
+  });
 
-      currentOutgoingItems = res.items;
-      const nextSig = JSON.stringify({
-        total: res.total,
-        page: res.page,
-        items: res.items.map((t) => [
-          t.id,
-          t.status,
-          t.billingStatus,
-          t.pdu,
-          t.heldKopeks,
-          t.chargedKopeks,
-          t.providerMessageId,
-          t.providerErrorRaw,
-          t.eventsCount,
-          t.hasUndocumentedData,
-          t.recipientOperator,
-          t.recipientGar,
-        ]),
-      });
+  const incomingTable = createCursorInfiniteTable<AdminSmsTaskDto>({
+    tbody: inTbody,
+    tableWrap: inWrap,
+    colSpan: 8,
+    pageSize: 30,
+    visibilityEl: panelIncoming,
+    emptyText: 'Входящих SMS не найдено',
+    errorText: 'Не удалось загрузить входящие SMS',
+    loadingText: 'Загрузка входящих SMS…',
+    getId: (t) => t.id,
+    getItemSignature: (t) => [
+      t.id,
+      t.status,
+      t.pdu,
+      t.providerMessageId,
+      t.eventsCount,
+      t.hasUndocumentedData,
+      t.senderOperator,
+      t.senderGar,
+    ],
+    fetchPage: ({ cursor, limit }) =>
+      apiRequest<PaginatedResponse<AdminSmsTaskDto>>(
+        `/api/admin/details${buildQuery({
+          direction: 'incoming',
+          clientId: appliedIncomingFilters.clientId || undefined,
+          from: appliedIncomingFilters.from || undefined,
+          to: appliedIncomingFilters.to || undefined,
+          search: appliedIncomingFilters.search || undefined,
+          limit,
+          cursor: cursor ?? undefined,
+        })}`,
+      ),
+    renderRow: (t) => {
+      const extraMark = t.hasUndocumentedData
+        ? `<div class="fn-field-hint" style="color:var(--fn-warning);font-weight:600">Есть неразобранные поля</div>`
+        : '';
 
-      if (nextSig === lastOutgoingSig && lastOutgoingSig !== '') {
-        return;
-      }
-      lastOutgoingSig = nextSig;
+      return `
+        <tr class="fn-row-clickable" data-task-id="${escapeHtml(t.id)}" tabindex="0" title="Нажмите для подробной информации по процедуре">
+          <td class="tabular">${renderDateTimeCell(t.createdAt)}</td>
+          <td class="fn-col-campaign">
+            <div style="font-weight:500">${escapeHtml(t.clientCompanyName)}</div>
+          </td>
+          <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(t.senderNumber, 'incoming')}</td>
+          <td class="fn-col-carrier">${renderCarrierCell(t.senderOperator, t.senderGar, {
+            direction: normalizePhone(t.senderNumber).direction,
+          })}</td>
+          <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(t.recipientNumber))}</td>
+          <td class="tabular fn-col-finance">
+            <div>${t.pdu} PDU</div>
+            <div class="fn-money-muted">0,00 ₽</div>
+          </td>
+          <td>
+            ${renderStatusBadge(t.status)}
+            ${extraMark}
+          </td>
+          <td class="fn-col-text">
+            <div class="fn-text-cell">
+              <div class="fn-text-preview">${escapeHtml(t.text)}</div>
+            </div>
+          </td>
+        </tr>
+      `;
+    },
+  });
 
-      if (res.items.length === 0) {
-        outTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Исходящих SMS не найдено</td></tr>`;
-        outPagination.hidden = true;
-        return;
-      }
-
-      outTbody.innerHTML = res.items
-        .map((t, idx) => {
-          const financeHtml = t.billingStatus
-            ? `<div>${t.pdu} PDU</div><div>${renderBillingBadge(t.billingStatus, t.heldKopeks, t.chargedKopeks)}</div>`
-            : `<div>${t.pdu} PDU</div><div class="fn-money-muted">—</div>`;
-          const extraMark = t.hasUndocumentedData
-            ? `<div class="fn-field-hint" style="color:var(--fn-warning);font-weight:600">Есть неразобранные поля</div>`
-            : '';
-          const errMark =
-            t.providerErrorRaw && t.status === 'failed'
-              ? `<div class="fn-field-hint" style="color:var(--fn-danger);max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escapeHtml(t.providerErrorRaw)}">${escapeHtml(t.providerErrorRaw)}</div>`
-              : '';
-
-          return `
-            <tr class="fn-row-clickable" data-task-idx="${idx}" tabindex="0" title="Нажмите для подробной информации по процедуре">
-              <td class="tabular">${renderDateTimeCell(t.createdAt)}</td>
-              <td class="fn-col-campaign">
-                <div style="font-weight:500">${escapeHtml(t.clientCompanyName)}</div>
-                ${t.campaignName ? `<div class="fn-field-hint">Рассылка: ${escapeHtml(t.campaignName)}</div>` : ''}
-              </td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(t.senderNumber))}</td>
-              <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(t.recipientNumber, 'outgoing')}</td>
-              <td class="fn-col-carrier">${renderCarrierCell(t.recipientOperator, t.recipientGar, {
-                direction: normalizePhone(t.recipientNumber).direction,
-              })}</td>
-              <td class="tabular fn-col-finance">${financeHtml}</td>
-              <td>
-                ${renderStatusBadge(t.status)}
-                ${extraMark}
-                ${errMark}
-              </td>
-              <td class="fn-col-text">
-                <div class="fn-text-cell">
-                  <div class="fn-text-preview">${escapeHtml(t.text)}</div>
-                </div>
-              </td>
-            </tr>
-          `;
-        })
-        .join('');
-
-      bindRowHandlers(outTbody, currentOutgoingItems);
-
-      const totalPages = Math.max(1, Math.ceil(res.total / res.limit));
-      outPagination.hidden = res.total <= res.limit && outgoingPage === 1;
-      outPageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
-      outPrevBtn.disabled = res.page <= 1;
-      outNextBtn.disabled = res.page >= totalPages;
-    } catch (err) {
-      if (!isBackground && lastOutgoingSig === '') {
-        outTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Не удалось загрузить исходящие SMS</td></tr>`;
-      }
-      console.error(err);
-      if (isBackground) throw err;
-    }
-  };
-
-  const loadIncomingTasks = async (isBackground = false) => {
-    const seq = ++incomingReqSeq;
-    try {
-      const qs = buildQuery({
-        direction: 'incoming',
-        clientId: appliedIncomingFilters.clientId || undefined,
-        from: appliedIncomingFilters.from || undefined,
-        to: appliedIncomingFilters.to || undefined,
-        search: appliedIncomingFilters.search || undefined,
-        page: incomingPage,
-        limit,
-      });
-
-      const res = await apiRequest<PaginatedResponse<AdminSmsTaskDto>>(`/api/admin/details${qs}`);
-      if (seq !== incomingReqSeq) return;
-
-      currentIncomingItems = res.items;
-      const nextSig = JSON.stringify({
-        total: res.total,
-        page: res.page,
-        items: res.items.map((t) => [
-          t.id,
-          t.status,
-          t.pdu,
-          t.providerMessageId,
-          t.eventsCount,
-          t.hasUndocumentedData,
-          t.senderOperator,
-          t.senderGar,
-        ]),
-      });
-
-      if (nextSig === lastIncomingSig && lastIncomingSig !== '') {
-        return;
-      }
-      lastIncomingSig = nextSig;
-
-      if (res.items.length === 0) {
-        inTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Входящих SMS не найдено</td></tr>`;
-        inPagination.hidden = true;
-        return;
-      }
-
-      inTbody.innerHTML = res.items
-        .map((t, idx) => {
-          const extraMark = t.hasUndocumentedData
-            ? `<div class="fn-field-hint" style="color:var(--fn-warning);font-weight:600">Есть неразобранные поля</div>`
-            : '';
-
-          return `
-            <tr class="fn-row-clickable" data-task-idx="${idx}" tabindex="0" title="Нажмите для подробной информации по процедуре">
-              <td class="tabular">${renderDateTimeCell(t.createdAt)}</td>
-              <td class="fn-col-campaign">
-                <div style="font-weight:500">${escapeHtml(t.clientCompanyName)}</div>
-              </td>
-              <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(t.senderNumber, 'incoming')}</td>
-              <td class="fn-col-carrier">${renderCarrierCell(t.senderOperator, t.senderGar, {
-                direction: normalizePhone(t.senderNumber).direction,
-              })}</td>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(t.recipientNumber))}</td>
-              <td class="tabular fn-col-finance">
-                <div>${t.pdu} PDU</div>
-                <div class="fn-money-muted">0,00 ₽</div>
-              </td>
-              <td>
-                ${renderStatusBadge(t.status)}
-                ${extraMark}
-              </td>
-              <td class="fn-col-text">
-                <div class="fn-text-cell">
-                  <div class="fn-text-preview">${escapeHtml(t.text)}</div>
-                </div>
-              </td>
-            </tr>
-          `;
-        })
-        .join('');
-
-      bindRowHandlers(inTbody, currentIncomingItems);
-
-      const totalPages = Math.max(1, Math.ceil(res.total / res.limit));
-      inPagination.hidden = res.total <= res.limit && incomingPage === 1;
-      inPageInfo.textContent = `Показано ${res.items.length} из ${res.total} · Стр. ${res.page} / ${totalPages}`;
-      inPrevBtn.disabled = res.page <= 1;
-      inNextBtn.disabled = res.page >= totalPages;
-    } catch (err) {
-      if (!isBackground && lastIncomingSig === '') {
-        inTbody.innerHTML = `<tr><td colspan="8" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
-      }
-      console.error(err);
-      if (isBackground) throw err;
-    }
-  };
+  attachRowDelegation(outTbody, () => outgoingTable.getItems());
+  attachRowDelegation(inTbody, () => incomingTable.getItems());
 
   const outgoingPoller = createAutoRefresh({
-    task: (isBackground) => loadOutgoingTasks(isBackground),
+    task: async (isBackground) => {
+      await outgoingTable.refresh(isBackground);
+    },
     fastIntervalMs: 4_000,
     idleIntervalMs: 12_000,
     watchVisibilityEl: panelOutgoing,
-    isHot: () => currentOutgoingItems.some((t) => isPendingTask(t)),
+    isHot: () => outgoingTable.getItems().some((t) => isPendingTask(t)),
   });
 
   const incomingPoller = createAutoRefresh({
-    task: (isBackground) => loadIncomingTasks(isBackground),
+    task: async (isBackground) => {
+      await incomingTable.refresh(isBackground);
+    },
     fastIntervalMs: 10_000,
     idleIntervalMs: 10_000,
     watchVisibilityEl: panelIncoming,
@@ -994,7 +919,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     tabIncoming.setAttribute('aria-selected', String(which === 'incoming'));
     panelOutgoing.hidden = which !== 'outgoing';
     panelIncoming.hidden = which !== 'incoming';
-    if (which === 'incoming' && lastIncomingSig === '') {
+    if (which === 'incoming' && !incomingTable.isInitialized()) {
       void incomingPoller.triggerNow(false);
     }
   };
@@ -1007,26 +932,23 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
       activeTab = 'outgoing';
     } else if (detail?.index === 1) {
       activeTab = 'incoming';
-      if (lastIncomingSig === '') {
+      if (!incomingTable.isInitialized()) {
         void incomingPoller.triggerNow(false);
       }
     }
   });
 
   // Outgoing events
-  outApplyBtn.addEventListener('click', () => {
+  const applyOutgoing = () => {
     syncOutgoingFiltersFromInputs();
-    outgoingPage = 1;
-    lastOutgoingSig = '';
-    void loadOutgoingTasks(false).then(() => outgoingPoller.reschedule());
-  });
+    void outgoingTable
+      .reset({ showLoading: true })
+      .catch(() => {})
+      .then(() => outgoingPoller.reschedule());
+  };
+  outApplyBtn.addEventListener('click', applyOutgoing);
   outSearchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      syncOutgoingFiltersFromInputs();
-      outgoingPage = 1;
-      lastOutgoingSig = '';
-      void loadOutgoingTasks(false).then(() => outgoingPoller.reschedule());
-    }
+    if (e.key === 'Enter') applyOutgoing();
   });
   outResetBtn.addEventListener('click', () => {
     outClientSelect.value = '';
@@ -1034,79 +956,55 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     outFromInput.value = '';
     outToInput.value = '';
     outSearchInput.value = '';
-    syncOutgoingFiltersFromInputs();
-    outgoingPage = 1;
-    lastOutgoingSig = '';
-    void loadOutgoingTasks(false).then(() => outgoingPoller.reschedule());
-  });
-  outPrevBtn.addEventListener('click', () => {
-    if (outgoingPage > 1) {
-      outgoingPage -= 1;
-      lastOutgoingSig = '';
-      void loadOutgoingTasks(false).then(() => outgoingPoller.reschedule());
-    }
-  });
-  outNextBtn.addEventListener('click', () => {
-    outgoingPage += 1;
-    lastOutgoingSig = '';
-    void loadOutgoingTasks(false).then(() => outgoingPoller.reschedule());
+    applyOutgoing();
   });
 
   // Incoming events
-  inApplyBtn.addEventListener('click', () => {
+  const applyIncoming = () => {
     syncIncomingFiltersFromInputs();
-    incomingPage = 1;
-    lastIncomingSig = '';
-    void loadIncomingTasks(false).then(() => incomingPoller.reschedule());
-  });
+    void incomingTable
+      .reset({ showLoading: true })
+      .catch(() => {})
+      .then(() => incomingPoller.reschedule());
+  };
+  inApplyBtn.addEventListener('click', applyIncoming);
   inSearchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      syncIncomingFiltersFromInputs();
-      incomingPage = 1;
-      lastIncomingSig = '';
-      void loadIncomingTasks(false).then(() => incomingPoller.reschedule());
-    }
+    if (e.key === 'Enter') applyIncoming();
   });
   inResetBtn.addEventListener('click', () => {
     inClientSelect.value = '';
     inFromInput.value = '';
     inToInput.value = '';
     inSearchInput.value = '';
-    syncIncomingFiltersFromInputs();
-    incomingPage = 1;
-    lastIncomingSig = '';
-    void loadIncomingTasks(false).then(() => incomingPoller.reschedule());
-  });
-  inPrevBtn.addEventListener('click', () => {
-    if (incomingPage > 1) {
-      incomingPage -= 1;
-      lastIncomingSig = '';
-      void loadIncomingTasks(false).then(() => incomingPoller.reschedule());
-    }
-  });
-  inNextBtn.addEventListener('click', () => {
-    incomingPage += 1;
-    lastIncomingSig = '';
-    void loadIncomingTasks(false).then(() => incomingPoller.reschedule());
+    applyIncoming();
   });
 
   refreshBtn.addEventListener('click', () => {
     if (activeTab === 'incoming') {
-      lastIncomingSig = '';
-      void loadIncomingTasks(false).then(() => incomingPoller.reschedule());
+      void incomingTable
+        .reset({ showLoading: false })
+        .catch(() => {})
+        .then(() => incomingPoller.reschedule());
     } else {
-      lastOutgoingSig = '';
-      void loadOutgoingTasks(false).then(() => outgoingPoller.reschedule());
+      void outgoingTable
+        .reset({ showLoading: false })
+        .catch(() => {})
+        .then(() => outgoingPoller.reschedule());
     }
   });
 
   void loadClients();
-  void loadOutgoingTasks(false).then(() => outgoingPoller.start(false));
+  void outgoingTable
+    .reset({ showLoading: true })
+    .catch(() => {})
+    .then(() => outgoingPoller.start(false));
   incomingPoller.start(false);
 
   return () => {
     outgoingPoller.stop();
     incomingPoller.stop();
+    outgoingTable.destroy();
+    incomingTable.destroy();
     stopModalPoller();
     dialogEl?.removeEventListener('close', onDialogClose);
     dialogEl?.classList.remove('fn-dialog--wide');

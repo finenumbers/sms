@@ -23,6 +23,7 @@ import type { Database } from '../db/client.js';
 import {
   balanceTransactions,
   campaigns,
+  campaignSourceFiles,
   clients,
   incomingMessages,
   outgoingMessages,
@@ -56,6 +57,7 @@ import { getRawSettings, touchSyncTimestamp } from './settings.service.js';
 export interface ParsedXlsxSession extends ParsedXlsxResponse {
   clientId: number;
   createdAtMs: number;
+  sourceFileBuffer: Buffer;
 }
 
 const UPLOAD_TTL_MS = 30 * 60 * 1000;
@@ -273,6 +275,7 @@ export async function parseXlsxUpload(
     emptyRowsRemoved,
     rows,
     createdAtMs: Date.now(),
+    sourceFileBuffer: params.buffer,
   });
 
   return {
@@ -668,6 +671,14 @@ export async function launchCampaign(
       })
       .returning();
 
+    if (upload.sourceFileBuffer && upload.sourceFileBuffer.length > 0) {
+      await tx.insert(campaignSourceFiles).values({
+        campaignId: campaign.id,
+        filename: upload.filename || `campaign-${campaign.id}-source.xlsx`,
+        fileData: upload.sourceFileBuffer,
+      });
+    }
+
     const nextHeld = lockedClient.heldKopeks + totalEstimatedCost;
     await tx
       .update(clients)
@@ -771,6 +782,7 @@ export async function launchCampaign(
     senderNumber: created.campaign.senderNumber,
     templateText: created.campaign.templateText,
     sourceFilename: created.campaign.sourceFilename,
+    hasSourceFile: Boolean(upload.sourceFileBuffer && upload.sourceFileBuffer.length > 0),
     status: created.campaign.status,
     totalRows: created.campaign.totalRows,
     validRows: created.campaign.validRows,
@@ -1584,18 +1596,26 @@ export async function mapCampaignsWithProgress(
   if (rows.length === 0) return [];
 
   const campaignIds = rows.map((r) => r.id);
-  const countsRes = await db.execute(sql`
-    SELECT
-      campaign_id,
-      COUNT(*) FILTER (WHERE status IN ('queued', 'sending'))::int AS queued_count,
-      COUNT(*) FILTER (WHERE status = 'sent')::int AS sent_count,
-      COUNT(*) FILTER (WHERE status = 'delivered')::int AS delivered_count,
-      COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_count,
-      COUNT(*) FILTER (WHERE status = 'expired')::int AS expired_count
-    FROM outgoing_messages
-    WHERE campaign_id IN (${sql.join(campaignIds.map((id) => sql`${id}`), sql`, `)})
-    GROUP BY campaign_id
-  `);
+  const [countsRes, sourceFileRows] = await Promise.all([
+    db.execute(sql`
+      SELECT
+        campaign_id,
+        COUNT(*) FILTER (WHERE status IN ('queued', 'sending'))::int AS queued_count,
+        COUNT(*) FILTER (WHERE status = 'sent')::int AS sent_count,
+        COUNT(*) FILTER (WHERE status = 'delivered')::int AS delivered_count,
+        COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_count,
+        COUNT(*) FILTER (WHERE status = 'expired')::int AS expired_count
+      FROM outgoing_messages
+      WHERE campaign_id IN (${sql.join(campaignIds.map((id) => sql`${id}`), sql`, `)})
+      GROUP BY campaign_id
+    `),
+    db
+      .select({ campaignId: campaignSourceFiles.campaignId })
+      .from(campaignSourceFiles)
+      .where(inArray(campaignSourceFiles.campaignId, campaignIds)),
+  ]);
+
+  const sourceFileSet = new Set(sourceFileRows.map((r) => r.campaignId));
 
   const countsMap = new Map<
     number,
@@ -1633,6 +1653,7 @@ export async function mapCampaignsWithProgress(
       senderNumber: c.senderNumber,
       templateText: c.templateText,
       sourceFilename: c.sourceFilename,
+      hasSourceFile: sourceFileSet.has(c.id),
       status: c.status,
       totalRows: c.totalRows,
       validRows: c.validRows,
@@ -1667,6 +1688,43 @@ export async function getClientCampaignWithProgress(
 
   const [dto] = await mapCampaignsWithProgress(db, [c]);
   return dto;
+}
+
+export async function getClientCampaignSourceFile(
+  db: Database,
+  clientId: number,
+  campaignId: number,
+): Promise<{ filename: string; data: Buffer }> {
+  const [c] = await db
+    .select({
+      id: campaigns.id,
+      sourceFilename: campaigns.sourceFilename,
+    })
+    .from(campaigns)
+    .where(and(eq(campaigns.id, campaignId), eq(campaigns.clientId, clientId)))
+    .limit(1);
+
+  if (!c) {
+    throw notFound('Рассылка не найдена');
+  }
+
+  const [source] = await db
+    .select({
+      filename: campaignSourceFiles.filename,
+      fileData: campaignSourceFiles.fileData,
+    })
+    .from(campaignSourceFiles)
+    .where(eq(campaignSourceFiles.campaignId, campaignId))
+    .limit(1);
+
+  if (!source || !source.fileData || source.fileData.length === 0) {
+    throw notFound('Исходный файл рассылки недоступен');
+  }
+
+  const data = Buffer.isBuffer(source.fileData) ? source.fileData : Buffer.from(source.fileData);
+  const filename = source.filename || c.sourceFilename || `campaign-${c.id}-source.xlsx`;
+
+  return { filename, data };
 }
 
 export async function getClientCampaignReportData(

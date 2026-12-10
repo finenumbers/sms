@@ -109,7 +109,7 @@ function mountOutgoingSection(root: HTMLElement, ctx: ClientAppContext): () => v
           Одиночное SMS
         </button>
         <button role="tab" type="button" id="tab-bulk" aria-selected="false" aria-controls="panel-bulk">
-          Групповая рассылка (XLSX)
+          Групповая рассылка
         </button>
       </div>
       <div role="tabpanel" id="panel-single" aria-labelledby="tab-single"></div>

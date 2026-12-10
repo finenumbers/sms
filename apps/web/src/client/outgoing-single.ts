@@ -85,7 +85,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
           </label>
 
           <div id="single-vars-warning" class="fn-alert" data-variant="warning" hidden>
-            Переменные <code>{{...}}</code> не подставляются в одиночном SMS — они работают только во вкладке «Групповая рассылка (XLSX)». Текст будет отправлен буквально как введён.
+            Переменные <code>{{...}}</code> не подставляются в одиночном SMS — они работают только во вкладке «Групповая рассылка». Текст будет отправлен буквально как введён.
           </div>
 
           <div class="fn-calc-strip" id="single-calc-strip">

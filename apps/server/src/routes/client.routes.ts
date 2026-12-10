@@ -30,6 +30,7 @@ import {
 import { lookupPhoneCarrier, lookupPhoneCarriersBatch } from '../services/pstn.service.js';
 import {
   getClientCampaignReportData,
+  getClientCampaignSourceFile,
   getClientCampaignWithProgress,
   launchCampaign,
   mapCampaignsWithProgress,
@@ -67,6 +68,22 @@ const batchPhoneInfoSchema = z.object({
 function parsePositiveInt(val: unknown, fallback: number): number {
   const n = Number(val);
   return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+function buildXlsxContentDisposition(filename: string, fallbackName: string): string {
+  const clean = filename
+    .replace(/[/\\]/g, '_')
+    .replace(/[\r\n\0"]/g, '')
+    .trim();
+  const withExt =
+    clean.length > 0
+      ? clean.toLowerCase().endsWith('.xlsx')
+        ? clean
+        : `${clean}.xlsx`
+      : fallbackName;
+  const asciiOnly = withExt.replace(/[^\x20-\x7E]/g, '_').replace(/['";\\]/g, '_');
+  const asciiFallback = /^[_.\s-]*\.xlsx$/i.test(asciiOnly) ? fallbackName : asciiOnly;
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(withExt)}`;
 }
 
 export function registerClientRoutes(
@@ -248,6 +265,27 @@ export function registerClientRoutes(
         throw badRequest('Некорректный идентификатор рассылки');
       }
       return getClientCampaignWithProgress(db, ctx.client.id, id);
+    });
+
+    clientScope.get('/api/client/campaigns/:id/source.xlsx', async (request, reply) => {
+      const ctx = request.clientAuth!;
+      const params = request.params as { id: string };
+      const id = Number(params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw badRequest('Некорректный идентификатор рассылки');
+      }
+
+      const { filename, data } = await getClientCampaignSourceFile(db, ctx.client.id, id);
+      reply
+        .header(
+          'Content-Type',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        .header(
+          'Content-Disposition',
+          buildXlsxContentDisposition(filename, `campaign-${id}-source.xlsx`),
+        )
+        .send(data);
     });
 
     clientScope.get('/api/client/campaigns/:id/report.xlsx', async (request, reply) => {

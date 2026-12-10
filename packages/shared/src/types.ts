@@ -159,6 +159,7 @@ export interface ClientCampaignDto {
   senderNumber: string;
   templateText: string;
   sourceFilename: string;
+  hasSourceFile?: boolean;
   status: CampaignStatus;
   totalRows: number;
   validRows: number;

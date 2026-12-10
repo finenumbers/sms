@@ -3463,4 +3463,159 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       expired: 1,
     });
   });
+
+  it('stores uploaded campaign source XLSX and serves it via /api/client/campaigns/:id/source.xlsx with tenant isolation', async () => {
+    const { tariff, client, email, password } = await seedTestClientFixture(100_000);
+    const clientAuth = await loginAsClient(email, password);
+
+    // Build a real XLSX workbook
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Клиенты');
+    ws.columns = [
+      { header: 'phone', key: 'phone' },
+      { header: 'name', key: 'name' },
+      { header: 'code', key: 'code' },
+    ];
+    ws.addRow({ phone: '79991112233', name: 'Анна', code: '1111' });
+    ws.addRow({ phone: '+7 (999) 123-45-67', name: 'Борис', code: '2222' });
+    const sourceBuf = Buffer.from(await wb.xlsx.writeBuffer());
+
+    // 1. Full HTTP upload + launch flow
+    const { boundary, payload } = buildMultipartForm('source-base.xlsx', sourceBuf);
+    const parseRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/parse-xlsx',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      payload,
+    });
+    expect(parseRes.statusCode).toBe(200);
+    const uploadId = parseRes.json().uploadId as string;
+
+    const launchRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/launch',
+      headers: {
+        cookie: clientAuth.cookie,
+        'x-csrf-token': clientAuth.csrfToken,
+      },
+      payload: {
+        uploadId,
+        name: 'Проверка исходника',
+        senderNumber: '79391125968',
+        phoneColumn: 'phone',
+        templateText: 'Привет, {{name}}! Код {{code}}',
+      },
+    });
+    expect(launchRes.statusCode).toBe(200);
+    const launchedCampaign = launchRes.json().campaign;
+    expect(launchedCampaign.hasSourceFile).toBe(true);
+
+    // 2. Download source XLSX right away (even before campaign completes)
+    const downloadRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${launchedCampaign.id}/source.xlsx`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(downloadRes.statusCode).toBe(200);
+    expect(downloadRes.headers['content-type']).toContain(
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    expect(downloadRes.headers['content-disposition']).toContain('source-base.xlsx');
+    expect(Buffer.compare(downloadRes.rawPayload, sourceBuf)).toBe(0);
+
+    // 3. Cyrillic filename produces valid RFC 5987 Content-Disposition header and exact bytes
+    const cyrillicParsed = await parseXlsxUpload(db, {
+      clientId: client.id,
+      filename: 'База клиентов.xlsx',
+      buffer: sourceBuf,
+    });
+    const cyrillicLaunch = await launchCampaign(db, {
+      clientId: client.id,
+      uploadId: cyrillicParsed.uploadId,
+      name: 'Кириллический исходник',
+      senderNumber: '79391125968',
+      phoneColumn: 'phone',
+      templateText: 'Код {{code}}',
+    });
+    expect(cyrillicLaunch.campaign.hasSourceFile).toBe(true);
+
+    const cyrillicDownloadRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${cyrillicLaunch.campaign.id}/source.xlsx`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(cyrillicDownloadRes.statusCode).toBe(200);
+    expect(cyrillicDownloadRes.headers['content-disposition']).toContain(
+      `filename*=UTF-8''${encodeURIComponent('База клиентов.xlsx')}`,
+    );
+    expect(Buffer.compare(cyrillicDownloadRes.rawPayload, sourceBuf)).toBe(0);
+
+    // 4. Legacy campaign without saved source file reports hasSourceFile: false and returns 404
+    const [legacyCamp] = await db
+      .insert(campaigns)
+      .values({
+        clientId: client.id,
+        senderNumber: '79391125968',
+        name: 'Старая рассылка',
+        templateText: 'Привет',
+        sourceFilename: 'legacy.xlsx',
+        status: 'completed',
+        totalRows: 1,
+        validRows: 1,
+        skippedRows: 0,
+        totalPduEstimated: 1,
+        estimatedCostKopeks: 350,
+      })
+      .returning();
+
+    const listRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/campaigns?page=1&limit=10',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(listRes.statusCode).toBe(200);
+    const items = listRes.json().items as Array<{ id: number; hasSourceFile?: boolean }>;
+    expect(items.find((i) => i.id === launchedCampaign.id)?.hasSourceFile).toBe(true);
+    expect(items.find((i) => i.id === cyrillicLaunch.campaign.id)?.hasSourceFile).toBe(true);
+    expect(items.find((i) => i.id === legacyCamp.id)?.hasSourceFile).toBe(false);
+
+    const legacyDownloadRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${legacyCamp.id}/source.xlsx`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(legacyDownloadRes.statusCode).toBe(404);
+
+    // 5. Another client cannot download the first client's source XLSX
+    const [otherClient] = await db
+      .insert(clients)
+      .values({
+        companyName: 'ООО «Бета Тест»',
+        contactName: 'Пётр Тестов',
+        tariffId: tariff.id,
+        balanceKopeks: 10_000,
+        heldKopeks: 0,
+        isActive: true,
+      })
+      .returning();
+    await db.insert(clientUsers).values({
+      clientId: otherClient.id,
+      email: 'beta@test.local',
+      passwordHash: await hashPassword('BetaPass123!'),
+      fullName: 'Пётр Тестов',
+      isActive: true,
+    });
+    const otherAuth = await loginAsClient('beta@test.local', 'BetaPass123!');
+
+    const crossTenantRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${launchedCampaign.id}/source.xlsx`,
+      headers: { cookie: otherAuth.cookie },
+    });
+    expect(crossTenantRes.statusCode).toBe(404);
+  });
 });

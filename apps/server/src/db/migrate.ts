@@ -257,6 +257,13 @@ CREATE TABLE IF NOT EXISTS pstn_range_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_pstn_range_cache_lookup
   ON pstn_range_cache (abc, range_start, range_end);
+
+CREATE TABLE IF NOT EXISTS campaign_source_files (
+  campaign_id INTEGER PRIMARY KEY REFERENCES campaigns(id) ON DELETE CASCADE,
+  filename VARCHAR(255) NOT NULL DEFAULT '',
+  file_data BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 `;
 
 export async function runMigrations(pool: Pool = getPool()): Promise<void> {

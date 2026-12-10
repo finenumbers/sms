@@ -4,6 +4,7 @@ import {
   bigint,
   boolean,
   check,
+  customType,
   index,
   integer,
   jsonb,
@@ -16,6 +17,12 @@ import {
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea';
+  },
+});
 
 export const admins = pgTable('admins', {
   id: serial('id').primaryKey(),
@@ -180,6 +187,15 @@ export const campaigns = pgTable(
   },
   (table) => [index('idx_campaigns_client_created').on(table.clientId, table.createdAt)],
 );
+
+export const campaignSourceFiles = pgTable('campaign_source_files', {
+  campaignId: integer('campaign_id')
+    .primaryKey()
+    .references(() => campaigns.id, { onDelete: 'cascade' }),
+  filename: varchar('filename', { length: 255 }).notNull().default(''),
+  fileData: bytea('file_data').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
 
 export const outgoingMessages = pgTable(
   'outgoing_messages',

@@ -12,7 +12,7 @@ import {
   type PhoneDirection,
 } from '@finenumbers/shared';
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
-import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refresh';
+import { createAutoRefresh } from '../lib/auto-refresh';
 import {
   escapeHtml,
   insertAtCursor,
@@ -50,8 +50,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const hasNoNumbers = numbers.length === 0;
 
   let parsedFile: ParsedXlsxResponse | null = null;
-  let activeCampaignId: number | null = null;
-  let activeCampaignPoller: AutoRefreshController | null = null;
   let latestCampaigns: ClientCampaignDto[] = [];
   let lastCampaignsSig = '';
   let campaignsReqSeq = 0;
@@ -324,20 +322,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         </div>
       </article>
 
-      <article class="card fn-form-stack" id="bulk-progress-card" hidden>
-        <div class="fn-card-header" style="margin-bottom:0">
-          <div>
-            <h2 class="fn-card-title" id="bulk-progress-title">Прогресс рассылки</h2>
-            <p class="fn-card-desc" id="bulk-progress-sub"></p>
-          </div>
-          <span id="bulk-progress-status"></span>
-        </div>
-        <div class="fn-progress-wrap">
-          <div class="fn-progress-fill" id="bulk-progress-fill" style="width:0%"></div>
-        </div>
-        <div class="fn-calc-strip" id="bulk-progress-stats"></div>
-      </article>
-
       <article class="card">
         <div class="fn-card-header">
           <div>
@@ -355,11 +339,11 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
                 <th>Статус</th>
                 <th>PDU / Оценка</th>
                 <th>Получатели</th>
-                <th>В очереди</th>
                 <th>Отправлено</th>
                 <th>Доставлено</th>
                 <th>Ошибка</th>
                 <th>Истёк срок</th>
+                <th>Источник</th>
                 <th class="fn-col-stretch">Отчёт</th>
               </tr>
             </thead>
@@ -412,13 +396,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const balanceError = container.querySelector<HTMLElement>('#bulk-balance-error')!;
   const launchBtn = container.querySelector<HTMLButtonElement>('#bulk-launch-btn')!;
   const resetBtn = container.querySelector<HTMLButtonElement>('#bulk-reset-btn')!;
-
-  const progressCard = container.querySelector<HTMLElement>('#bulk-progress-card')!;
-  const progressTitle = container.querySelector<HTMLElement>('#bulk-progress-title')!;
-  const progressSub = container.querySelector<HTMLElement>('#bulk-progress-sub')!;
-  const progressStatus = container.querySelector<HTMLElement>('#bulk-progress-status')!;
-  const progressFill = container.querySelector<HTMLElement>('#bulk-progress-fill')!;
-  const progressStats = container.querySelector<HTMLElement>('#bulk-progress-stats')!;
 
   const campaignsTbody = container.querySelector<HTMLElement>('#bulk-campaigns-tbody')!;
   const campaignsRefresh = container.querySelector<HTMLButtonElement>('#bulk-campaigns-refresh')!;
@@ -938,46 +915,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
   resetBtn.addEventListener('click', resetUploadEditor);
 
-  const renderProgress = (camp: ClientCampaignDto) => {
-    progressCard.hidden = false;
-    progressTitle.textContent = `Рассылка #${camp.id}: ${camp.name}`;
-    progressSub.textContent = `Файл: ${camp.sourceFilename} · Отправитель: ${formatPhoneDisplay(camp.senderNumber)}`;
-    progressStatus.innerHTML = renderStatusBadge(camp.status);
-
-    const delivered = camp.deliveredCount ?? 0;
-    const failed = camp.failedCount ?? 0;
-    const expired = camp.expiredCount ?? 0;
-    const sent = camp.sentCount ?? 0;
-    const queued = camp.queuedCount ?? 0;
-    const total = Math.max(camp.validRows, 1);
-    const terminal = delivered + failed + expired;
-    const pct = Math.min(100, Math.round(((terminal + sent * 0.5) / total) * 100));
-
-    progressFill.style.width = `${camp.status === 'completed' ? 100 : pct}%`;
-    progressStats.innerHTML = `
-      <span class="fn-calc-item">Всего: <strong>${camp.validRows}</strong></span>
-      <span class="fn-calc-item">В очереди: <strong>${queued}</strong></span>
-      <span class="fn-calc-item">Отправлено: <strong>${sent}</strong></span>
-      <span class="fn-calc-item" style="color:var(--fn-success)">Доставлено: <strong>${delivered}</strong></span>
-      <span class="fn-calc-item" style="color:var(--fn-danger)">Ошибка: <strong>${failed}</strong></span>
-      ${expired > 0 ? `<span class="fn-calc-item">Истёк срок: <strong>${expired}</strong></span>` : ''}
-      <span class="fn-calc-cost">Оценка: ${escapeHtml(formatKopeks(camp.estimatedCostKopeks))}</span>
-    `;
-  };
-
-  const pollActiveCampaign = async () => {
-    if (!activeCampaignId) return;
-    const camp = await apiRequest<ClientCampaignDto>(`/api/client/campaigns/${activeCampaignId}`);
-    renderProgress(camp);
-    void ctx.refreshBalance();
-    if (camp.status !== 'processing') {
-      activeCampaignPoller?.stop();
-      activeCampaignPoller = null;
-      activeCampaignId = null;
-      void loadCampaigns(true);
-    }
-  };
-
   const loadCampaigns = async (isBackground = false) => {
     const seq = ++campaignsReqSeq;
     try {
@@ -997,6 +934,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
           c.failedCount ?? 0,
           c.expiredCount ?? 0,
           c.completedAt,
+          Boolean(c.hasSourceFile),
         ]),
       );
 
@@ -1026,8 +964,12 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
             (total === 0 || completedCount >= total) &&
             c.status !== 'processing';
 
+          const sourceHtml = c.hasSourceFile
+            ? `<a href="/api/client/campaigns/${c.id}/source.xlsx" class="fn-report-link" download>Скачать</a>`
+            : `<span class="fn-field-hint" title="Исходный файл не сохранялся для ранее созданных рассылок">—</span>`;
+
           const reportHtml = isFinished
-            ? `<a href="/api/client/campaigns/${c.id}/report.xlsx" class="fn-report-link" download>Скачать XLSX</a>`
+            ? `<a href="/api/client/campaigns/${c.id}/report.xlsx" class="fn-report-link" download>Скачать</a>`
             : `<span class="fn-report-progress tabular">В процессе отправки, <strong>${completedCount}</strong> из <strong>${total}</strong></span>`;
 
           return `
@@ -1044,11 +986,11 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
                 <div style="font-weight:600">${escapeHtml(formatKopeks(c.estimatedCostKopeks))}</div>
               </td>
               <td class="tabular" style="font-weight:600">${total}</td>
-              <td class="tabular">${queued}</td>
               <td class="tabular">${sent}</td>
               <td class="tabular"${delivered > 0 ? ' style="color:var(--fn-success);font-weight:600"' : ''}>${delivered}</td>
               <td class="tabular"${failed > 0 ? ' style="color:var(--fn-danger);font-weight:600"' : ''}>${failed}</td>
               <td class="tabular">${expired}</td>
+              <td>${sourceHtml}</td>
               <td class="fn-col-stretch">${reportHtml}</td>
             </tr>
           `;
@@ -1073,7 +1015,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     idleIntervalMs: 15_000,
     watchVisibilityEl: container,
     isHot: () =>
-      activeCampaignId !== null ||
       latestCampaigns.some(
         (c) => c.status === 'processing' || (c.queuedCount ?? 0) + (c.sentCount ?? 0) > 0,
       ),
@@ -1108,23 +1049,11 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       });
 
       const camp = (res as { campaign?: ClientCampaignDto }).campaign ?? (res as unknown as ClientCampaignDto);
-      activeCampaignId = camp.id;
       resetUploadEditor();
-      renderProgress(camp);
       showToast(`Рассылка «${camp.name}» запущена (${camp.validRows} получателей)`, 'success');
 
       void ctx.refreshBalance();
       void loadCampaigns(false).then(() => campaignsPoller.reschedule());
-
-      activeCampaignPoller?.stop();
-      activeCampaignPoller = createAutoRefresh({
-        task: () => pollActiveCampaign(),
-        fastIntervalMs: 3_000,
-        idleIntervalMs: 3_000,
-        watchVisibilityEl: container,
-        isHot: () => true,
-      });
-      activeCampaignPoller.start(false);
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Не удалось запустить рассылку';
       showToast(msg, 'danger');
@@ -1147,7 +1076,6 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   void loadCampaigns(false).then(() => campaignsPoller.start(false));
 
   return () => {
-    activeCampaignPoller?.stop();
     campaignsPoller.stop();
     previewObserver.disconnect();
     previewTableWrap.removeEventListener('scroll', onPreviewScroll);

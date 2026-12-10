@@ -199,7 +199,7 @@ async function bootstrap(): Promise<void> {
         impText.textContent = `Режим администратора (${me.impersonation.adminFullName}) · Кабинет «${me.client.companyName}» · Доступ до ${formatDateTime(me.impersonation.expiresAt)}`;
       }
       if (logoutBtn) {
-        logoutBtn.textContent = 'Вернуться в админку';
+        logoutBtn.textContent = 'Админ-панель';
       }
     }
 

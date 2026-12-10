@@ -82,9 +82,13 @@ body[data-sidebar-layout].fn-shell {
 }
 
 aside[data-sidebar].fn-sidebar {
-  position: fixed;
-  inset: 0 auto 0 0;
-  width: var(--sidebar-width);
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+  height: 100vh;
+  height: 100dvh;
+  width: max-content;
+  flex-shrink: 0;
   background: var(--fn-sidebar-bg);
   color: #fafafa;
   display: flex;
@@ -95,11 +99,13 @@ aside[data-sidebar].fn-sidebar {
 }
 
 .fn-sidebar-header {
-  padding: 18px 16px 16px;
+  width: 0;
+  min-width: 100%;
+  min-height: 64px;
+  padding: 12px;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
+  align-items: center;
+  justify-content: center;
 }
 
 .fn-brand {
@@ -110,20 +116,45 @@ aside[data-sidebar].fn-sidebar {
   color: #fafafa;
 }
 
+.fn-sidebar-header .fn-brand {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 170fr) minmax(0, 423fr);
+  align-items: center;
+  justify-items: center;
+  gap: 8px;
+}
+
 .fn-logo-icon {
   width: 36px;
   height: 36px;
+  aspect-ratio: 1 / 1;
   object-fit: contain;
   display: block;
   flex-shrink: 0;
-  border-radius: 3px;
 }
 
 .fn-logo-wordmark {
   height: 34px;
   width: auto;
+  aspect-ratio: 423 / 158;
   object-fit: contain;
   display: block;
+  flex-shrink: 0;
+}
+
+.fn-sidebar-header .fn-logo-icon {
+  width: 100%;
+  height: auto;
+  min-width: 0;
+  aspect-ratio: 170 / 170;
+}
+
+.fn-sidebar-header .fn-logo-wordmark {
+  width: 100%;
+  height: auto;
+  min-width: 0;
+  aspect-ratio: 423 / 158;
 }
 
 .fn-admin-pill {
@@ -162,10 +193,11 @@ aside[data-sidebar].fn-sidebar {
   gap: 10px;
   padding: 9px 14px;
   border-radius: 8px;
-  color: #e4e4e7;
+  color: #ffffff;
   text-decoration: none;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 700;
+  white-space: nowrap;
   transition: background-color 0.14s ease, color 0.14s ease;
 }
 
@@ -177,7 +209,7 @@ aside[data-sidebar].fn-sidebar {
 .fn-sidebar-nav a[aria-current='page'] {
   background: var(--fn-yellow);
   color: var(--fn-ink);
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .fn-nav-divider {
@@ -198,15 +230,21 @@ aside[data-sidebar].fn-sidebar {
   gap: 10px;
 }
 
+.fn-sidebar-footer .fn-btn-block {
+  padding-inline: 10px;
+  white-space: nowrap;
+}
+
 .fn-sidebar-version {
   font-size: 11px;
   color: #a1a1aa;
   padding: 0 4px;
+  white-space: nowrap;
 }
 
 /* Workspace right of sidebar */
 .fn-workspace {
-  margin-left: var(--sidebar-width);
+  margin-left: 0;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -270,6 +308,31 @@ header[data-topnav].fn-topnav {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+}
+
+header[data-topnav].fn-topnav.fn-topnav--admin {
+  background: var(--fn-sidebar-bg);
+  border-bottom-color: #181516;
+  color: #fafafa;
+}
+
+header[data-topnav].fn-topnav.fn-topnav--admin .fn-company-name {
+  color: #fafafa;
+}
+
+header[data-topnav].fn-topnav.fn-topnav--admin .fn-user-name {
+  color: #a1a1aa;
+}
+
+header[data-topnav].fn-topnav.fn-topnav--admin .fn-mobile-toggle {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fafafa;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+header[data-topnav].fn-topnav.fn-topnav--admin .fn-mobile-toggle:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.35);
 }
 
 .fn-top-chrome header[data-topnav].fn-topnav {
@@ -1546,6 +1609,10 @@ details.fn-details summary {
 /* Responsive */
 @media (max-width: 900px) {
   aside[data-sidebar].fn-sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: max-content;
+    max-width: 85vw;
     transform: translateX(-100%);
     transition: transform 0.2s ease;
   }

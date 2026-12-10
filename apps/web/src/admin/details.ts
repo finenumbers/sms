@@ -12,6 +12,7 @@ import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refre
 import {
   escapeHtml,
   formatDateTime,
+  formatSignedKopeks,
   openDialog,
   renderBillingBadge,
   renderCarrierCell,
@@ -335,9 +336,9 @@ function renderTaskDetailHtml(detail: AdminSmsTaskDetailDto): string {
                       .map(
                         (tx) => `
                           <tr>
-                            <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(tx.createdAt))}</td>
+                            <td class="tabular">${renderDateTimeCell(tx.createdAt)}</td>
                             <td>${escapeHtml(txTypeLabel(tx.txType))}</td>
-                            <td class="tabular">${escapeHtml(formatKopeks(tx.amountKopeks))}</td>
+                            <td class="tabular" style="white-space:nowrap">${escapeHtml(formatSignedKopeks(tx.amountKopeks))}</td>
                             <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>
                             <td class="tabular">${escapeHtml(formatKopeks(tx.heldAfterKopeks))}</td>
                             <td>${escapeHtml(tx.comment || '—')}</td>

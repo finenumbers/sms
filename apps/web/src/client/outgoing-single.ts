@@ -131,9 +131,9 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
                 <th>Отправитель</th>
                 <th>Получатель</th>
                 <th>Оператор связи</th>
-                <th>Статус</th>
-                <th>PDU / Сумма</th>
                 <th>Текст</th>
+                <th>PDU / Финансы</th>
+                <th>Статус</th>
               </tr>
             </thead>
             <tbody id="single-recent-tbody">
@@ -430,14 +430,14 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.senderNumber))}</td>
               <td class="tabular fn-phone-primary">${renderPrimaryPhoneCell(msg.recipientNumber, 'outgoing')}</td>
               <td class="fn-col-carrier">${renderCarrierCell(msg.recipientOperator, msg.recipientGar, { direction: msg.direction })}</td>
-              <td>${renderStatusBadge(msg.status)}${errHint}</td>
-              <td class="tabular">
-                <div>${pdu} PDU</div>
-                <div>${billingHtml}</div>
-              </td>
               <td>
                 <div class="fn-text-preview fn-text-clickable" data-msg-id="${escapeHtml(msg.id)}" title="Нажмите для полного текста">${escapeHtml(msg.text)}</div>
               </td>
+              <td class="tabular fn-col-finance">
+                <div>${pdu} PDU</div>
+                <div>${billingHtml}</div>
+              </td>
+              <td>${renderStatusBadge(msg.status)}${errHint}</td>
             </tr>
           `;
         })

@@ -13,6 +13,7 @@ import {
   renderCarrierCell,
   renderDateTimeCell,
   renderPrimaryPhoneCell,
+  renderStatusBadge,
 } from '../lib/dom';
 import type { ClientAppContext } from './main';
 
@@ -66,11 +67,13 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
               <th>Отправитель</th>
               <th>Оператор связи</th>
               <th>Получатель</th>
-              <th>Текст сообщения</th>
+              <th>Текст</th>
+              <th>PDU / Финансы</th>
+              <th>Статус</th>
             </tr>
           </thead>
           <tbody id="incoming-tbody">
-            <tr><td colspan="5" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
+            <tr><td colspan="7" class="fn-loading-state">Загрузка входящих SMS…</td></tr>
           </tbody>
         </table>
       </div>
@@ -133,7 +136,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       const nextSignature = JSON.stringify({
         total: res.total,
         page: res.page,
-        items: res.items.map((m) => [m.id, m.receivedAt, m.senderOperator, m.senderGar]),
+        items: res.items.map((m) => [m.id, m.receivedAt, m.pdu, m.senderOperator, m.senderGar]),
       });
 
       if (nextSignature === lastSignature && lastSignature !== '') {
@@ -142,7 +145,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       lastSignature = nextSignature;
 
       if (res.items.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Входящих SMS за выбранный период нет</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Входящих SMS за выбранный период нет</td></tr>`;
         pagination.hidden = true;
         return;
       }
@@ -158,8 +161,13 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
               })}</td>
               <td class="tabular" style="white-space:nowrap">${escapeHtml(formatPhoneDisplay(msg.receiverNumber))}</td>
               <td>
-                <span class="fn-text-clickable" data-inc-id="${msg.id}" style="display:inline-block;white-space:pre-wrap;word-break:break-word">${escapeHtml(msg.text)}</span>
+                <div class="fn-text-preview fn-text-clickable" data-inc-id="${msg.id}" title="Показать полный текст">${escapeHtml(msg.text)}</div>
               </td>
+              <td class="tabular fn-col-finance">
+                <div>${msg.pdu} PDU</div>
+                <div class="fn-money-muted">0,00 ₽</div>
+              </td>
+              <td>${renderStatusBadge('received')}</td>
             </tr>
           `,
         )
@@ -200,7 +208,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
       nextBtn.disabled = res.page >= totalPages;
     } catch (err) {
       if (!isBackground && lastSignature === '') {
-        tbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить входящие SMS</td></tr>`;
       }
       console.error(err);
       if (isBackground) throw err;

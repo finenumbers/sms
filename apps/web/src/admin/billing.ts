@@ -8,7 +8,13 @@ import {
 } from '@finenumbers/shared';
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
-import { escapeHtml, formatDateTime, showToast, txTypeLabel } from '../lib/dom';
+import {
+  escapeHtml,
+  formatSignedKopeks,
+  renderDateTimeCell,
+  showToast,
+  txTypeLabel,
+} from '../lib/dom';
 import type { AdminAppContext } from './main';
 
 export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext): () => void {
@@ -92,7 +98,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
         <table class="fn-table">
           <thead>
             <tr>
-              <th>Дата и время</th>
+              <th>Время</th>
               <th>Клиент</th>
               <th>Операция</th>
               <th>Сумма</th>
@@ -211,13 +217,12 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
           const isPos = tx.txType === 'topup' || (tx.txType === 'adjustment' && tx.amountKopeks > 0);
           const isNeg = tx.txType === 'capture' || (tx.txType === 'adjustment' && tx.amountKopeks < 0);
           const cls = isPos ? 'fn-money-pos' : isNeg ? 'fn-money-neg' : 'fn-money-neutral';
-          const prefix = tx.amountKopeks > 0 && isPos ? '+' : '';
           return `
             <tr>
-              <td class="tabular" style="white-space:nowrap">${escapeHtml(formatDateTime(tx.createdAt))}</td>
+              <td class="tabular">${renderDateTimeCell(tx.createdAt)}</td>
               <td style="font-weight:500">${escapeHtml(tx.clientCompanyName)}</td>
               <td>${escapeHtml(txTypeLabel(tx.txType))}</td>
-              <td class="${cls}">${prefix}${escapeHtml(formatKopeks(tx.amountKopeks))}</td>
+              <td class="${cls}" style="white-space:nowrap">${escapeHtml(formatSignedKopeks(tx.amountKopeks))}</td>
               <td class="tabular">${escapeHtml(formatKopeks(tx.balanceAfterKopeks))}</td>
               <td class="tabular">${escapeHtml(formatKopeks(tx.heldAfterKopeks))}</td>
               <td>

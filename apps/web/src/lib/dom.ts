@@ -62,6 +62,11 @@ export function renderStatusBadge(status: string): string {
   return `<span class="fn-status" data-variant="${item.variant}">${escapeHtml(item.label)}</span>`;
 }
 
+export function formatSignedKopeks(kopeks: number): string {
+  const formatted = formatKopeks(kopeks);
+  return kopeks > 0 ? `+${formatted}` : formatted;
+}
+
 export function renderBillingBadge(
   billingStatus: string,
   heldKopeks: number,

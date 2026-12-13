@@ -23,6 +23,7 @@
     "test:web": "npm test -w apps/web",
     "test:server": "npm test -w apps/server",
     "typecheck": "npm run typecheck -w packages/shared && npm run typecheck -w apps/server && npm run typecheck -w apps/web",
+    "check:whitelabel": "node scripts/check-whitelabel.mjs",
     "db:migrate": "npm run db:migrate -w apps/server",
     "db:seed": "npm run db:seed -w apps/server"
   }

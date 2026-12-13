@@ -10,12 +10,14 @@ export async function registerPollSmsWorker(
   db: Database,
   registry: ProviderRegistry,
 ): Promise<void> {
-  await boss.createQueue(SMS_POLL_QUEUE, {
+  const queueOptions = {
     name: SMS_POLL_QUEUE,
-    policy: 'singleton',
+    policy: 'stately' as const,
     retryLimit: 1,
     expireInSeconds: 120,
-  });
+  };
+  await boss.createQueue(SMS_POLL_QUEUE, queueOptions);
+  await boss.updateQueue(SMS_POLL_QUEUE, queueOptions);
 
   await boss.work(SMS_POLL_QUEUE, { batchSize: 1, pollingIntervalSeconds: 2 }, async () => {
     await syncStatisticsFromProvider(db, registry);

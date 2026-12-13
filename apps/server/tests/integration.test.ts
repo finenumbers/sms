@@ -50,7 +50,9 @@ import { resetAllLoginRateLimits } from '../src/lib/rate-limit.js';
 import {
   adjustHold,
   captureHold,
+  finalizeStuckProcessingCampaigns,
   manualBalanceOperation,
+  markOutgoingSentAndAdjustHold,
   releaseHold,
 } from '../src/services/billing.service.js';
 import { deleteClientCompletely } from '../src/services/clients.service.js';
@@ -67,8 +69,11 @@ import {
   expireStaleHolds,
   launchCampaign,
   parseXlsxUpload,
+  processDlrEvent,
+  requeueOrphanedQueuedMessages,
   sendSingleSms,
   syncStatisticsFromProvider,
+  type ReconcileSentSmsPayload,
 } from '../src/services/sms.service.js';
 import { startWorkerRuntime } from '../src/workers/boss.js';
 
@@ -194,6 +199,9 @@ class FakeSmsProviderClient implements SmsProviderClient {
   public readonly statCalls: ProviderSmsStatQuery[] = [];
   public sendSmsImpl: ((input: ProviderSendSmsInput) => Promise<ProviderSendSmsResult>) | null =
     null;
+  public getSmsStatisticImpl:
+    | ((query: ProviderSmsStatQuery) => Promise<ProviderSmsStatResponse>)
+    | null = null;
 
   public async sendSms(input: ProviderSendSmsInput): Promise<ProviderSendSmsResult> {
     if (this.sendSmsImpl) {
@@ -217,6 +225,9 @@ class FakeSmsProviderClient implements SmsProviderClient {
 
   public async getSmsStatistic(query: ProviderSmsStatQuery): Promise<ProviderSmsStatResponse> {
     this.statCalls.push(query);
+    if (this.getSmsStatisticImpl) {
+      return this.getSmsStatisticImpl(query);
+    }
     let items = Array.from(this.records.values());
     if (typeof query.incoming === 'boolean') {
       items = items.filter((r) => r.incoming === query.incoming);
@@ -4465,4 +4476,511 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       await adminPool.query(`DROP SCHEMA IF EXISTS "${isolatedBossSchema}" CASCADE`);
     }
   }, 20_000);
+
+  it('29. Packet A hardening: releaseHold TOCTOU guards (C1), pre-claim provider error (H2), post-send persist fallback (C2), PDU undercharge protection + hold_adjust ledger balance (H1), post-commit enqueue failure isolation (H4), and deleteClientCompletely lock (H12)', async () => {
+    const { client } = await seedTestClientFixture(20000);
+
+    // 1. C1: releaseHold with requireExpired + sendingGraceSec refuses non-expired and recently-claimed 'sending' rows
+    const smsFresh = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79995000001',
+      text: 'Fresh sending guard test',
+      pstnProvider: fakePstn,
+    });
+    const relNotExpired = await releaseHold(db, {
+      clientId: client.id,
+      outgoingMessageId: smsFresh.message.id,
+      nextStatus: 'expired',
+      requireExpired: true,
+      sendingGraceSec: 180,
+      allowedStatuses: ['queued', 'sending', 'sent'],
+    });
+    expect(relNotExpired.applied).toBe(false);
+
+    // Mark expired in expires_at, but actively claimed as 'sending' right now -> must NOT expire
+    await db.execute(sql`
+      UPDATE outgoing_messages
+      SET status = 'sending', expires_at = NOW() - interval '10 seconds', updated_at = NOW()
+      WHERE id = ${smsFresh.message.id}
+    `);
+    const relRecentSending = await releaseHold(db, {
+      clientId: client.id,
+      outgoingMessageId: smsFresh.message.id,
+      nextStatus: 'expired',
+      requireExpired: true,
+      sendingGraceSec: 180,
+      allowedStatuses: ['queued', 'sending', 'sent'],
+    });
+    expect(relRecentSending.applied).toBe(false);
+
+    // Age updated_at past 3 minutes -> expireStaleHolds expires it cleanly
+    await db.execute(sql`
+      UPDATE outgoing_messages
+      SET updated_at = NOW() - interval '5 minutes'
+      WHERE id = ${smsFresh.message.id}
+    `);
+    const expRes = await expireStaleHolds(db);
+    expect(expRes.expiredCount).toBe(1);
+
+    // 2. H2: Failure resolving provider BEFORE claim must keep row 'queued' (never stuck in 'sending')
+    const smsPreClaim = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79995000002',
+      text: 'Pre-claim provider error test',
+      pstnProvider: fakePstn,
+    });
+    const brokenRegistry = {
+      getClient: () => {
+        throw new Error('simulated decrypt/config failure');
+      },
+    } as unknown as ProviderRegistry;
+    await expect(
+      dispatchOutgoingMessage(db, smsPreClaim.message.id, brokenRegistry),
+    ).rejects.toThrow('simulated decrypt/config failure');
+
+    const [afterBroken] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, smsPreClaim.message.id));
+    expect(afterBroken.status).toBe('queued');
+
+    // Retry with healthy registry succeeds cleanly
+    const recoveredDispatch = await dispatchOutgoingMessage(db, smsPreClaim.message.id, registry);
+    expect(recoveredDispatch.status).toBe('sent');
+    expect(recoveredDispatch.providerMessageId).toBeTruthy();
+
+    // 3. C2: Post-send DB persistence failure writes provider_message_id via fallback and enqueues reconcile-sent
+    const smsPersistFail = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79995000003',
+      text: 'Post-send persist failure test',
+      pstnProvider: fakePstn,
+    });
+    let sendCalls = 0;
+    fakeProvider.sendSmsImpl = async () => {
+      sendCalls += 1;
+      return { id: 'prov-c2-fallback-1', pdu: 2 };
+    };
+    const reconcileEnqueued: ReconcileSentSmsPayload[] = [];
+    try {
+      const res = await dispatchOutgoingMessage(db, smsPersistFail.message.id, registry, {
+        persistSentFn: async () => {
+          throw new Error('transient lock timeout');
+        },
+        enqueueReconcileSent: async (payload) => {
+          reconcileEnqueued.push(payload);
+        },
+      });
+      expect(res.status).toBe('sent');
+      expect(res.providerMessageId).toBe('prov-c2-fallback-1');
+    } finally {
+      fakeProvider.sendSmsImpl = null;
+    }
+    expect(sendCalls).toBe(1);
+    expect(reconcileEnqueued).toHaveLength(1);
+    expect(reconcileEnqueued[0].providerMessageId).toBe('prov-c2-fallback-1');
+    expect(reconcileEnqueued[0].actualPdu).toBe(2);
+
+    // Minimal lock-free fallback already saved provider_message_id
+    const [afterFallback] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, smsPersistFail.message.id));
+    expect(afterFallback.providerMessageId).toBe('prov-c2-fallback-1');
+    expect(afterFallback.providerSent).toBe(true);
+
+    // Reconciliation completes status='sent' and hold adjustment without re-calling provider.sendSms()
+    const reconRes = await markOutgoingSentAndAdjustHold(db, reconcileEnqueued[0]);
+    expect(reconRes.applied).toBe(true);
+    expect(reconRes.newHoldKopeks).toBe(700);
+    expect(sendCalls).toBe(1);
+
+    // 4. H1: Multi-PDU SMS confirmed at 4 PDU must NOT be undercharged when DLR/stat reports pdu=1;
+    // explicit captureHold with different actualPdu emits hold_adjust and keeps held_kopeks == charged_kopeks
+    const smsMultiPdu = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79995000004',
+      text: 'Привет мир '.repeat(20), // multi-part Cyrillic (4 PDU)
+      pstnProvider: fakePstn,
+    });
+    fakeProvider.sendSmsImpl = async () => ({ id: 'prov-h1-4pdu', pdu: 4 });
+    try {
+      await dispatchOutgoingMessage(db, smsMultiPdu.message.id, registry);
+    } finally {
+      fakeProvider.sendSmsImpl = null;
+    }
+
+    const dlrLowPdu = await processDlrEvent(db, {
+      providerMessageId: 'prov-h1-4pdu',
+      delivered: true,
+      sent: true,
+      pdu: 1, // lower per-segment or legacy pdu must NOT undercharge 4-PDU SMS
+      source: 'poll_statistic',
+    });
+    expect(dlrLowPdu.action).toBe('captured');
+
+    const [afterMultiCap] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, smsMultiPdu.message.id));
+    expect(Number(afterMultiCap.chargedKopeks)).toBe(1400);
+    expect(afterMultiCap.actualPdu).toBe(4);
+
+    // Explicit captureHold delta emits hold_adjust transaction so ledger balances
+    const smsDelta = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79995000005',
+      text: 'Delta ledger check',
+      pstnProvider: fakePstn,
+    });
+    const capDelta = await captureHold(db, {
+      clientId: client.id,
+      outgoingMessageId: smsDelta.message.id,
+      actualPdu: 2, // held 350, captured 700 -> delta +350
+    });
+    expect(capDelta.applied).toBe(true);
+    expect(capDelta.chargedKopeks).toBe(700);
+    const [deltaMsg] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, smsDelta.message.id));
+    expect(Number(deltaMsg.heldKopeks)).toBe(700);
+    expect(Number(deltaMsg.chargedKopeks)).toBe(700);
+    const deltaTxs = await db
+      .select()
+      .from(balanceTransactions)
+      .where(eq(balanceTransactions.outgoingMessageId, smsDelta.message.id));
+    expect(deltaTxs.map((t) => t.txType).sort()).toEqual(['capture', 'hold', 'hold_adjust']);
+
+    // 5. H4: Post-commit enqueueSend failure must NOT throw HTTP 500 or double-charge
+    const smsEnqueueFail = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79995000006',
+      text: 'Enqueue failure isolation',
+      pstnProvider: fakePstn,
+      enqueueSend: async () => {
+        throw new Error('pg-boss insert timeout');
+      },
+    });
+    expect(smsEnqueueFail.message.status).toBe('queued');
+
+    // 6. H12: deleteClientCompletely blocks with 409 when a message is 'sending'
+    await db
+      .update(outgoingMessages)
+      .set({ status: 'sending' })
+      .where(eq(outgoingMessages.id, smsEnqueueFail.message.id));
+    await expect(deleteClientCompletely(db, client.id)).rejects.toMatchObject({ statusCode: 409 });
+
+    // Once back to 'queued', deleteClientCompletely locks queued rows FOR UPDATE and succeeds cleanly
+    await db
+      .update(outgoingMessages)
+      .set({ status: 'queued' })
+      .where(eq(outgoingMessages.id, smsEnqueueFail.message.id));
+    const delRes = await deleteClientCompletely(db, client.id);
+    expect(delRes.deletedClientId).toBe(client.id);
+  });
+
+  it('30. Packet A hardening: adaptive poll window splitting (>MAX_ITEMS) advances lastStatsSyncAt without wedging (C3), finalizeStuckProcessingCampaigns, and concurrent DLR webhook vs expireStaleHolds', async () => {
+    const { client } = await seedTestClientFixture(50000);
+
+    // Create 15 sent outgoing messages spread across a 10-minute window
+    const baseMs = Date.now() - 8 * 60 * 1000;
+    const allStatItems: Array<{ tsMs: number; item: ProviderSmsStatItem }> = [];
+
+    for (let i = 0; i < 15; i += 1) {
+      const sent = await sendSingleSms(db, {
+        clientId: client.id,
+        senderNumber: '79391125968',
+        recipientNumber: `799960000${String(i).padStart(2, '0')}`,
+        text: `Adaptive poll msg #${i}`,
+        pstnProvider: fakePstn,
+      });
+      const provId = `prov-c3-${i}`;
+      await db
+        .update(outgoingMessages)
+        .set({ status: 'sent', providerMessageId: provId, providerSent: true })
+        .where(eq(outgoingMessages.id, sent.message.id));
+      const tsMs = baseMs + i * 30_000;
+      const dateStr = new Date(tsMs).toISOString().replace('T', ' ').slice(0, 19);
+      allStatItems.push({
+        tsMs,
+        item: {
+          smsId: provId,
+          date: dateStr,
+          senderNumber: '79391125968',
+          receiverNumber: `799960000${String(i).padStart(2, '0')}`,
+          message: `Adaptive poll msg #${i}`,
+          incoming: false,
+          pdu: undefined, // verify missing pdu doesn't break capture
+          sent: true,
+          delivered: true,
+        },
+      });
+    }
+
+    // Plus 3 incoming SMS across the same window
+    for (let j = 0; j < 3; j += 1) {
+      const tsMs = baseMs + 15_000 + j * 120_000;
+      const dateStr = new Date(tsMs).toISOString().replace('T', ' ').slice(0, 19);
+      allStatItems.push({
+        tsMs,
+        item: {
+          smsId: `in-c3-${j}`,
+          date: dateStr,
+          senderNumber: `7999700000${j}`,
+          receiverNumber: '79391125968',
+          message: `Inbound C3 #${j}`,
+          incoming: true,
+          pdu: 1,
+          sent: true,
+          delivered: true,
+        },
+      });
+    }
+
+    // Set lastStatsSyncAt to 2 minutes before baseMs
+    const prevSync = new Date(baseMs - 2 * 60 * 1000);
+    await db
+      .update(systemSettings)
+      .set({ lastStatsSyncAt: prevSync })
+      .where(eq(systemSettings.id, 1));
+
+    // Simulate Runexis [from, to] range filtering; with maxPagesPerWindow=2 & pageLimit=3 (cap=6),
+    // 18 items in one window MUST trigger binary splitting into sub-windows!
+    fakeProvider.getSmsStatisticImpl = async (query) => {
+      const fromMs = Date.parse(query.from.replace(' ', 'T') + 'Z');
+      const toMs = Date.parse(query.to.replace(' ', 'T') + 'Z');
+      const matched = allStatItems
+        .filter((x) => x.tsMs >= fromMs && x.tsMs <= toMs)
+        .map((x) => x.item);
+      const page = query.page ?? 1;
+      const limit = query.limit ?? 50;
+      const start = (page - 1) * limit;
+      return {
+        data: matched.slice(start, start + limit),
+        meta: { total: matched.length, page, limit },
+      };
+    };
+
+    try {
+      const syncRes = await syncStatisticsFromProvider(db, registry, {
+        maxPagesPerWindow: 2,
+        pageLimit: 3,
+      });
+      expect(syncRes.truncated).toBe(false);
+      expect(syncRes.captured).toBe(15);
+      expect(syncRes.inboundStored).toBe(3);
+    } finally {
+      fakeProvider.getSmsStatisticImpl = null;
+    }
+
+    // lastStatsSyncAt must have advanced past prevSync
+    const [settingsAfter] = await db.select().from(systemSettings).where(eq(systemSettings.id, 1));
+    expect(settingsAfter.lastStatsSyncAt).not.toBeNull();
+    expect(settingsAfter.lastStatsSyncAt!.getTime()).toBeGreaterThan(prevSync.getTime());
+
+    // finalizeStuckProcessingCampaigns finalizes a stuck 'processing' campaign whose messages are all terminal
+    const [stuckCamp] = await db
+      .insert(campaigns)
+      .values({
+        clientId: client.id,
+        senderNumber: '79391125968',
+        name: 'Stuck processing test',
+        templateText: 'hi',
+        sourceFilename: 'stuck.xlsx',
+        status: 'processing',
+        totalRows: 1,
+        validRows: 1,
+        skippedRows: 0,
+        totalPduEstimated: 1,
+        estimatedCostKopeks: 350,
+      })
+      .returning();
+    await db.insert(outgoingMessages).values({
+      clientId: client.id,
+      campaignId: stuckCamp.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79996111111',
+      text: 'hi',
+      direction: 'ru',
+      estimatedPdu: 1,
+      actualPdu: 1,
+      pricePerPduKopeks: 350,
+      heldKopeks: 350,
+      chargedKopeks: 350,
+      status: 'delivered',
+      billingStatus: 'captured',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const finalizedCount = await finalizeStuckProcessingCampaigns(db);
+    expect(finalizedCount).toBe(1);
+    const [campAfter] = await db.select().from(campaigns).where(eq(campaigns.id, stuckCamp.id));
+    expect(campAfter.status).toBe('completed');
+
+    // Concurrent DLR webhook vs expireStaleHolds settles exactly once with 0 held drift
+    const raceSms = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79996222222',
+      text: 'Webhook vs TTL race',
+      pstnProvider: fakePstn,
+    });
+    await db.execute(sql`
+      UPDATE outgoing_messages
+      SET status = 'sent', provider_message_id = 'prov-dlr-ttl-race', expires_at = NOW() - interval '10 seconds'
+      WHERE id = ${raceSms.message.id}
+    `);
+
+    const [webhookRes, ttlRes] = await Promise.all([
+      instance!.app.inject({
+        method: 'POST',
+        url: `/api/hooks/delivery/${encodeURIComponent(settingsAfter.webhookSecret)}`,
+        payload: {
+          sms_id: 'prov-dlr-ttl-race',
+          message_status: '2',
+        },
+      }),
+      expireStaleHolds(db),
+    ]);
+    expect(webhookRes.statusCode).toBe(200);
+
+    const [raceMsgAfter] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, raceSms.message.id));
+    expect(['delivered', 'expired']).toContain(raceMsgAfter.status);
+    expect(raceMsgAfter.billingStatus).toBe(
+      raceMsgAfter.status === 'delivered' ? 'captured' : 'released',
+    );
+    if (raceMsgAfter.status === 'delivered') {
+      expect(ttlRes.expiredCount).toBe(0);
+    } else {
+      expect(ttlRes.expiredCount).toBe(1);
+    }
+
+    const [clientAfterRace] = await db.select().from(clients).where(eq(clients.id, client.id));
+    expect(Number(clientAfterRace.heldKopeks)).toBe(0);
+  });
+
+  it('31. Packet A hardening: pg-boss stately policy (H3), real orphan requeue with isolated bossSchema (H21), and sms.reconcile-sent worker (C2)', async () => {
+    const { client } = await seedTestClientFixture(10000);
+    const isolatedBossSchema = `${testSchema}_boss_a`;
+
+    const realWorkers = await startWorkerRuntime({
+      db,
+      pool,
+      registry,
+      pstnProvider: fakePstn,
+      enableWorkers: true,
+      databaseUrl: DATABASE_URL,
+      bossSchema: isolatedBossSchema,
+    });
+
+    try {
+      // 1. Verify all 5 queues have policy='stately'
+      const queuesRes = await adminPool.query<{ name: string; policy: string }>(
+        `SELECT name, policy FROM "${isolatedBossSchema}".queue ORDER BY name`,
+      );
+      const policyByName = new Map(queuesRes.rows.map((r) => [r.name, r.policy]));
+      expect(policyByName.get('sms.send')).toBe('stately');
+      expect(policyByName.get('sms.reconcile-sent')).toBe('stately');
+      expect(policyByName.get('sms.poll')).toBe('stately');
+      expect(policyByName.get('billing.ttl-expire')).toBe('stately');
+      expect(policyByName.get('numbers.sync')).toBe('stately');
+
+      // 2. Verify stately policy deduplicates repeated 'created' ticks for sms.poll
+      await realWorkers.boss!.send('sms.poll', {}, { singletonKey: 'dedupe-test-tick' });
+      await realWorkers.boss!.send('sms.poll', {}, { singletonKey: 'dedupe-test-tick' });
+      await realWorkers.boss!.send('sms.poll', {}, { singletonKey: 'dedupe-test-tick' });
+      const createdTicks = await adminPool.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM "${isolatedBossSchema}".job WHERE name = 'sms.poll' AND singleton_key = 'dedupe-test-tick' AND state = 'created'`,
+      );
+      expect(Number(createdTicks.rows[0]?.cnt ?? 0)).toBeLessThanOrEqual(1);
+
+      // 3. Real orphan requeue: insert queued SMS aged 2 minutes WITHOUT enqueuing it
+      const orphan = await sendSingleSms(db, {
+        clientId: client.id,
+        senderNumber: '79391125968',
+        recipientNumber: '79998000001',
+        text: 'Real orphan requeue test',
+        pstnProvider: fakePstn,
+      });
+      await db.execute(sql`
+        UPDATE outgoing_messages
+        SET created_at = NOW() - interval '2 minutes'
+        WHERE id = ${orphan.message.id}
+      `);
+
+      const requeueRes = await requeueOrphanedQueuedMessages(db, realWorkers.enqueueSendBatch, {
+        minAgeSec: 30,
+        bossSchema: isolatedBossSchema,
+      });
+      expect(requeueRes.requeuedCount).toBe(1);
+
+      // Wait for real sms.send worker to dispatch the requeued orphan
+      let orphanDispatched: (typeof outgoingMessages.$inferSelect) | undefined;
+      const orphanDeadline = Date.now() + 8_000;
+      while (Date.now() < orphanDeadline) {
+        const [row] = await db
+          .select()
+          .from(outgoingMessages)
+          .where(eq(outgoingMessages.id, orphan.message.id));
+        if (row && row.status === 'sent' && row.providerMessageId) {
+          orphanDispatched = row;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      expect(orphanDispatched).toBeDefined();
+      expect(orphanDispatched!.status).toBe('sent');
+
+      // 4. Real sms.reconcile-sent worker completes a 'sending' message without calling provider.sendSms()
+      const reconSms = await sendSingleSms(db, {
+        clientId: client.id,
+        senderNumber: '79391125968',
+        recipientNumber: '79998000002',
+        text: 'Reconcile sent worker test',
+        pstnProvider: fakePstn,
+      });
+      await db
+        .update(outgoingMessages)
+        .set({ status: 'sending' })
+        .where(eq(outgoingMessages.id, reconSms.message.id));
+
+      await realWorkers.enqueueReconcileSent({
+        clientId: client.id,
+        outgoingMessageId: reconSms.message.id,
+        providerMessageId: 'prov-reconcile-worker-1',
+        actualPdu: 2,
+        newHoldKopeks: 700,
+      });
+
+      let reconciledRow: (typeof outgoingMessages.$inferSelect) | undefined;
+      const reconDeadline = Date.now() + 8_000;
+      while (Date.now() < reconDeadline) {
+        const [row] = await db
+          .select()
+          .from(outgoingMessages)
+          .where(eq(outgoingMessages.id, reconSms.message.id));
+        if (row && row.status === 'sent' && row.providerMessageId === 'prov-reconcile-worker-1') {
+          reconciledRow = row;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      expect(reconciledRow).toBeDefined();
+      expect(reconciledRow!.status).toBe('sent');
+      expect(reconciledRow!.actualPdu).toBe(2);
+      expect(Number(reconciledRow!.heldKopeks)).toBe(700);
+    } finally {
+      await realWorkers.stop();
+      await adminPool.query(`DROP SCHEMA IF EXISTS "${isolatedBossSchema}" CASCADE`);
+    }
+  }, 25_000);
 });

@@ -9,14 +9,21 @@ import { getRawSettings } from '../services/settings.service.js';
 import {
   dispatchOutgoingMessage,
   requeueOrphanedQueuedMessages,
+  type ReconcileSentSmsPayload,
 } from '../services/sms.service.js';
 import { registerPollSmsWorker, SMS_POLL_QUEUE } from './poll-sms.worker.js';
-import { registerSendSmsWorker, SMS_SEND_QUEUE } from './send-sms.worker.js';
+import {
+  registerReconcileSentWorker,
+  registerSendSmsWorker,
+  SMS_RECONCILE_SENT_QUEUE,
+  SMS_SEND_QUEUE,
+} from './send-sms.worker.js';
 import { NUMBERS_SYNC_QUEUE, registerSyncNumbersWorker } from './sync-numbers.worker.js';
 import { registerTtlExpireWorker, TTL_EXPIRE_QUEUE } from './ttl-expire.worker.js';
 
 export const ALL_QUEUES = [
   SMS_SEND_QUEUE,
+  SMS_RECONCILE_SENT_QUEUE,
   SMS_POLL_QUEUE,
   TTL_EXPIRE_QUEUE,
   NUMBERS_SYNC_QUEUE,
@@ -26,6 +33,7 @@ export interface WorkerRuntime {
   boss: PgBoss | null;
   enqueueSend: (messageId: string) => Promise<void>;
   enqueueSendBatch: (messageIds: string[]) => Promise<void>;
+  enqueueReconcileSent: (payload: ReconcileSentSmsPayload) => Promise<void>;
   getQueueHealth: () => Promise<QueueHealthDto>;
   stop: () => Promise<void>;
 }
@@ -52,6 +60,9 @@ export async function startWorkerRuntime(options: {
         for (const id of messageIds) {
           await dispatchOutgoingMessage(db, id, registry, { pstnProvider });
         }
+      },
+      enqueueReconcileSent: async () => {
+        // No-op when workers are disabled
       },
       getQueueHealth: async () => ({
         queues: ALL_QUEUES.map((name) => ({
@@ -80,8 +91,15 @@ export async function startWorkerRuntime(options: {
     logger?.error(err, 'pg-boss error');
   });
 
+  const enqueueReconcileSent = async (payload: ReconcileSentSmsPayload) => {
+    await boss.send(SMS_RECONCILE_SENT_QUEUE, payload, {
+      singletonKey: payload.outgoingMessageId,
+    });
+  };
+
   await boss.start();
-  await registerSendSmsWorker(boss, db, registry, pstnProvider);
+  await registerReconcileSentWorker(boss, db);
+  await registerSendSmsWorker(boss, db, registry, pstnProvider, enqueueReconcileSent);
   await registerPollSmsWorker(boss, db, registry);
   await registerTtlExpireWorker(boss, db);
   await registerSyncNumbersWorker(boss, db, registry, pstnProvider);
@@ -92,12 +110,16 @@ export async function startWorkerRuntime(options: {
 
   const enqueueSendBatch = async (messageIds: string[]) => {
     if (messageIds.length === 0) return;
-    const jobs = messageIds.map((messageId) => ({
-      name: SMS_SEND_QUEUE,
-      data: { messageId },
-      singletonKey: messageId,
-    }));
-    await boss.insert(jobs);
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < messageIds.length; i += CHUNK_SIZE) {
+      const slice = messageIds.slice(i, i + CHUNK_SIZE);
+      const jobs = slice.map((messageId) => ({
+        name: SMS_SEND_QUEUE,
+        data: { messageId },
+        singletonKey: messageId,
+      }));
+      await boss.insert(jobs);
+    }
   };
 
   let stopped = false;
@@ -160,7 +182,9 @@ export async function startWorkerRuntime(options: {
   const scheduleOrphanSweepLoop = async () => {
     if (stopped) return;
     try {
-      const { requeuedCount } = await requeueOrphanedQueuedMessages(db, enqueueSendBatch);
+      const { requeuedCount } = await requeueOrphanedQueuedMessages(db, enqueueSendBatch, {
+        bossSchema,
+      });
       if (requeuedCount > 0) {
         logger?.info(`Re-enqueued ${requeuedCount} orphaned queued SMS messages`);
       }
@@ -191,6 +215,7 @@ export async function startWorkerRuntime(options: {
     boss,
     enqueueSend,
     enqueueSendBatch,
+    enqueueReconcileSent,
     getQueueHealth: async (): Promise<QueueHealthDto> => {
       try {
         const schemaIdent =

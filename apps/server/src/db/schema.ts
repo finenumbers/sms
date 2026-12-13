@@ -188,6 +188,9 @@ export const campaigns = pgTable(
   (table) => [
     index('idx_campaigns_client_created').on(table.clientId, table.createdAt),
     index('idx_campaigns_client_created_id').on(table.clientId, table.createdAt, table.id),
+    index('idx_campaigns_processing')
+      .on(table.id)
+      .where(sql`${table.status} = 'processing'`),
   ],
 );
 
@@ -242,8 +245,11 @@ export const outgoingMessages = pgTable(
     index('idx_outgoing_client_created').on(table.clientId, table.createdAt),
     index('idx_outgoing_client_created_id').on(table.clientId, table.createdAt, table.id),
     index('idx_outgoing_created_id').on(table.createdAt, table.id),
-    index('idx_outgoing_campaign_id').on(table.campaignId),
+    index('idx_outgoing_campaign_status').on(table.campaignId, table.status),
     index('idx_outgoing_status_expires').on(table.status, table.billingStatus, table.expiresAt),
+    index('idx_outgoing_held_provider_id')
+      .on(table.providerMessageId, table.createdAt)
+      .where(sql`${table.billingStatus} = 'held' AND ${table.providerMessageId} IS NOT NULL`),
   ],
 );
 

@@ -450,18 +450,21 @@ export class LiveRunexisClient implements SmsProviderClient {
       }>
     >('GET', '/api/v1/sms/statistic', { query: params });
 
-    const items: ProviderSmsStatItem[] = (Array.isArray(res.data) ? res.data : []).map((row) => ({
-      smsId: String(row.sms_id),
-      date: String(row.date),
-      senderNumber: String(row.sender_number),
-      receiverNumber: String(row.receiver_number),
-      message: String(row.message ?? ''),
-      incoming: Boolean(row.incoming),
-      pdu: Math.max(1, Number(row.pdu) || 1),
-      sent: Boolean(row.sent),
-      delivered: Boolean(row.delivered),
-      rawItem: row,
-    }));
+    const items: ProviderSmsStatItem[] = (Array.isArray(res.data) ? res.data : []).map((row) => {
+      const parsedPdu = Number(row.pdu);
+      return {
+        smsId: String(row.sms_id),
+        date: String(row.date),
+        senderNumber: String(row.sender_number),
+        receiverNumber: String(row.receiver_number),
+        message: String(row.message ?? ''),
+        incoming: Boolean(row.incoming),
+        pdu: Number.isInteger(parsedPdu) && parsedPdu >= 1 ? parsedPdu : undefined,
+        sent: Boolean(row.sent),
+        delivered: Boolean(row.delivered),
+        rawItem: row,
+      };
+    });
 
     return {
       data: items,

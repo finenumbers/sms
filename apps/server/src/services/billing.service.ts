@@ -522,6 +522,7 @@ export async function captureHold(
 
     const nextBalance = client.balanceKopeks - charge;
     const nextHeld = client.heldKopeks - heldAmount;
+    const holdDelta = charge - heldAmount;
 
     await tx
       .update(clients)
@@ -542,6 +543,7 @@ export async function captureHold(
       .set({
         billingStatus: 'captured',
         status: 'delivered',
+        heldKopeks: charge,
         chargedKopeks: charge,
         actualPdu: validParamPdu ?? msg.actual_pdu ?? undefined,
         providerSent: true,
@@ -550,6 +552,22 @@ export async function captureHold(
         updatedAt: new Date(),
       })
       .where(eq(outgoingMessages.id, msg.id));
+
+    if (holdDelta !== 0) {
+      const adjustedHeld = client.heldKopeks + holdDelta;
+      await tx.insert(balanceTransactions).values({
+        clientId: msgClientId,
+        outgoingMessageId: msg.id,
+        txType: 'hold_adjust',
+        amountKopeks: -holdDelta,
+        balanceAfterKopeks: client.balanceKopeks,
+        heldAfterKopeks: adjustedHeld,
+        comment:
+          holdDelta > 0
+            ? 'Корректировка резерва при подтверждении доставки (увеличение)'
+            : 'Корректировка резерва при подтверждении доставки (уменьшение)',
+      });
+    }
 
     await tx.insert(balanceTransactions).values({
       clientId: msgClientId,
@@ -582,8 +600,14 @@ export async function releaseHold(
     providerSent?: boolean;
     providerDelivered?: boolean;
     skipCampaignRefresh?: boolean;
+    requireExpired?: boolean;
+    sendingGraceSec?: number;
+    allowedStatuses?: ReadonlyArray<'queued' | 'sending' | 'sent'>;
   },
 ): Promise<{ applied: boolean; releasedKopeks: number; campaignId: number | null }> {
+  const sendingGraceSec =
+    params.sendingGraceSec !== undefined ? Math.max(0, Math.floor(params.sendingGraceSec)) : 0;
+
   const result = await db.transaction(async (tx) => {
     // Non-locking pre-check to resolve client_id, then lock clients BEFORE outgoing_messages
     const preRes = await tx.execute(sql`
@@ -621,7 +645,15 @@ export async function releaseHold(
     }
 
     const msgRes = await tx.execute(sql`
-      SELECT id, client_id, campaign_id, held_kopeks, billing_status
+      SELECT
+        id,
+        client_id,
+        campaign_id,
+        status,
+        held_kopeks,
+        billing_status,
+        (expires_at <= NOW()) AS is_expired,
+        (updated_at <= NOW() - (${sendingGraceSec}::integer * interval '1 second')) AS past_sending_grace
       FROM outgoing_messages
       WHERE id = ${params.outgoingMessageId}
       FOR UPDATE
@@ -632,8 +664,11 @@ export async function releaseHold(
           id: string;
           client_id: number | string;
           campaign_id: number | string | null;
+          status: string;
           held_kopeks: string | number;
           billing_status: string;
+          is_expired: boolean;
+          past_sending_grace: boolean;
         }
       | undefined;
 
@@ -649,6 +684,25 @@ export async function releaseHold(
     }
 
     if (msg.billing_status !== 'held') {
+      return { applied: false, releasedKopeks: 0, campaignId };
+    }
+
+    if (
+      params.allowedStatuses &&
+      !params.allowedStatuses.includes(msg.status as 'queued' | 'sending' | 'sent')
+    ) {
+      return { applied: false, releasedKopeks: 0, campaignId };
+    }
+
+    if (params.requireExpired && !msg.is_expired) {
+      return { applied: false, releasedKopeks: 0, campaignId };
+    }
+
+    if (
+      params.sendingGraceSec !== undefined &&
+      msg.status === 'sending' &&
+      !msg.past_sending_grace
+    ) {
       return { applied: false, releasedKopeks: 0, campaignId };
     }
 

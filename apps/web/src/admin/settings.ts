@@ -22,6 +22,7 @@ import type { AdminAppContext } from './main';
 
 const QUEUE_DESCRIPTIONS: Record<string, string> = {
   'sms.send': 'отправка исходящих SMS',
+  'sms.reconcile-sent': 'повторная фиксация отправленных SMS',
   'sms.poll': 'опрос статусов и входящих SMS',
   'billing.ttl-expire': 'возврат просроченных холдов и очистка',
   'numbers.sync': 'синхронизация номеров Runexis',

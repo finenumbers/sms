@@ -137,17 +137,19 @@ export async function deleteClientCompletely(
       throw notFound('Клиент не найден');
     }
 
-    // Refuse deletion while any outgoing SMS for this client is actively in-flight ('sending')
-    const sendingCheckRes = await tx.execute(sql`
-      SELECT COUNT(*)::int AS cnt
+    // Lock all queued/sending outgoing SMS rows FOR UPDATE (following canonical clients -> outgoing_messages lock order)
+    // so concurrent send workers cannot claim & dispatch a queued message while the client is being deleted.
+    const activeMsgsRes = await tx.execute(sql`
+      SELECT status
       FROM outgoing_messages
       WHERE client_id = ${clientId}
-        AND status = 'sending'
+        AND status IN ('queued', 'sending')
+      FOR UPDATE
     `);
-    const sendingCount = Number(
-      (sendingCheckRes.rows[0] as { cnt?: number | string } | undefined)?.cnt ?? 0,
+    const hasSending = (activeMsgsRes.rows as Array<{ status?: string }>).some(
+      (row) => row.status === 'sending',
     );
-    if (sendingCount > 0) {
+    if (hasSending) {
       throw conflict(
         'Нельзя удалить клиента пока есть SMS в процессе отправки. Подождите несколько секунд и повторите.',
       );
@@ -253,10 +255,17 @@ export async function deleteClientCompletely(
     if (bossCheck?.job_tbl) {
       const delJobs = await tx.execute(sql`
         DELETE FROM pgboss.job
-        WHERE name = 'sms.send'
-          AND data->>'messageId' IN (
+        WHERE (
+          name = 'sms.send'
+          AND COALESCE(singleton_key, data->>'messageId') IN (
             SELECT id::text FROM outgoing_messages WHERE client_id = ${clientId}
           )
+        ) OR (
+          name = 'sms.reconcile-sent'
+          AND COALESCE(singleton_key, data->>'outgoingMessageId') IN (
+            SELECT id::text FROM outgoing_messages WHERE client_id = ${clientId}
+          )
+        )
       `);
       queueJobs += delJobs.rowCount ?? 0;
     }
@@ -264,10 +273,17 @@ export async function deleteClientCompletely(
     if (bossCheck?.archive_tbl) {
       const delArchive = await tx.execute(sql`
         DELETE FROM pgboss.archive
-        WHERE name = 'sms.send'
-          AND data->>'messageId' IN (
+        WHERE (
+          name = 'sms.send'
+          AND COALESCE(singleton_key, data->>'messageId') IN (
             SELECT id::text FROM outgoing_messages WHERE client_id = ${clientId}
           )
+        ) OR (
+          name = 'sms.reconcile-sent'
+          AND COALESCE(singleton_key, data->>'outgoingMessageId') IN (
+            SELECT id::text FROM outgoing_messages WHERE client_id = ${clientId}
+          )
+        )
       `);
       queueJobs += delArchive.rowCount ?? 0;
     }

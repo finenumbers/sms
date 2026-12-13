@@ -365,9 +365,10 @@ export async function regenerateWebhookSecret(db: Database): Promise<AdminSystem
 export async function touchSyncTimestamp(
   db: Database,
   field: 'lastNumbersSyncAt' | 'lastStatsSyncAt' | 'lastTtlCheckAt',
+  at: Date = new Date(),
 ): Promise<void> {
   await db
     .update(systemSettings)
-    .set({ [field]: new Date() })
+    .set({ [field]: at })
     .where(eq(systemSettings.id, 1));
 }

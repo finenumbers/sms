@@ -58,7 +58,7 @@ export interface ProviderSmsStatItem {
   receiverNumber: string;
   message: string;
   incoming: boolean;
-  pdu: number;
+  pdu?: number;
   sent: boolean;
   delivered: boolean;
   rawItem?: Record<string, unknown>;

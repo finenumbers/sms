@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
 );
 CREATE INDEX IF NOT EXISTS idx_campaigns_client_created ON campaigns(client_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_campaigns_client_created_id ON campaigns(client_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_campaigns_processing ON campaigns(id) WHERE status = 'processing';
 
 CREATE TABLE IF NOT EXISTS outgoing_messages (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -138,8 +139,11 @@ CREATE TABLE IF NOT EXISTS outgoing_messages (
 CREATE INDEX IF NOT EXISTS idx_outgoing_client_created ON outgoing_messages(client_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_outgoing_client_created_id ON outgoing_messages(client_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_outgoing_created_id ON outgoing_messages(created_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_outgoing_campaign_id ON outgoing_messages(campaign_id);
+CREATE INDEX IF NOT EXISTS idx_outgoing_campaign_status ON outgoing_messages(campaign_id, status);
 CREATE INDEX IF NOT EXISTS idx_outgoing_status_expires ON outgoing_messages(status, billing_status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_outgoing_held_provider_id
+  ON outgoing_messages(provider_message_id, created_at)
+  WHERE billing_status = 'held' AND provider_message_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS incoming_messages (
   id SERIAL PRIMARY KEY,
@@ -306,6 +310,12 @@ const ONE_TIME_MIGRATIONS: Array<{ id: string; sql: string }> = [
         );
     `,
   },
+  {
+    id: '20261213_drop_redundant_campaign_id_index',
+    sql: `
+      DROP INDEX IF EXISTS idx_outgoing_campaign_id;
+    `,
+  },
 ];
 
 const MIGRATION_ADVISORY_LOCK_KEY = 728391045;
@@ -313,6 +323,7 @@ const MIGRATION_ADVISORY_LOCK_KEY = 728391045;
 export async function runMigrations(pool: Pool = getPool()): Promise<void> {
   const client = await pool.connect();
   let lockAcquired = false;
+  let destroyClient = false;
   try {
     await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
     lockAcquired = true;
@@ -335,19 +346,24 @@ export async function runMigrations(pool: Pool = getPool()): Promise<void> {
         );
         await client.query('COMMIT');
       } catch (err) {
-        await client.query('ROLLBACK');
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          destroyClient = true;
+        }
         throw err;
       }
     }
   } finally {
-    if (lockAcquired) {
+    if (lockAcquired && !destroyClient) {
       try {
         await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
       } catch {
-        // Connection teardown will automatically release session-level advisory lock
+        // Teardown releases session-level advisory lock; never return a locked connection to the pool
+        destroyClient = true;
       }
     }
-    client.release();
+    client.release(destroyClient);
   }
 }
 

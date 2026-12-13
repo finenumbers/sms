@@ -90,7 +90,7 @@ export function sanitizeSpreadsheetCell(value: string): string {
   return FORMULA_INJECTION_REGEX.test(value) ? `'${value}` : value;
 }
 
-async function writeStreamingWorkbook(
+export async function writeStreamingWorkbook(
   build: (wb: ExcelJS.stream.xlsx.WorkbookWriter) => void | Promise<void>,
 ): Promise<Buffer> {
   const stream = new PassThrough();
@@ -114,6 +114,8 @@ async function writeStreamingWorkbook(
     await build(wb);
     await wb.commit();
   } catch (err) {
+    // Prevent ERR_UNHANDLED_REJECTION when stream.destroy(err) rejects `done`
+    done.catch(() => {});
     stream.destroy(err instanceof Error ? err : new Error(String(err)));
     throw err;
   }

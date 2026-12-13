@@ -12,12 +12,14 @@ export async function registerSyncNumbersWorker(
   registry: ProviderRegistry,
   pstnProvider?: PstnLookupProvider,
 ): Promise<void> {
-  await boss.createQueue(NUMBERS_SYNC_QUEUE, {
+  const queueOptions = {
     name: NUMBERS_SYNC_QUEUE,
-    policy: 'singleton',
+    policy: 'stately' as const,
     retryLimit: 1,
     expireInSeconds: 300,
-  });
+  };
+  await boss.createQueue(NUMBERS_SYNC_QUEUE, queueOptions);
+  await boss.updateQueue(NUMBERS_SYNC_QUEUE, queueOptions);
 
   await boss.work(NUMBERS_SYNC_QUEUE, { batchSize: 1, pollingIntervalSeconds: 5 }, async () => {
     await syncNumbersFromProvider(db, registry, { pstnProvider });

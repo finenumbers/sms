@@ -595,7 +595,14 @@ export async function sendSingleSms(
   }
 
   if (params.enqueueSend) {
-    await params.enqueueSend(created.message.id);
+    try {
+      await params.enqueueSend(created.message.id);
+    } catch (enqueueErr) {
+      console.error(
+        `Failed to enqueue single SMS ${created.message.id} after DB commit (will be recovered by orphan sweeper):`,
+        enqueueErr,
+      );
+    }
   }
 
   return {
@@ -937,7 +944,14 @@ export async function launchCampaign(
   }
 
   if (params.enqueueSendBatch) {
-    await params.enqueueSendBatch(created.messageIds);
+    try {
+      await params.enqueueSendBatch(created.messageIds);
+    } catch (enqueueErr) {
+      console.error(
+        `Failed to enqueue campaign #${created.campaign.id} (${created.messageIds.length} SMS) after DB commit (will be recovered by orphan sweeper):`,
+        enqueueErr,
+      );
+    }
   }
 
   const campaignDto: ClientCampaignDto = {
@@ -982,25 +996,42 @@ export function isTransientSendError(err: unknown): boolean {
   return true;
 }
 
+export interface ReconcileSentSmsPayload {
+  clientId: number;
+  outgoingMessageId: string;
+  providerMessageId: string;
+  actualPdu: number;
+  newHoldKopeks: number;
+}
+
 export async function dispatchOutgoingMessage(
   db: Database,
   messageId: string,
   registry: ProviderRegistry = getProviderRegistry(),
-  options: { allowRetry?: boolean; pstnProvider?: PstnLookupProvider } = {},
+  options: {
+    allowRetry?: boolean;
+    pstnProvider?: PstnLookupProvider;
+    enqueueReconcileSent?: (payload: ReconcileSentSmsPayload) => Promise<void>;
+    persistSentFn?: typeof markOutgoingSentAndAdjustHold;
+  } = {},
 ): Promise<{ status: string; providerMessageId?: string }> {
-  const claimNow = new Date();
+  // Resolve settings & provider BEFORE claiming status='sending' so transient config/DB
+  // or secret-decryption failures leave the row safely 'queued' for clean retry.
+  const settings = await getRawSettings(db);
+  const provider = registry.getClient(settings);
+
   const claimed = await db
     .update(outgoingMessages)
     .set({
       status: 'sending',
-      updatedAt: claimNow,
+      updatedAt: sql`NOW()`,
     })
     .where(
       and(
         eq(outgoingMessages.id, messageId),
         eq(outgoingMessages.status, 'queued'),
         eq(outgoingMessages.billingStatus, 'held'),
-        gt(outgoingMessages.expiresAt, claimNow),
+        gt(outgoingMessages.expiresAt, sql`NOW()`),
       ),
     )
     .returning();
@@ -1009,9 +1040,6 @@ export async function dispatchOutgoingMessage(
   if (!msg) {
     return { status: 'skipped' };
   }
-
-  const settings = await getRawSettings(db);
-  const provider = registry.getClient(settings);
 
   // Isolate ONLY provider.sendSms() inside the failure/retry catch block so post-send
   // DB glitches can NEVER refund an already-sent SMS or re-send a duplicate.
@@ -1104,17 +1132,20 @@ export async function dispatchOutgoingMessage(
   const actualPdu = Math.max(1, result.pdu);
   const newHold = calculateSmsCostKopeks(actualPdu, msg.pricePerPduKopeks);
 
+  const persistSent = options.persistSentFn ?? markOutgoingSentAndAdjustHold;
+  const reconcilePayload: ReconcileSentSmsPayload = {
+    clientId: msg.clientId,
+    outgoingMessageId: msg.id,
+    providerMessageId: result.id,
+    actualPdu,
+    newHoldKopeks: newHold,
+  };
+
   let persisted: Awaited<ReturnType<typeof markOutgoingSentAndAdjustHold>> | null = null;
   let lastPersistErr: unknown = null;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      persisted = await markOutgoingSentAndAdjustHold(db, {
-        clientId: msg.clientId,
-        outgoingMessageId: msg.id,
-        providerMessageId: result.id,
-        actualPdu,
-        newHoldKopeks: newHold,
-      });
+      persisted = await persistSent(db, reconcilePayload);
       lastPersistErr = null;
       break;
     } catch (dbErr) {
@@ -1130,7 +1161,36 @@ export async function dispatchOutgoingMessage(
       `CRITICAL: SMS ${msg.id} was sent to provider (sms_id=${result.id}) but DB persistence failed after 3 attempts:`,
       lastPersistErr,
     );
-    return { status: 'sent', providerMessageId: result.id };
+
+    // Fallback 1: minimal lock-free write of provider_message_id so incoming DLR webhooks can still match
+    try {
+      await db.execute(sql`
+        UPDATE outgoing_messages
+        SET
+          provider_message_id = COALESCE(provider_message_id, ${result.id}),
+          actual_pdu = COALESCE(actual_pdu, ${actualPdu}),
+          provider_sent = true,
+          updated_at = NOW()
+        WHERE id = ${msg.id}
+      `);
+    } catch (fallbackErr) {
+      console.error(
+        `CRITICAL: Minimal fallback provider_message_id write also failed for SMS ${msg.id} (sms_id=${result.id}):`,
+        fallbackErr,
+      );
+    }
+
+    // Fallback 2: enqueue async reconciliation job to finish markOutgoingSentAndAdjustHold without re-sending SMS
+    if (options.enqueueReconcileSent) {
+      try {
+        await options.enqueueReconcileSent(reconcilePayload);
+      } catch (reconcileErr) {
+        console.error(
+          `CRITICAL: Failed to enqueue sms.reconcile-sent for SMS ${msg.id} (sms_id=${result.id}):`,
+          reconcileErr,
+        );
+      }
+    }
   }
 
   const rawEnvelope = result.rawResponse as Record<string, unknown> | undefined;
@@ -1150,7 +1210,9 @@ export async function dispatchOutgoingMessage(
       providerMessageId: result.id,
       eventType: 'send_response',
       source: 'api_send',
-      statusSummary: `Отправлено в Runexis (sms_id=${result.id}, pdu=${actualPdu})${effectiveHold !== oldHold ? `, скорректирован резерв ${oldHold}→${effectiveHold} коп.` : ''}`,
+      statusSummary: lastPersistErr
+        ? `Отправлено в Runexis (sms_id=${result.id}, pdu=${actualPdu}); отложенная фиксация в БД`
+        : `Отправлено в Runexis (sms_id=${result.id}, pdu=${actualPdu})${effectiveHold !== oldHold ? `, скорректирован резерв ${oldHold}→${effectiveHold} коп.` : ''}`,
       rawPayload: result.rawResponse ?? { id: result.id, pdu: actualPdu },
       extraFields,
     });
@@ -1214,41 +1276,25 @@ export async function processDlrEvent(
   if (event.deliveredAt) summaryParts.push(`donedate=${event.deliveredAt.toISOString()}`);
   if (event.errorRaw) summaryParts.push(`error=${event.errorRaw}`);
 
-  await recordProcedureEvent(db, {
-    direction: 'outgoing',
-    outgoingMessageId: msg.id,
-    providerMessageId: msg.providerMessageId ?? event.providerMessageId,
-    eventType,
-    source: eventSource,
-    statusSummary: summaryParts.join(', '),
-    rawPayload: event.rawPayload ?? {
-      providerMessageId: event.providerMessageId,
-      fallbackProviderMessageId: event.fallbackProviderMessageId ?? null,
-      sent: event.sent,
-      delivered: event.delivered,
-      messageStatus: event.messageStatus ?? null,
-      statusRaw: event.statusRaw ?? null,
-      pdu: event.pdu ?? null,
-      deliveredAt: event.deliveredAt?.toISOString() ?? null,
-      submittedAt: event.submittedAt?.toISOString() ?? null,
-      errorRaw: event.errorRaw ?? null,
-    },
-    rawText: event.rawText ?? null,
-    extraFields: event.extraFields ?? null,
-    dedupeBySummary: eventSource === 'poll_statistic',
-  });
-
+  // Perform authoritative billing transition BEFORE non-critical diagnostic event logging.
+  let action: 'captured' | 'released' | 'ignored' = 'ignored';
   if (event.delivered === true) {
+    // Do not let a lower/legacy DLR/statistic pdu undercharge an SMS whose actual_pdu was already confirmed by sendSms.
+    const effectiveActualPdu =
+      event.pdu !== undefined &&
+      Number.isInteger(event.pdu) &&
+      event.pdu >= 1 &&
+      (msg.actualPdu === null || event.pdu > msg.actualPdu)
+        ? event.pdu
+        : undefined;
     const res = await captureHold(db, {
       clientId: msg.clientId,
       outgoingMessageId: msg.id,
-      actualPdu: event.pdu,
+      actualPdu: effectiveActualPdu,
       deliveredAt: event.deliveredAt,
     });
-    return { matched: true, action: res.applied ? 'captured' : 'ignored' };
-  }
-
-  if (event.delivered === false || event.sent === false) {
+    action = res.applied ? 'captured' : 'ignored';
+  } else if (event.delivered === false || event.sent === false) {
     const res = await releaseHold(db, {
       clientId: msg.clientId,
       outgoingMessageId: msg.id,
@@ -1258,10 +1304,38 @@ export async function processDlrEvent(
       providerSent: event.sent ?? false,
       providerDelivered: false,
     });
-    return { matched: true, action: res.applied ? 'released' : 'ignored' };
+    action = res.applied ? 'released' : 'ignored';
   }
 
-  return { matched: true, action: 'ignored' };
+  try {
+    await recordProcedureEvent(db, {
+      direction: 'outgoing',
+      outgoingMessageId: msg.id,
+      providerMessageId: msg.providerMessageId ?? event.providerMessageId,
+      eventType,
+      source: eventSource,
+      statusSummary: summaryParts.join(', '),
+      rawPayload: event.rawPayload ?? {
+        providerMessageId: event.providerMessageId,
+        fallbackProviderMessageId: event.fallbackProviderMessageId ?? null,
+        sent: event.sent,
+        delivered: event.delivered,
+        messageStatus: event.messageStatus ?? null,
+        statusRaw: event.statusRaw ?? null,
+        pdu: event.pdu ?? null,
+        deliveredAt: event.deliveredAt?.toISOString() ?? null,
+        submittedAt: event.submittedAt?.toISOString() ?? null,
+        errorRaw: event.errorRaw ?? null,
+      },
+      rawText: event.rawText ?? null,
+      extraFields: event.extraFields ?? null,
+      dedupeBySummary: eventSource === 'poll_statistic',
+    });
+  } catch (eventErr) {
+    console.error('Failed to record DLR procedure event:', eventErr);
+  }
+
+  return { matched: true, action };
 }
 
 export async function recordIncomingSms(
@@ -1312,26 +1386,30 @@ export async function recordIncomingSms(
   }
 
   if (incomingMessageId && (inserted.length > 0 || eventSource === 'webhook')) {
-    await recordProcedureEvent(db, {
-      direction: 'incoming',
-      incomingMessageId,
-      providerMessageId: event.providerMessageId,
-      eventType: eventSource === 'poll_statistic' ? 'stat_poll' : 'inbound_webhook',
-      source: eventSource,
-      statusSummary:
-        inserted.length > 0
-          ? `Входящее SMS получено (${eventSource === 'poll_statistic' ? 'поллинг статистики' : 'вебхук'})`
-          : 'Повторное уведомление входящего SMS (вебхук)',
-      rawPayload: event.rawPayload ?? {
+    try {
+      await recordProcedureEvent(db, {
+        direction: 'incoming',
+        incomingMessageId,
         providerMessageId: event.providerMessageId,
-        senderNumber: event.senderNumber,
-        receiverNumber: receiverClean,
-        pdu: event.pdu,
-        receivedAt: event.receivedAt.toISOString(),
-      },
-      rawText: event.rawText ?? null,
-      extraFields: event.extraFields ?? null,
-    });
+        eventType: eventSource === 'poll_statistic' ? 'stat_poll' : 'inbound_webhook',
+        source: eventSource,
+        statusSummary:
+          inserted.length > 0
+            ? `Входящее SMS получено (${eventSource === 'poll_statistic' ? 'поллинг статистики' : 'вебхук'})`
+            : 'Повторное уведомление входящего SMS (вебхук)',
+        rawPayload: event.rawPayload ?? {
+          providerMessageId: event.providerMessageId,
+          senderNumber: event.senderNumber,
+          receiverNumber: receiverClean,
+          pdu: event.pdu,
+          receivedAt: event.receivedAt.toISOString(),
+        },
+        rawText: event.rawText ?? null,
+        extraFields: event.extraFields ?? null,
+      });
+    } catch (eventErr) {
+      console.error('Failed to record incoming SMS procedure event:', eventErr);
+    }
   }
 
   return { stored: inserted.length > 0, clientId, incomingMessageId };
@@ -1344,36 +1422,44 @@ function formatStatDateUtc(date: Date): string {
   )}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
 }
 
+function normalizeBossSchemaIdent(bossSchema?: string): string {
+  return bossSchema && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(bossSchema) ? bossSchema : 'pgboss';
+}
+
 export async function requeueOrphanedQueuedMessages(
   db: Database,
   enqueueSendBatch: (messageIds: string[]) => Promise<void>,
-  options: { minAgeSec?: number; limit?: number } = {},
+  options: { minAgeSec?: number; limit?: number; bossSchema?: string } = {},
 ): Promise<{ requeuedCount: number }> {
   const minAgeSec = Math.max(5, Math.floor(options.minAgeSec ?? 30));
   const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 200)));
+  const schemaIdent = normalizeBossSchemaIdent(options.bossSchema);
 
-  const bossCheck = await db.execute(sql`SELECT to_regclass('pgboss.job')::text AS job_tbl`);
+  const bossCheck = await db.execute(
+    sql`SELECT to_regclass(${`${schemaIdent}.job`})::text AS job_tbl`,
+  );
   const jobTbl = (bossCheck.rows[0] as { job_tbl?: string | null } | undefined)?.job_tbl;
   if (!jobTbl) {
     return { requeuedCount: 0 };
   }
 
-  const cutoff = new Date(Date.now() - minAgeSec * 1000);
-  const now = new Date();
+  const jobTableRef = sql.raw(`"${schemaIdent}".job`);
 
+  // Uses pg-boss stately unique index (name, state, COALESCE(singleton_key, '')) WHERE state <= 'active' AND policy = 'stately'
   const orphansRes = await db.execute(sql`
     SELECT om.id::text AS id
     FROM outgoing_messages om
     WHERE om.status = 'queued'
       AND om.billing_status = 'held'
-      AND om.expires_at > ${now}
-      AND om.created_at < ${cutoff}
+      AND om.expires_at > NOW()
+      AND om.created_at < NOW() - (${minAgeSec}::integer * interval '1 second')
       AND NOT EXISTS (
         SELECT 1
-        FROM pgboss.job j
+        FROM ${jobTableRef} j
         WHERE j.name = 'sms.send'
           AND j.state IN ('created', 'retry', 'active')
-          AND j.data->>'messageId' = om.id::text
+          AND j.policy = 'stately'
+          AND COALESCE(j.singleton_key, '') = om.id::text
       )
     ORDER BY om.created_at ASC
     LIMIT ${limit}
@@ -1391,6 +1477,12 @@ export async function requeueOrphanedQueuedMessages(
 export async function syncStatisticsFromProvider(
   db: Database,
   registry: ProviderRegistry = getProviderRegistry(),
+  options: {
+    maxPagesPerWindow?: number;
+    pageLimit?: number;
+    timeBudgetMs?: number;
+    maxTotalRequests?: number;
+  } = {},
 ): Promise<{
   checked: number;
   captured: number;
@@ -1404,7 +1496,7 @@ export async function syncStatisticsFromProvider(
   const now = new Date();
   const lookbackHours = Math.min(72, settings.dlrTtlHours + 2);
   const minLookbackDate = new Date(now.getTime() - lookbackHours * 3600 * 1000);
-  const toStr = formatStatDateUtc(new Date(now.getTime() + 5 * 60 * 1000));
+  const upperBoundMs = now.getTime() + 5 * 60 * 1000;
 
   // Preload all open held outgoing messages so finalized messages are skipped with zero DB transactions
   const openHeldRows = await db
@@ -1432,21 +1524,19 @@ export async function syncStatisticsFromProvider(
   let released = 0;
   let inboundStored = 0;
 
-  const MAX_PAGES_PER_WINDOW = 20;
-  const PAGE_LIMIT = 50;
+  const MAX_PAGES_PER_WINDOW = Math.max(1, Math.min(50, Math.floor(options.maxPagesPerWindow ?? 20)));
+  const PAGE_LIMIT = Math.max(1, Math.min(50, Math.floor(options.pageLimit ?? 50)));
+  const MAX_ITEMS_PER_WINDOW = MAX_PAGES_PER_WINDOW * PAGE_LIMIT;
+  const MIN_SPLIT_SPAN_MS = 1_000;
+  const TIME_BUDGET_MS = Math.max(5_000, Math.floor(options.timeBudgetMs ?? 90_000));
+  const MAX_TOTAL_REQUESTS = Math.max(10, Math.floor(options.maxTotalRequests ?? 250));
+  const deadlineMs = Date.now() + TIME_BUDGET_MS;
+  let totalRequests = 0;
 
-  const pollWindow = async (fromStr: string, windowToStr: string): Promise<boolean> => {
-    let truncated = false;
-    for (let page = 1; page <= MAX_PAGES_PER_WINDOW; page += 1) {
-      const res = await provider.getSmsStatistic({
-        from: fromStr,
-        to: windowToStr,
-        page,
-        limit: PAGE_LIMIT,
-      });
-
-      for (const item of res.data) {
-        checked += 1;
+  const processStatItems = async (items: Awaited<ReturnType<typeof provider.getSmsStatistic>>['data']) => {
+    for (const item of items) {
+      checked += 1;
+      try {
         const rawStat = item.rawItem ?? item;
         const extraFields = extractUndocumentedFields(item.rawItem, DOCUMENTED_STAT_KEYS);
 
@@ -1457,7 +1547,7 @@ export async function syncStatisticsFromProvider(
             senderNumber: item.senderNumber,
             receiverNumber: item.receiverNumber,
             text: item.message,
-            pdu: item.pdu,
+            pdu: item.pdu ?? 1,
             receivedAt: parsedDate ?? new Date(),
             source: 'poll_statistic',
             rawPayload: rawStat,
@@ -1511,48 +1601,135 @@ export async function syncStatisticsFromProvider(
             });
           }
         }
-      }
-
-      const exhaustedPage = res.data.length < PAGE_LIMIT || page * PAGE_LIMIT >= res.meta.total;
-      if (exhaustedPage) {
-        break;
-      }
-      if (page === MAX_PAGES_PER_WINDOW) {
-        truncated = true;
+      } catch (itemErr) {
+        console.error(
+          `Failed to process statistic item smsId=${item.smsId} (continuing poll):`,
+          itemErr,
+        );
       }
     }
-    return truncated;
   };
 
-  // Pass 1: Narrow recent window for inbound SMS & recent DLRs (lastStatsSyncAt - 10 min)
+  /**
+   * Adaptively polls [rangeFromMs, rangeToMs] in chronological sub-windows.
+   * Whenever a sub-window reports meta.total > MAX_ITEMS_PER_WINDOW and spans > 1s,
+   * it binary-splits the sub-window so large campaigns (>1,000 SMS) never wedge pagination.
+   */
+  const pollRangeAdaptive = async (
+    rangeFromMs: number,
+    rangeToMs: number,
+  ): Promise<{ truncated: boolean; highestCompletedToMs: number | null }> => {
+    const stack: Array<[number, number]> = [[rangeFromMs, rangeToMs]];
+    let truncated = false;
+    let highestCompletedToMs: number | null = null;
+
+    while (stack.length > 0) {
+      if (Date.now() >= deadlineMs || totalRequests >= MAX_TOTAL_REQUESTS) {
+        truncated = true;
+        break;
+      }
+
+      const [wFrom, wTo] = stack.pop()!;
+      const fromStr = formatStatDateUtc(new Date(wFrom));
+      const windowToStr = formatStatDateUtc(new Date(wTo));
+
+      totalRequests += 1;
+      const firstRes = await provider.getSmsStatistic({
+        from: fromStr,
+        to: windowToStr,
+        page: 1,
+        limit: PAGE_LIMIT,
+      });
+
+      const spanMs = wTo - wFrom;
+      if (firstRes.meta.total > MAX_ITEMS_PER_WINDOW && spanMs > MIN_SPLIT_SPAN_MS) {
+        const mid = Math.floor((wFrom + wTo) / 2);
+        if (mid > wFrom && mid < wTo) {
+          // Push later half first so earlier half is popped & completed in chronological order
+          stack.push([mid, wTo], [wFrom, mid]);
+          continue;
+        }
+      }
+
+      await processStatItems(firstRes.data);
+
+      let subWindowTruncated = false;
+      const firstExhausted =
+        firstRes.data.length < PAGE_LIMIT || PAGE_LIMIT >= firstRes.meta.total;
+
+      if (!firstExhausted) {
+        for (let page = 2; page <= MAX_PAGES_PER_WINDOW; page += 1) {
+          if (Date.now() >= deadlineMs || totalRequests >= MAX_TOTAL_REQUESTS) {
+            subWindowTruncated = true;
+            break;
+          }
+          totalRequests += 1;
+          const res = await provider.getSmsStatistic({
+            from: fromStr,
+            to: windowToStr,
+            page,
+            limit: PAGE_LIMIT,
+          });
+          await processStatItems(res.data);
+
+          const exhaustedPage =
+            res.data.length < PAGE_LIMIT || page * PAGE_LIMIT >= res.meta.total;
+          if (exhaustedPage) {
+            break;
+          }
+          if (page === MAX_PAGES_PER_WINDOW) {
+            subWindowTruncated = true;
+          }
+        }
+      }
+
+      if (subWindowTruncated) {
+        truncated = true;
+        break;
+      }
+
+      highestCompletedToMs =
+        highestCompletedToMs === null ? wTo : Math.max(highestCompletedToMs, wTo);
+    }
+
+    return { truncated, highestCompletedToMs };
+  };
+
+  // Pass 1: Recent window for inbound SMS & recent DLRs (lastStatsSyncAt - 10 min)
   const inboundFromMs = settings.lastStatsSyncAt
     ? Math.max(minLookbackDate.getTime(), settings.lastStatsSyncAt.getTime() - 10 * 60 * 1000)
     : minLookbackDate.getTime();
-  const recentTruncated = await pollWindow(formatStatDateUtc(new Date(inboundFromMs)), toStr);
+  const pass1 = await pollRangeAdaptive(inboundFromMs, upperBoundMs);
+  const recentTruncated = pass1.truncated;
 
-  // Pass 2: Separate backfill window strictly for older open-held outgoing SMS (before inboundFromMs)
-  // so old held messages never bloat/truncate the recent inbound polling window.
-  let earliestOlderHeldMs = Infinity;
-  for (const createdAt of openHeldMap.values()) {
-    const ts = createdAt.getTime();
-    if (ts < inboundFromMs && ts < earliestOlderHeldMs) {
-      earliestOlderHeldMs = ts;
+  // Pass 2: Separate adaptive backfill window strictly for older open-held outgoing SMS (before inboundFromMs)
+  if (Date.now() < deadlineMs && totalRequests < MAX_TOTAL_REQUESTS) {
+    let earliestOlderHeldMs = Infinity;
+    for (const createdAt of openHeldMap.values()) {
+      const ts = createdAt.getTime();
+      if (ts < inboundFromMs && ts < earliestOlderHeldMs) {
+        earliestOlderHeldMs = ts;
+      }
+    }
+    if (Number.isFinite(earliestOlderHeldMs)) {
+      const olderFromMs = Math.max(minLookbackDate.getTime(), earliestOlderHeldMs - 5 * 60 * 1000);
+      const olderToMs = Math.min(upperBoundMs, inboundFromMs + 60 * 1000);
+      if (olderFromMs < olderToMs) {
+        await pollRangeAdaptive(olderFromMs, olderToMs);
+      }
     }
   }
-  if (Number.isFinite(earliestOlderHeldMs)) {
-    const olderFromMs = Math.max(minLookbackDate.getTime(), earliestOlderHeldMs - 5 * 60 * 1000);
-    const olderToMs = Math.min(now.getTime() + 5 * 60 * 1000, inboundFromMs + 60 * 1000);
-    if (olderFromMs < olderToMs) {
-      await pollWindow(
-        formatStatDateUtc(new Date(olderFromMs)),
-        formatStatDateUtc(new Date(olderToMs)),
-      );
-    }
-  }
 
-  // Never advance lastStatsSyncAt if Pass 1 pagination was truncated (prevents silent data loss)
+  // Advance lastStatsSyncAt to `now` when Pass 1 finished cleanly, or to the highest
+  // completely processed sub-window watermark when Pass 1 stopped early on budget.
   if (!recentTruncated) {
-    await touchSyncTimestamp(db, 'lastStatsSyncAt');
+    await touchSyncTimestamp(db, 'lastStatsSyncAt', now);
+  } else if (pass1.highestCompletedToMs !== null) {
+    const safeWatermarkMs = Math.min(now.getTime(), pass1.highestCompletedToMs);
+    const prevSyncMs = settings.lastStatsSyncAt?.getTime() ?? 0;
+    if (safeWatermarkMs > prevSyncMs) {
+      await touchSyncTimestamp(db, 'lastStatsSyncAt', new Date(safeWatermarkMs));
+    }
   }
 
   return { checked, captured, released, inboundStored, truncated: recentTruncated };
@@ -1593,10 +1770,8 @@ export async function expireStaleHolds(db: Database): Promise<{ expiredCount: nu
   for (let batch = 0; batch < MAX_BATCHES; batch += 1) {
     if (Date.now() >= deadlineMs) break;
 
-    const now = new Date();
-    // Never expire an in-flight 'sending' row that was claimed within the last 3 minutes
-    const sendingGraceCutoff = new Date(now.getTime() - 3 * 60 * 1000);
-
+    // Use PostgreSQL NOW() consistently with dispatchOutgoingMessage & releaseHold FOR UPDATE guards.
+    // Never expire an in-flight 'sending' row that was claimed within the last 3 minutes.
     const stale = await db
       .select({
         id: outgoingMessages.id,
@@ -1607,10 +1782,10 @@ export async function expireStaleHolds(db: Database): Promise<{ expiredCount: nu
         and(
           eq(outgoingMessages.billingStatus, 'held'),
           inArray(outgoingMessages.status, ['queued', 'sending', 'sent']),
-          lte(outgoingMessages.expiresAt, now),
+          lte(outgoingMessages.expiresAt, sql`NOW()`),
           or(
             ne(outgoingMessages.status, 'sending'),
-            lte(outgoingMessages.updatedAt, sendingGraceCutoff),
+            lte(outgoingMessages.updatedAt, sql`NOW() - interval '3 minutes'`),
           ),
         ),
       )
@@ -1630,28 +1805,35 @@ export async function expireStaleHolds(db: Database): Promise<{ expiredCount: nu
     }> = [];
 
     for (const row of stale) {
-      const res = await releaseHold(db, {
-        clientId: row.clientId,
-        outgoingMessageId: row.id,
-        nextStatus: 'expired',
-        clientError: 'Истёк срок ожидания подтверждения доставки',
-        rawError: 'DLR TTL expired',
-        skipCampaignRefresh: true,
-      });
-      if (res.applied) {
-        expiredCount += 1;
-        appliedInBatch += 1;
-        if (res.campaignId !== null) {
-          affectedCampaignIds.add(res.campaignId);
-        }
-        eventsToInsert.push({
-          direction: 'outgoing',
+      try {
+        const res = await releaseHold(db, {
+          clientId: row.clientId,
           outgoingMessageId: row.id,
-          eventType: 'ttl_expired',
-          source: 'ttl_worker',
-          statusSummary: 'Истёк срок ожидания подтверждения доставки (DLR TTL), резерв возвращён',
-          rawPayload: { reason: 'DLR TTL expired', releasedKopeks: res.releasedKopeks },
+          nextStatus: 'expired',
+          clientError: 'Истёк срок ожидания подтверждения доставки',
+          rawError: 'DLR TTL expired',
+          skipCampaignRefresh: true,
+          requireExpired: true,
+          sendingGraceSec: 180,
+          allowedStatuses: ['queued', 'sending', 'sent'],
         });
+        if (res.applied) {
+          expiredCount += 1;
+          appliedInBatch += 1;
+          if (res.campaignId !== null) {
+            affectedCampaignIds.add(res.campaignId);
+          }
+          eventsToInsert.push({
+            direction: 'outgoing',
+            outgoingMessageId: row.id,
+            eventType: 'ttl_expired',
+            source: 'ttl_worker',
+            statusSummary: 'Истёк срок ожидания подтверждения доставки (DLR TTL), резерв возвращён',
+            rawPayload: { reason: 'DLR TTL expired', releasedKopeks: res.releasedKopeks },
+          });
+        }
+      } catch (rowErr) {
+        console.error(`Failed to expire stale hold for outgoing message ${row.id}:`, rowErr);
       }
     }
 
@@ -1669,7 +1851,11 @@ export async function expireStaleHolds(db: Database): Promise<{ expiredCount: nu
   }
 
   for (const cid of affectedCampaignIds) {
-    await refreshCampaignStatus(db, cid);
+    try {
+      await refreshCampaignStatus(db, cid);
+    } catch (refreshErr) {
+      console.error(`Failed to refresh campaign #${cid} status after TTL expiration:`, refreshErr);
+    }
   }
 
   await touchSyncTimestamp(db, 'lastTtlCheckAt');
@@ -2595,7 +2781,7 @@ export async function getAdminSmsTaskDetail(
   db: Database,
   kind: AdminSmsTaskKind,
   id: string,
-  options: { pstnProvider?: PstnLookupProvider } = {},
+  options: { pstnProvider?: PstnLookupProvider; bossSchema?: string } = {},
 ): Promise<AdminSmsTaskDetailDto> {
   if (kind === 'outgoing') {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
@@ -2678,13 +2864,14 @@ export async function getAdminSmsTaskDetail(
             .limit(50)
         : [];
 
-    // Safely query pg-boss queue & archive job(s) filtered by name = 'sms.send' if pgboss schema is initialized
+    // Safely query pg-boss queue & archive job(s) filtered by sms.send / sms.reconcile-sent if boss schema is initialized
     let queueJobs: AdminQueueJobDto[] = [];
     try {
+      const schemaIdent = normalizeBossSchemaIdent(options.bossSchema);
       const bossTablesRes = await db.execute(sql`
         SELECT
-          to_regclass('pgboss.job')::text AS job_tbl,
-          to_regclass('pgboss.archive')::text AS archive_tbl
+          to_regclass(${`${schemaIdent}.job`})::text AS job_tbl,
+          to_regclass(${`${schemaIdent}.archive`})::text AS archive_tbl
       `);
       const bossTables = bossTablesRes.rows[0] as
         | { job_tbl?: string | null; archive_tbl?: string | null }
@@ -2692,19 +2879,31 @@ export async function getAdminSmsTaskDetail(
 
       const jobBranches: SQL[] = [];
       if (bossTables?.job_tbl) {
+        const jobTableRef = sql.raw(`"${schemaIdent}".job`);
         jobBranches.push(sql`
           SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
-          FROM pgboss.job
-          WHERE name = 'sms.send'
-            AND data->>'messageId' = ${msg.id}
+          FROM ${jobTableRef}
+          WHERE (
+            name = 'sms.send'
+            AND COALESCE(singleton_key, data->>'messageId') = ${msg.id}
+          ) OR (
+            name = 'sms.reconcile-sent'
+            AND COALESCE(singleton_key, data->>'outgoingMessageId') = ${msg.id}
+          )
         `);
       }
       if (bossTables?.archive_tbl) {
+        const archiveTableRef = sql.raw(`"${schemaIdent}".archive`);
         jobBranches.push(sql`
           SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
-          FROM pgboss.archive
-          WHERE name = 'sms.send'
-            AND data->>'messageId' = ${msg.id}
+          FROM ${archiveTableRef}
+          WHERE (
+            name = 'sms.send'
+            AND COALESCE(singleton_key, data->>'messageId') = ${msg.id}
+          ) OR (
+            name = 'sms.reconcile-sent'
+            AND COALESCE(singleton_key, data->>'outgoingMessageId') = ${msg.id}
+          )
         `);
       }
 

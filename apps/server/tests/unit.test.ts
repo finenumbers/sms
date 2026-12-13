@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import ExcelJS from 'exceljs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getInsecureProductionConfigWarnings, loadConfig } from '../src/config.js';
+import { runMigrations } from '../src/db/migrate.js';
 import { LivePstnClient, PstnApiError } from '../src/integrations/pstn/pstn-client.js';
 import { LiveRunexisClient, RunexisApiError } from '../src/integrations/runexis/live-client.js';
 import {
@@ -38,6 +39,7 @@ import {
   exportOutgoingDetailsCsv,
   exportOutgoingDetailsXlsx,
   formatDateRu,
+  writeStreamingWorkbook,
 } from '../src/services/export.service.js';
 import { canSendSms } from '../src/services/numbers.service.js';
 import { extractRuNational10 } from '../src/services/pstn.service.js';
@@ -946,5 +948,112 @@ describe('Wave 3 hardening: Runexis token refresh, XLSX injection & truncation, 
     await expect(client.lookupByNational10('9991234567')).resolves.toBeNull();
     await expect(client.lookupByNational10('9991234567')).resolves.toBeNull();
     await expect(client.lookupByNational10('9991234567')).resolves.toBeNull();
+  });
+
+  it('writeStreamingWorkbook rejects cleanly on build error without emitting unhandledRejection (H10)', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await expect(
+        writeStreamingWorkbook(() => {
+          throw new Error('simulated workbook build failure');
+        }),
+      ).rejects.toThrow('simulated workbook build failure');
+      // Allow a full macrotask/microtask turn for any unhandled rejection to surface
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('runMigrations destroys PG client (client.release(true)) when pg_advisory_unlock fails (H6)', async () => {
+    const releaseMock = vi.fn();
+    const fakeClient = {
+      query: vi.fn(async (sqlText: string) => {
+        if (sqlText.includes('pg_advisory_lock')) return { rows: [], rowCount: 1 };
+        if (sqlText.includes('pg_advisory_unlock')) {
+          throw new Error('unlock connection broken');
+        }
+        throw new Error('schema query failed');
+      }),
+      release: releaseMock,
+    };
+    const fakePool = {
+      connect: vi.fn(async () => fakeClient),
+    };
+
+    await expect(runMigrations(fakePool as never)).rejects.toThrow('schema query failed');
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).toHaveBeenCalledWith(true);
+  });
+
+  it('LiveRunexisClient.getSmsStatistic preserves missing/zero pdu as undefined instead of coercing to 1 (H1)', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/login')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              token: 'tok-stat',
+              token_expire: new Date(Date.now() + 3600_000).toISOString(),
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: [
+            {
+              sms_id: 'stat-missing-pdu',
+              date: '2026-12-13 10:00:00',
+              sender_number: '79391125968',
+              receiver_number: '79991112233',
+              message: 'hello',
+              incoming: false,
+              pdu: 0,
+              sent: true,
+              delivered: true,
+            },
+            {
+              sms_id: 'stat-valid-pdu',
+              date: '2026-12-13 10:01:00',
+              sender_number: '79391125968',
+              receiver_number: '79991112234',
+              message: 'multi',
+              incoming: false,
+              pdu: 4,
+              sent: true,
+              delivered: true,
+            },
+          ],
+          meta: { total: 2, page: 1, limit: 50 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    try {
+      const client = new LiveRunexisClient({
+        baseUrl: 'https://didapi.runexis.ru',
+        email: 'partner@test.local',
+        password: 'secret',
+      });
+      const res = await client.getSmsStatistic({
+        from: '2026-12-13 09:00:00',
+        to: '2026-12-13 11:00:00',
+      });
+      expect(res.data).toHaveLength(2);
+      expect(res.data[0].pdu).toBeUndefined();
+      expect(res.data[1].pdu).toBe(4);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

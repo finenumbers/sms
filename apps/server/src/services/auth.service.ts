@@ -17,6 +17,7 @@ import {
   clientUsers,
   runexisNumbers,
   sessions,
+  systemSettings,
   tariffs,
 } from '../db/schema.js';
 import {
@@ -91,6 +92,15 @@ export function clearSessionCookie(reply: FastifyReply, cookieName: string): voi
   });
 }
 
+async function fetchMaxSmsPdu(db: Database): Promise<number> {
+  const rows = await db
+    .select({ maxSmsPdu: systemSettings.maxSmsPdu })
+    .from(systemSettings)
+    .where(eq(systemSettings.id, 1))
+    .limit(1);
+  return rows[0]?.maxSmsPdu ?? getConfig().MAX_SMS_PDU;
+}
+
 async function fetchClientNumbers(db: Database, clientId: number): Promise<ClientNumberDto[]> {
   const rows = await db
     .select({
@@ -152,20 +162,18 @@ export async function loginClient(
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
   const now = new Date();
 
-  await db.insert(sessions).values({
-    id: sessionHash,
-    actorType: 'client',
-    actorId: user.id,
-    csrfToken,
-    expiresAt,
-  });
-
-  await db
-    .update(clientUsers)
-    .set({ lastLoginAt: now })
-    .where(eq(clientUsers.id, user.id));
-
-  const assignedNumbers = await fetchClientNumbers(db, client.id);
+  const [, , assignedNumbers, maxSmsPdu] = await Promise.all([
+    db.insert(sessions).values({
+      id: sessionHash,
+      actorType: 'client',
+      actorId: user.id,
+      csrfToken,
+      expiresAt,
+    }),
+    db.update(clientUsers).set({ lastLoginAt: now }).where(eq(clientUsers.id, user.id)),
+    fetchClientNumbers(db, client.id),
+    fetchMaxSmsPdu(db),
+  ]);
   const balanceKopeks = Number(client.balanceKopeks);
   const heldKopeks = Number(client.heldKopeks);
 
@@ -198,6 +206,7 @@ export async function loginClient(
       sessionId: sessionHash,
       csrfToken,
       appVersion: getConfig().APP_VERSION,
+      maxSmsPdu,
       user: userDto,
       client: clientDto,
       numbers: assignedNumbers,
@@ -477,8 +486,10 @@ export async function getClientAuthContext(
     };
   }
 
-  const assignedNumbers =
-    options?.includeNumbers === false ? [] : await fetchClientNumbers(db, client.id);
+  const [assignedNumbers, maxSmsPdu] =
+    options?.includeNumbers === false
+      ? [[], undefined]
+      : await Promise.all([fetchClientNumbers(db, client.id), fetchMaxSmsPdu(db)]);
   const balanceKopeks = Number(client.balanceKopeks);
   const heldKopeks = Number(client.heldKopeks);
 
@@ -486,6 +497,7 @@ export async function getClientAuthContext(
     sessionId: session.id,
     csrfToken: session.csrfToken,
     appVersion: getConfig().APP_VERSION,
+    ...(maxSmsPdu !== undefined ? { maxSmsPdu } : {}),
     user: {
       id: user.id,
       email: user.email,

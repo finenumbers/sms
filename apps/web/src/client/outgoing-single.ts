@@ -354,6 +354,8 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
         : null;
 
     const pricePerPdu = me.client.tariff.priceRuKopeks;
+    const maxSmsPdu = me.maxSmsPdu ?? 10;
+    const pduExceeded = analysis.pduCount > maxSmsPdu;
     const estimatedCost = calculateSmsCostKopeks(analysis.pduCount, pricePerPdu);
     const available = ctx.me.client.availableKopeks;
 
@@ -370,6 +372,9 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     } else if (senderBlockedMsg) {
       balanceWarning.hidden = false;
       balanceWarning.textContent = `Отправка заблокирована: ${senderBlockedMsg}`;
+    } else if (pduExceeded) {
+      balanceWarning.hidden = false;
+      balanceWarning.textContent = `Превышен лимит длины сообщения: ${analysis.pduCount} PDU (максимум ${maxSmsPdu} PDU). Сократите текст.`;
     } else if (estimatedCost > available) {
       balanceWarning.hidden = false;
       balanceWarning.textContent = `Недостаточно доступных средств: требуется ${formatKopeks(estimatedCost)}, доступно ${formatKopeks(available)}.`;
@@ -385,6 +390,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
       recipientRaw.length > 0 &&
       !phoneError &&
       !senderBlockedMsg &&
+      !pduExceeded &&
       analysis.pduCount > 0 &&
       estimatedCost <= available;
 

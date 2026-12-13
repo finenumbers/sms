@@ -154,4 +154,27 @@ describe('createAutoRefresh scheduler', () => {
 
     ctrl.stop();
   });
+
+  it('does not trigger a duplicate immediate wakeup right after start(false) when visible (L5)', async () => {
+    const task = vi.fn().mockResolvedValue(undefined);
+    const ctrl = createAutoRefresh({
+      task,
+      fastIntervalMs: 5_000,
+      idleIntervalMs: 5_000,
+      wakeupCooldownMs: 1_500,
+    });
+
+    ctrl.start(false);
+    // Visibility wakeup right after initial mount should respect cooldown
+    await vi.advanceTimersByTimeAsync(200);
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(task).toHaveBeenCalledTimes(0);
+
+    // After cooldown passes, visibility wakeup runs immediately
+    await vi.advanceTimersByTimeAsync(1_400);
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(task).toHaveBeenCalledTimes(1);
+
+    ctrl.stop();
+  });
 });

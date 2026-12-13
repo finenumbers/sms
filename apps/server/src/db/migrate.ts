@@ -106,7 +106,6 @@ CREATE TABLE IF NOT EXISTS campaigns (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   completed_at TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS idx_campaigns_client_created ON campaigns(client_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_campaigns_client_created_id ON campaigns(client_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_campaigns_processing ON campaigns(id) WHERE status = 'processing';
 
@@ -136,7 +135,6 @@ CREATE TABLE IF NOT EXISTS outgoing_messages (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_outgoing_client_created ON outgoing_messages(client_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_outgoing_client_created_id ON outgoing_messages(client_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_outgoing_created_id ON outgoing_messages(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_outgoing_campaign_status ON outgoing_messages(campaign_id, status);
@@ -156,7 +154,6 @@ CREATE TABLE IF NOT EXISTS incoming_messages (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_incoming_client_received ON incoming_messages(client_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_incoming_client_received_id ON incoming_messages(client_id, received_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_incoming_received_id ON incoming_messages(received_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_incoming_receiver ON incoming_messages(receiver_number);
@@ -177,7 +174,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_balance_tx_msg_type
   ON balance_transactions(outgoing_message_id, tx_type)
   WHERE outgoing_message_id IS NOT NULL AND tx_type IN ('hold', 'capture', 'release');
 CREATE INDEX IF NOT EXISTS idx_balance_tx_outgoing_msg_id ON balance_transactions(outgoing_message_id);
-CREATE INDEX IF NOT EXISTS idx_balance_tx_client_created ON balance_transactions(client_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_balance_tx_client_created_id ON balance_transactions(client_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_balance_tx_created_id ON balance_transactions(created_at DESC, id DESC);
 
@@ -213,7 +209,6 @@ CREATE TABLE IF NOT EXISTS provider_webhook_logs (
   process_note TEXT,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_webhook_logs_received_at ON provider_webhook_logs(received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_webhook_logs_received_id ON provider_webhook_logs(received_at DESC, id DESC);
 
 ALTER TABLE system_settings DROP COLUMN IF EXISTS runexis_mode;
@@ -268,8 +263,6 @@ CREATE TABLE IF NOT EXISTS pstn_range_cache (
   fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (abc, range_start, range_end)
 );
-CREATE INDEX IF NOT EXISTS idx_pstn_range_cache_lookup
-  ON pstn_range_cache (abc, range_start, range_end);
 
 CREATE TABLE IF NOT EXISTS campaign_source_files (
   campaign_id INTEGER PRIMARY KEY REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -314,6 +307,17 @@ const ONE_TIME_MIGRATIONS: Array<{ id: string; sql: string }> = [
     id: '20261213_drop_redundant_campaign_id_index',
     sql: `
       DROP INDEX IF EXISTS idx_outgoing_campaign_id;
+    `,
+  },
+  {
+    id: '20261213_drop_redundant_indexes',
+    sql: `
+      DROP INDEX IF EXISTS idx_campaigns_client_created;
+      DROP INDEX IF EXISTS idx_outgoing_client_created;
+      DROP INDEX IF EXISTS idx_incoming_client_received;
+      DROP INDEX IF EXISTS idx_balance_tx_client_created;
+      DROP INDEX IF EXISTS idx_webhook_logs_received_at;
+      DROP INDEX IF EXISTS idx_pstn_range_cache_lookup;
     `,
   },
 ];

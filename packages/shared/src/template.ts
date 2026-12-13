@@ -3,13 +3,12 @@ export interface TemplateRenderResult {
   missingVars: string[];
 }
 
-// Require at least one non-whitespace, non-brace character inside {{ ... }}
-const TEMPLATE_VAR_REGEX = /\{\{\s*([^{}\s](?:[^{}]*?[^{}\s])?)\s*\}\}/g;
+// Allow single braces inside column names (e.g. {{price {rub}}}) while rejecting nested {{ or }}
+const TEMPLATE_VAR_REGEX = /\{\{\s*((?:[^{}]|\{[^{}]*\}|\{(?!\{)|\}(?!\}))+?)\s*\}\}/g;
 
 export function hasTemplateVariables(text: string): boolean {
   if (!text) return false;
-  TEMPLATE_VAR_REGEX.lastIndex = 0;
-  return TEMPLATE_VAR_REGEX.test(text);
+  return extractTemplateVariables(text).length > 0;
 }
 
 export function extractTemplateVariables(template: string): string[] {
@@ -41,14 +40,28 @@ export function renderTemplate(
     return { text: '', missingVars: [] };
   }
 
-  const lookup = new Map<string, string>();
+  const exactLookup = new Map<string, string>();
+  const lowerLookup = new Map<string, string>();
   for (const [key, value] of Object.entries(row)) {
-    const normalizedKey = key.trim().toLowerCase();
+    const trimmedKey = key.trim();
+    const normalizedKey = trimmedKey.toLowerCase();
     if (normalizedKey.length > 0) {
       const normalizedValue = value == null ? '' : String(value).trim();
-      const existing = lookup.get(normalizedKey);
-      if (existing === undefined || existing.length === 0 || normalizedValue.length > 0) {
-        lookup.set(normalizedKey, normalizedValue);
+      const existingExact = exactLookup.get(trimmedKey);
+      if (
+        existingExact === undefined ||
+        existingExact.length === 0 ||
+        normalizedValue.length > 0
+      ) {
+        exactLookup.set(trimmedKey, normalizedValue);
+      }
+      const existingLower = lowerLookup.get(normalizedKey);
+      if (
+        existingLower === undefined ||
+        existingLower.length === 0 ||
+        normalizedValue.length > 0
+      ) {
+        lowerLookup.set(normalizedKey, normalizedValue);
       }
     }
   }
@@ -57,10 +70,17 @@ export function renderTemplate(
   const missingSeen = new Set<string>();
   const regex = new RegExp(TEMPLATE_VAR_REGEX.source, 'g');
 
-  const text = template.replace(regex, (_fullMatch, rawName: string) => {
+  const text = template.replace(regex, (fullMatch, rawName: string) => {
     const varName = rawName.trim();
+    if (varName.length === 0) {
+      return fullMatch;
+    }
     const lower = varName.toLowerCase();
-    const resolved = lookup.get(lower);
+    const exactResolved = exactLookup.get(varName);
+    const resolved =
+      exactResolved !== undefined && exactResolved.length > 0
+        ? exactResolved
+        : lowerLookup.get(lower);
 
     if (resolved !== undefined && resolved.length > 0) {
       return resolved;

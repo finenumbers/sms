@@ -97,7 +97,14 @@ function getFromMemoryCache(
   return null;
 }
 
-function putInMemoryCache(match: PstnRangeMatch, nowMs: number): void {
+function putInMemoryCache(match: PstnRangeMatch, nowMs: number, explicitExpiresAtMs?: number): void {
+  const expiresAtMs =
+    explicitExpiresAtMs !== undefined
+      ? Math.min(nowMs + POSITIVE_TTL_MS, explicitExpiresAtMs)
+      : nowMs + POSITIVE_TTL_MS;
+  if (expiresAtMs <= nowMs) {
+    return;
+  }
   if (totalMemoryRanges >= MAX_MEMORY_RANGES) {
     rangesByAbc.clear();
     totalMemoryRanges = 0;
@@ -107,7 +114,6 @@ function putInMemoryCache(match: PstnRangeMatch, nowMs: number): void {
     list = [];
     rangesByAbc.set(match.abc, list);
   }
-  const expiresAtMs = nowMs + POSITIVE_TTL_MS;
   const existingIdx = list.findIndex(
     (e) => e.rangeStart === match.rangeStart && e.rangeEnd === match.rangeEnd,
   );
@@ -196,7 +202,8 @@ async function queryRangesFromDb(
           operator: row.operator,
           garTerritory: row.garTerritory,
         };
-        putInMemoryCache(match, nowMs);
+        const dbExpiresAtMs = row.fetchedAt.getTime() + POSITIVE_TTL_MS;
+        putInMemoryCache(match, nowMs, dbExpiresAtMs);
         for (const it of chunk) {
           if (
             it.abc === match.abc &&

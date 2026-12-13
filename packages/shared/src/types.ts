@@ -83,6 +83,7 @@ export interface ClientMeResponse {
   numbers: ClientNumberDto[];
   csrfToken: string;
   appVersion: string;
+  maxSmsPdu?: number;
   impersonation?: ClientImpersonationDto;
 }
 
@@ -375,6 +376,12 @@ export interface AdminBillingAdjustRequest {
   comment: string;
 }
 
+export interface RemoteWebhooksStatusDto {
+  runexisCurrentDlrUrl: string | null;
+  runexisCurrentHookUrl: string | null;
+  runexisWebhooksFetchError: string | null;
+}
+
 export interface SystemSettingsDto {
   runexisBaseUrl: string;
   runexisEmail: string;
@@ -394,12 +401,15 @@ export interface SystemSettingsDto {
   runexisWebhooksFetchError?: string | null;
   lastNumbersSyncAt?: string | null;
   lastPollAt?: string | null;
+  lastTtlCheckAt?: string | null;
+  updatedAt?: string;
 }
 
 export interface UpdateSystemSettingsRequest {
   runexisBaseUrl?: string;
   runexisEmail?: string;
   runexisPassword?: string;
+  clearRunexisPassword?: boolean;
   dlrTtlHours?: number;
   sendRatePerSec?: number;
   maxXlsxRows?: number;

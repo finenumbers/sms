@@ -176,6 +176,10 @@ export function createAutoRefresh(options: AutoRefreshOptions): AutoRefreshContr
       if (runNow) {
         void execute(false);
       } else {
+        // Prevent an immediate duplicate wakeup right after initial foreground load
+        if (lastRunFinishedAt === 0 && canRunNow()) {
+          lastRunFinishedAt = Date.now();
+        }
         scheduleNext();
       }
     },

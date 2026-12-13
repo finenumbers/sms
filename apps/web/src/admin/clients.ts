@@ -386,6 +386,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   };
 
   const openEditDialog = (client: AdminClientDto) => {
+    const selectableTariffs = tariffs.filter((t) => t.isActive || t.id === client.tariffId);
     const dialog = openDialog(
       'admin-dialog',
       `Редактировать: ${client.companyName}`,
@@ -402,10 +403,10 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
           <label class="fn-field">
             <span>Тариф</span>
             <select name="tariffId" required>
-              ${tariffs
+              ${selectableTariffs
                 .map(
                   (t) =>
-                    `<option value="${t.id}" ${t.id === client.tariffId ? 'selected' : ''}>${escapeHtml(t.name)} (${escapeHtml(formatKopeks(t.priceRuKopeks))}/PDU)</option>`,
+                    `<option value="${t.id}" ${t.id === client.tariffId ? 'selected' : ''}>${escapeHtml(t.name)} (${escapeHtml(formatKopeks(t.priceRuKopeks))}/PDU)${t.isActive ? '' : ' — архивный'}</option>`,
                 )
                 .join('')}
             </select>

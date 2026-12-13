@@ -5,7 +5,7 @@ import {
   type ClientBalanceResponse,
   type ClientMeResponse,
 } from '@finenumbers/shared';
-import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
+import { ApiError, apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
 import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refresh';
 import {
   closeDialog,
@@ -258,6 +258,9 @@ async function bootstrap(): Promise<void> {
     });
     balanceAutoRefresh.start(false);
   } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      return;
+    }
     const root = document.getElementById('client-root');
     if (root) {
       root.innerHTML = `<div class="fn-alert" data-variant="danger">Не удалось загрузить данные кабинета. Попробуйте обновить страницу.</div>`;

@@ -427,7 +427,10 @@ export function wireMobileSidebarToggle(): void {
   document.addEventListener('click', (e) => {
     if (!document.body.classList.contains('fn-sidebar-open')) return;
     const target = e.target as HTMLElement | null;
-    if (!target?.closest('aside[data-sidebar]') && !target?.closest('[data-sidebar-toggle]')) {
+    if (
+      target?.closest('aside[data-sidebar] a[data-nav]') ||
+      (!target?.closest('aside[data-sidebar]') && !target?.closest('[data-sidebar-toggle]'))
+    ) {
       document.body.classList.remove('fn-sidebar-open');
     }
   });

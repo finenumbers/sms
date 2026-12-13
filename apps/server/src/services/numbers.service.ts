@@ -31,21 +31,20 @@ export async function syncNumbersFromProvider(
   let smsEnabledCount = 0;
   const sendablePhones: string[] = [];
 
-  const referencedRows = await db
-    .select({ phoneNumber: clientNumbers.phoneNumber })
-    .from(clientNumbers);
+  const [referencedRows, existingRows] = await Promise.all([
+    db.select({ phoneNumber: clientNumbers.phoneNumber }).from(clientNumbers),
+    db
+      .select({
+        phoneNumber: runexisNumbers.phoneNumber,
+        smsIn: runexisNumbers.smsIn,
+        smsDomOut: runexisNumbers.smsDomOut,
+        smsIntOut: runexisNumbers.smsIntOut,
+        smsInMass: runexisNumbers.smsInMass,
+        blockStatus: runexisNumbers.blockStatus,
+      })
+      .from(runexisNumbers),
+  ]);
   const referencedPhones = new Set(referencedRows.map((r) => r.phoneNumber));
-
-  const existingRows = await db
-    .select({
-      phoneNumber: runexisNumbers.phoneNumber,
-      smsIn: runexisNumbers.smsIn,
-      smsDomOut: runexisNumbers.smsDomOut,
-      smsIntOut: runexisNumbers.smsIntOut,
-      smsInMass: runexisNumbers.smsInMass,
-      blockStatus: runexisNumbers.blockStatus,
-    })
-    .from(runexisNumbers);
   const existingMap = new Map(existingRows.map((r) => [r.phoneNumber, r]));
 
   const concurrency = 5;
@@ -226,20 +225,22 @@ export async function listAdminNumbers(
     pstnProvider?: PstnLookupProvider;
   } = {},
 ): Promise<AdminNumberDto[]> {
-  const allNums = await db
-    .select()
-    .from(runexisNumbers)
-    .where(or(eq(runexisNumbers.smsDomOut, true), eq(runexisNumbers.smsIntOut, true)));
-  const activeAssignments = await db
-    .select({
-      phoneNumber: clientNumbers.phoneNumber,
-      clientId: clientNumbers.clientId,
-      assignedAt: clientNumbers.assignedAt,
-      companyName: clients.companyName,
-    })
-    .from(clientNumbers)
-    .innerJoin(clients, eq(clientNumbers.clientId, clients.id))
-    .where(isNull(clientNumbers.unassignedAt));
+  const [allNums, activeAssignments] = await Promise.all([
+    db
+      .select()
+      .from(runexisNumbers)
+      .where(or(eq(runexisNumbers.smsDomOut, true), eq(runexisNumbers.smsIntOut, true))),
+    db
+      .select({
+        phoneNumber: clientNumbers.phoneNumber,
+        clientId: clientNumbers.clientId,
+        assignedAt: clientNumbers.assignedAt,
+        companyName: clients.companyName,
+      })
+      .from(clientNumbers)
+      .innerJoin(clients, eq(clientNumbers.clientId, clients.id))
+      .where(isNull(clientNumbers.unassignedAt)),
+  ]);
 
   const assignMap = new Map(activeAssignments.map((a) => [a.phoneNumber, a]));
   const sendableNums = allNums.filter((n) => canSendSms(n));
@@ -392,11 +393,13 @@ export async function setClientNumbersInTx(
       );
   }
 
-  for (const phone of toAssign) {
-    await tx.insert(clientNumbers).values({
-      clientId,
-      phoneNumber: phone,
-    });
+  if (toAssign.length > 0) {
+    await tx.insert(clientNumbers).values(
+      toAssign.map((phone) => ({
+        clientId,
+        phoneNumber: phone,
+      })),
+    );
   }
 
   return uniquePhones;

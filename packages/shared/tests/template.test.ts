@@ -83,4 +83,34 @@ describe('template utilities', () => {
       missingVars: [],
     });
   });
+
+  it('prefers exact case match when columns collide by case (L6)', () => {
+    const result = renderTemplate('{{Name}} / {{name}}', {
+      Name: 'Анна',
+      name: 'Борис',
+    });
+    expect(result).toEqual({
+      text: 'Анна / Борис',
+      missingVars: [],
+    });
+  });
+
+  it('supports single curly braces inside XLSX column headers (L6)', () => {
+    expect(extractTemplateVariables('Сумма {{price {rub}}}, код {{{code}}}')).toEqual([
+      'price {rub}',
+      '{code}',
+    ]);
+    expect(hasTemplateVariables('Сумма {{price {rub}}}')).toBe(true);
+    expect(
+      renderTemplate('Сумма {{price {rub}}}, код {{{code}}}, ветка {{a{b}} / {{c}d}}', {
+        'price {rub}': '150',
+        '{code}': '42',
+        'a{b': 'X',
+        'c}d': 'Y',
+      }),
+    ).toEqual({
+      text: 'Сумма 150, код 42, ветка X / Y',
+      missingVars: [],
+    });
+  });
 });

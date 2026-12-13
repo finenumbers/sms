@@ -23,7 +23,6 @@
     --fn-warning-bg: #fef3c7;
     --fn-neutral: #52525b;
     --fn-neutral-bg: #f4f4f5;
-    --sidebar-width: 240px;
 
     /* Oat theme overrides */
     --font-sans: 'Golos Text Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -760,34 +759,6 @@ ot-tabs [role='tabpanel'][hidden] {
   display: none !important;
 }
 
-/* Fallback tab bar when managing tabs programmatically */
-.fn-tabs-bar {
-  display: flex;
-  gap: 6px;
-  border-bottom: 1px solid var(--fn-border);
-  margin-bottom: 16px;
-}
-
-.fn-tab-btn {
-  background: transparent;
-  border: none;
-  border-bottom: 2px solid transparent;
-  border-radius: 6px 6px 0 0;
-  padding: 9px 16px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--fn-muted);
-  cursor: pointer;
-  margin-bottom: -1px;
-}
-
-.fn-tab-btn[aria-selected='true'] {
-  color: var(--fn-ink);
-  font-weight: 600;
-  border-bottom-color: var(--fn-ink);
-  background: rgba(254, 231, 0, 0.22);
-}
-
 /* ============================================================
    SMS Calculator, Variable Chips, Dropzone, Summary KPIs
    ============================================================ */
@@ -1309,18 +1280,6 @@ table.fn-table.fn-table--fit .fn-carrier-gar {
   min-width: 200px;
 }
 
-.fn-pagination {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid #f4f4f5;
-  font-size: 12.5px;
-  color: var(--fn-muted);
-}
-
 .fn-infinite-footer {
   display: flex;
   align-items: center;
@@ -1542,22 +1501,6 @@ dialog.fn-dialog.fn-dialog--wide {
   font-size: 13px;
 }
 
-.fn-dir-tag {
-  display: inline-flex;
-  align-items: center;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.fn-dir-tag.is-out {
-  color: var(--fn-text);
-}
-
-.fn-dir-tag.is-in {
-  color: var(--fn-success);
-}
-
 dialog.fn-dialog::backdrop {
   background: rgba(24, 24, 27, 0.45);
   backdrop-filter: blur(2px);
@@ -1728,25 +1671,6 @@ dialog.fn-dialog::backdrop {
   word-break: break-all;
 }
 
-.fn-number-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: #f4f4f5;
-  border: 1px solid var(--fn-border);
-  font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.fn-number-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
 .fn-assigned-numbers {
   display: flex;
   flex-direction: column;
@@ -1866,15 +1790,13 @@ details.fn-details > *:not(summary) {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  ot-tabs [role='tablist'],
-  .fn-tabs-bar {
+  ot-tabs [role='tablist'] {
     overflow-x: auto;
     flex-wrap: nowrap;
     -webkit-overflow-scrolling: touch;
   }
 
-  ot-tabs [role='tab'],
-  .fn-tab-btn {
+  ot-tabs [role='tab'] {
     white-space: nowrap;
     flex-shrink: 0;
   }

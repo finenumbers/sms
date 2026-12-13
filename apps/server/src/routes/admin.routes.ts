@@ -55,6 +55,7 @@ import {
   buildWebhookUrls,
   getAdminSettings,
   getRawSettings,
+  getRemoteProviderWebhooks,
   regenerateWebhookSecret,
   updateAdminSettings,
 } from '../services/settings.service.js';
@@ -280,20 +281,17 @@ export function registerAdminRoutes(
       const adminId = request.adminAuth!.admin.id;
       const emailNorm = data.email.toLowerCase();
 
-      const [existingEmail] = await db
-        .select({ id: clientUsers.id })
-        .from(clientUsers)
-        .where(eq(clientUsers.email, emailNorm))
-        .limit(1);
+      const [[existingEmail], [tariff]] = await Promise.all([
+        db
+          .select({ id: clientUsers.id })
+          .from(clientUsers)
+          .where(eq(clientUsers.email, emailNorm))
+          .limit(1),
+        db.select().from(tariffs).where(eq(tariffs.id, data.tariffId)).limit(1),
+      ]);
       if (existingEmail) {
         throw conflict('Пользователь с таким email уже существует');
       }
-
-      const [tariff] = await db
-        .select()
-        .from(tariffs)
-        .where(eq(tariffs.id, data.tariffId))
-        .limit(1);
       if (!tariff) {
         throw badRequest('Выбранный тариф не найден');
       }
@@ -537,14 +535,16 @@ export function registerAdminRoutes(
 
     // ---- Tariffs ----
     adminScope.get('/api/admin/tariffs', async (): Promise<AdminTariffDto[]> => {
-      const allTariffs = await db.select().from(tariffs).orderBy(tariffs.id);
-      const counts = await db
-        .select({
-          tariffId: clients.tariffId,
-          count: sql<number>`count(*)::int`,
-        })
-        .from(clients)
-        .groupBy(clients.tariffId);
+      const [allTariffs, counts] = await Promise.all([
+        db.select().from(tariffs).orderBy(tariffs.id),
+        db
+          .select({
+            tariffId: clients.tariffId,
+            count: sql<number>`count(*)::int`,
+          })
+          .from(clients)
+          .groupBy(clients.tariffId),
+      ]);
 
       const countMap = new Map(counts.map((c) => [c.tariffId, Number(c.count)]));
 
@@ -624,16 +624,22 @@ export function registerAdminRoutes(
         );
       }
 
-      const [updated] = await db
-        .update(tariffs)
-        .set({
-          ...parsed.data,
-          allowIntl: nextAllowIntl,
-          priceIntlKopeks: nextAllowIntl ? nextPriceIntl : null,
-          updatedAt: new Date(),
-        })
-        .where(eq(tariffs.id, id))
-        .returning();
+      const [[updated], [clientsCountRow]] = await Promise.all([
+        db
+          .update(tariffs)
+          .set({
+            ...parsed.data,
+            allowIntl: nextAllowIntl,
+            priceIntlKopeks: nextAllowIntl ? nextPriceIntl : null,
+            updatedAt: new Date(),
+          })
+          .where(eq(tariffs.id, id))
+          .returning(),
+        db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(clients)
+          .where(eq(clients.tariffId, id)),
+      ]);
 
       return {
         id: updated.id,
@@ -642,6 +648,7 @@ export function registerAdminRoutes(
         priceIntlKopeks: updated.priceIntlKopeks,
         allowIntl: updated.allowIntl,
         isActive: updated.isActive,
+        clientsCount: Number(clientsCountRow?.count ?? 0),
         createdAt: updated.createdAt.toISOString(),
         updatedAt: updated.updatedAt.toISOString(),
       } satisfies AdminTariffDto;
@@ -744,29 +751,29 @@ export function registerAdminRoutes(
           : conditions;
         const dataWhereClause = dataConditions.length > 0 ? and(...dataConditions) : undefined;
 
-        const total: number | null = cursor
-          ? null
-          : (
-              await db
+        const [total, rawRows] = await Promise.all([
+          cursor
+            ? Promise.resolve<number | null>(null)
+            : db
                 .select({ count: sql<number>`count(*)::int` })
                 .from(balanceTransactions)
                 .where(whereClause)
-            )[0]?.count ?? 0;
-
-        const rawRows = await db
-          .select({
-            tx: balanceTransactions,
-            clientCompanyName: clients.companyName,
-            adminName: admins.fullName,
-            cursorTs: sql<string>`to_char(${balanceTransactions.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-          })
-          .from(balanceTransactions)
-          .innerJoin(clients, eq(balanceTransactions.clientId, clients.id))
-          .leftJoin(admins, eq(balanceTransactions.createdByAdminId, admins.id))
-          .where(dataWhereClause)
-          .orderBy(desc(balanceTransactions.createdAt), desc(balanceTransactions.id))
-          .limit(limit + 1)
-          .offset(offset);
+                .then((r) => r[0]?.count ?? 0),
+          db
+            .select({
+              tx: balanceTransactions,
+              clientCompanyName: clients.companyName,
+              adminName: admins.fullName,
+              cursorTs: sql<string>`to_char(${balanceTransactions.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+            })
+            .from(balanceTransactions)
+            .innerJoin(clients, eq(balanceTransactions.clientId, clients.id))
+            .leftJoin(admins, eq(balanceTransactions.createdByAdminId, admins.id))
+            .where(dataWhereClause)
+            .orderBy(desc(balanceTransactions.createdAt), desc(balanceTransactions.id))
+            .limit(limit + 1)
+            .offset(offset),
+        ]);
 
         const hasMore = rawRows.length > limit;
         const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
@@ -847,8 +854,17 @@ export function registerAdminRoutes(
     });
 
     // ---- Dynamic Settings & Diagnostics ----
-    adminScope.get('/api/admin/settings', async () => {
-      return getAdminSettings(db, registry, true);
+    adminScope.get('/api/admin/settings', async (request) => {
+      const q = request.query as { includeRemote?: string };
+      const includeRemote =
+        q.includeRemote === undefined
+          ? true
+          : !['false', '0', 'no'].includes(q.includeRemote.trim().toLowerCase());
+      return getAdminSettings(db, registry, includeRemote);
+    });
+
+    adminScope.get('/api/admin/settings/remote-webhooks', async () => {
+      return getRemoteProviderWebhooks(db, registry);
     });
 
     adminScope.put('/api/admin/settings', async (request) => {
@@ -934,24 +950,24 @@ export function registerAdminRoutes(
           ? sql`(${providerWebhookLogs.receivedAt}, ${providerWebhookLogs.id}) < (${cursor.ts}::timestamptz, ${cursor.id}::int)`
           : undefined;
 
-        const total: number | null = cursor
-          ? null
-          : (
-              await db
+        const [total, rawRows] = await Promise.all([
+          cursor
+            ? Promise.resolve<number | null>(null)
+            : db
                 .select({ count: sql<number>`count(*)::int` })
                 .from(providerWebhookLogs)
-            )[0]?.count ?? 0;
-
-        const rawRows = await db
-          .select({
-            log: providerWebhookLogs,
-            cursorTs: sql<string>`to_char(${providerWebhookLogs.receivedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-          })
-          .from(providerWebhookLogs)
-          .where(dataWhere)
-          .orderBy(desc(providerWebhookLogs.receivedAt), desc(providerWebhookLogs.id))
-          .limit(limit + 1)
-          .offset(offset);
+                .then((r) => r[0]?.count ?? 0),
+          db
+            .select({
+              log: providerWebhookLogs,
+              cursorTs: sql<string>`to_char(${providerWebhookLogs.receivedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+            })
+            .from(providerWebhookLogs)
+            .where(dataWhere)
+            .orderBy(desc(providerWebhookLogs.receivedAt), desc(providerWebhookLogs.id))
+            .limit(limit + 1)
+            .offset(offset),
+        ]);
 
         const hasMore = rawRows.length > limit;
         const rows = hasMore ? rawRows.slice(0, limit) : rawRows;

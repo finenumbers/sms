@@ -3,7 +3,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ExcelJS from 'exceljs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getInsecureProductionConfigWarnings, loadConfig } from '../src/config.js';
+import {
+  getInsecureProductionConfigWarnings,
+  loadConfig,
+  resetConfigForTests,
+} from '../src/config.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { LivePstnClient, PstnApiError } from '../src/integrations/pstn/pstn-client.js';
 import { LiveRunexisClient, RunexisApiError } from '../src/integrations/runexis/live-client.js';
@@ -440,6 +444,10 @@ describe('SlidingWindowRateLimiter & Production config warnings', () => {
     expect(limiter.consume('k1', 11_001).allowed).toBe(true);
   });
 
+  afterEach(() => {
+    resetConfigForTests();
+  });
+
   it('warns only in production when default/dev secrets or insecure cookies are active', () => {
     const devCfg = loadConfig({ NODE_ENV: 'development' });
     expect(getInsecureProductionConfigWarnings(devCfg)).toHaveLength(0);
@@ -486,6 +494,20 @@ describe('SlidingWindowRateLimiter & Production config warnings', () => {
       COOKIE_SECURE: 'true',
     });
     expect(getInsecureProductionConfigWarnings(safeProd)).toHaveLength(0);
+
+    // L4: case-insensitive boolean parsing for PSTN_ENABLED and ENABLE_WORKERS
+    expect(loadConfig({ NODE_ENV: 'test', PSTN_ENABLED: 'FALSE', ENABLE_WORKERS: 'False' })).toMatchObject({
+      PSTN_ENABLED: false,
+      ENABLE_WORKERS: false,
+    });
+    expect(loadConfig({ NODE_ENV: 'test', PSTN_ENABLED: '0', ENABLE_WORKERS: 'off' })).toMatchObject({
+      PSTN_ENABLED: false,
+      ENABLE_WORKERS: false,
+    });
+    expect(loadConfig({ NODE_ENV: 'test', PSTN_ENABLED: 'TRUE', ENABLE_WORKERS: '1' })).toMatchObject({
+      PSTN_ENABLED: true,
+      ENABLE_WORKERS: true,
+    });
   });
 });
 

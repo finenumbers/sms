@@ -955,6 +955,12 @@ export async function launchCampaign(
   const totalEstimatedCost = prepared.reduce((acc, item) => acc + item.costKopeks, 0);
   const explicitCampaignName = params.name?.trim() || '';
   const expiresAt = new Date(Date.now() + settings.dlrTtlHours * 3600 * 1000);
+  // Pre-generate UUIDs before acquiring the client row lock to minimize lock hold duration
+  const preparedWithIds = prepared.map((item) => ({
+    ...item,
+    id: crypto.randomUUID(),
+  }));
+  const messageIds = preparedWithIds.map((item) => item.id);
 
   const created = await db.transaction(async (tx) => {
     const lockedClient = await lockClientForUpdate(tx, params.clientId);
@@ -990,7 +996,7 @@ export async function launchCampaign(
     let effectiveTotalEstimatedCost = totalEstimatedCost;
     if (txPricePerPdu !== pricePerPdu) {
       effectiveTotalEstimatedCost = 0;
-      for (const item of prepared) {
+      for (const item of preparedWithIds) {
         item.pricePerPduKopeks = txPricePerPdu;
         item.costKopeks = calculateSmsCostKopeks(item.estimatedPdu, txPricePerPdu);
         effectiveTotalEstimatedCost += item.costKopeks;
@@ -998,9 +1004,10 @@ export async function launchCampaign(
     }
 
     if (lockedClient.availableKopeks < effectiveTotalEstimatedCost) {
-      throw badRequest(
-        'Недостаточно доступных средств на балансе для запуска рассылки',
+      throw new AppError(
+        402,
         'INSUFFICIENT_BALANCE',
+        'Недостаточно доступных средств на балансе для запуска рассылки',
         {
           requiredKopeks: effectiveTotalEstimatedCost,
           availableKopeks: lockedClient.availableKopeks,
@@ -1027,20 +1034,12 @@ export async function launchCampaign(
         sourceFilename: upload.filename,
         status: 'processing',
         totalRows,
-        validRows: prepared.length,
+        validRows: preparedWithIds.length,
         skippedRows,
         totalPduEstimated,
         estimatedCostKopeks: effectiveTotalEstimatedCost,
       })
       .returning();
-
-    if (upload.sourceFileBuffer && upload.sourceFileBuffer.length > 0) {
-      await tx.insert(campaignSourceFiles).values({
-        campaignId: campaign.id,
-        filename: upload.filename || `campaign-${campaign.id}-source.xlsx`,
-        fileData: upload.sourceFileBuffer,
-      });
-    }
 
     const nextHeld = lockedClient.heldKopeks + effectiveTotalEstimatedCost;
     await tx
@@ -1051,13 +1050,7 @@ export async function launchCampaign(
       })
       .where(eq(clients.id, params.clientId));
 
-    const preparedWithIds = prepared.map((item) => ({
-      ...item,
-      id: crypto.randomUUID(),
-    }));
-
-    const messageIds = preparedWithIds.map((item) => item.id);
-    const batchChunkSize = 500;
+    const batchChunkSize = 1000;
     let runningHeld = lockedClient.heldKopeks;
 
     for (let i = 0; i < preparedWithIds.length; i += batchChunkSize) {
@@ -1113,6 +1106,23 @@ export async function launchCampaign(
   });
 
   committed = true;
+
+  // Store the original XLSX source file AFTER releasing the client FOR UPDATE lock
+  if (upload.sourceFileBuffer && upload.sourceFileBuffer.length > 0) {
+    try {
+      await db.insert(campaignSourceFiles).values({
+        campaignId: created.campaign.id,
+        filename: upload.filename || `campaign-${created.campaign.id}-source.xlsx`,
+        fileData: upload.sourceFileBuffer,
+      });
+    } catch (sourceErr) {
+      console.error(
+        `Failed to persist source XLSX file for campaign #${created.campaign.id}:`,
+        sourceErr,
+      );
+    }
+  }
+
   uploadStore.delete(params.uploadId);
 
   if (created.messageIds.length > 0) {
@@ -1935,23 +1945,54 @@ export async function syncStatisticsFromProvider(
 export async function cleanupExpiredSessionsAndOldWebhooks(
   db: Database,
   webhookRetentionDays = 30,
+  options: { batchSize?: number; maxBatches?: number } = {},
 ): Promise<{ deletedSessions: number; deletedWebhookLogs: number }> {
   const now = new Date();
   const webhookCutoff = new Date(now.getTime() - webhookRetentionDays * 24 * 60 * 60 * 1000);
+  const batchSize = Math.max(1, Math.min(5_000, Math.floor(options.batchSize ?? 1_000)));
+  const maxBatches = Math.max(1, Math.min(200, Math.floor(options.maxBatches ?? 20)));
 
-  const deletedSessionsRows = await db
-    .delete(sessions)
-    .where(lt(sessions.expiresAt, now))
-    .returning({ id: sessions.id });
+  let deletedSessions = 0;
+  for (let i = 0; i < maxBatches; i += 1) {
+    const res = await db.execute(sql`
+      WITH batch AS (
+        SELECT id
+        FROM sessions
+        WHERE expires_at < ${now}
+        ORDER BY expires_at ASC
+        LIMIT ${batchSize}
+      )
+      DELETE FROM sessions s
+      USING batch
+      WHERE s.id = batch.id
+    `);
+    const count = Number(res.rowCount ?? 0);
+    deletedSessions += count;
+    if (count < batchSize) break;
+  }
 
-  const deletedWebhookRows = await db
-    .delete(providerWebhookLogs)
-    .where(lt(providerWebhookLogs.receivedAt, webhookCutoff))
-    .returning({ id: providerWebhookLogs.id });
+  let deletedWebhookLogs = 0;
+  for (let i = 0; i < maxBatches; i += 1) {
+    const res = await db.execute(sql`
+      WITH batch AS (
+        SELECT id
+        FROM provider_webhook_logs
+        WHERE received_at < ${webhookCutoff}
+        ORDER BY received_at ASC, id ASC
+        LIMIT ${batchSize}
+      )
+      DELETE FROM provider_webhook_logs p
+      USING batch
+      WHERE p.id = batch.id
+    `);
+    const count = Number(res.rowCount ?? 0);
+    deletedWebhookLogs += count;
+    if (count < batchSize) break;
+  }
 
   return {
-    deletedSessions: deletedSessionsRows.length,
-    deletedWebhookLogs: deletedWebhookRows.length,
+    deletedSessions,
+    deletedWebhookLogs,
   };
 }
 
@@ -2059,15 +2100,23 @@ export async function expireStaleHolds(db: Database): Promise<{ expiredCount: nu
   return { expiredCount };
 }
 
-function parseDateFilterBound(raw: string | undefined, endOfDay: boolean): Date | null {
+function parseDateFilterBound(
+  raw: string | undefined,
+  endOfDay: boolean,
+): { date: Date; exclusive: boolean } | null {
   if (!raw || !raw.trim()) return null;
   const trimmed = raw.trim();
-  const normalized =
-    /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
-      ? `${trimmed}${endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z'}`
-      : trimmed;
-  const d = new Date(normalized);
-  return Number.isNaN(d.getTime()) ? null : d;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const startUtc = new Date(`${trimmed}T00:00:00.000Z`);
+    if (Number.isNaN(startUtc.getTime())) return null;
+    if (endOfDay) {
+      // Use exclusive < nextDay 00:00:00.000Z to avoid a 999µs gap on TIMESTAMPTZ values
+      return { date: new Date(startUtc.getTime() + 86_400_000), exclusive: true };
+    }
+    return { date: startUtc, exclusive: false };
+  }
+  const d = new Date(trimmed);
+  return Number.isNaN(d.getTime()) ? null : { date: d, exclusive: false };
 }
 
 export async function queryClientOutgoing(
@@ -2095,13 +2144,17 @@ export async function queryClientOutgoing(
   const offset = cursor ? 0 : (page - 1) * limit;
 
   const conditions = [eq(outgoingMessages.clientId, clientId)];
-  const fromDate = parseDateFilterBound(filters.from, false);
-  if (fromDate) {
-    conditions.push(gte(outgoingMessages.createdAt, fromDate));
+  const fromBound = parseDateFilterBound(filters.from, false);
+  if (fromBound) {
+    conditions.push(gte(outgoingMessages.createdAt, fromBound.date));
   }
-  const toDate = parseDateFilterBound(filters.to, true);
-  if (toDate) {
-    conditions.push(lte(outgoingMessages.createdAt, toDate));
+  const toBound = parseDateFilterBound(filters.to, true);
+  if (toBound) {
+    conditions.push(
+      toBound.exclusive
+        ? lt(outgoingMessages.createdAt, toBound.date)
+        : lte(outgoingMessages.createdAt, toBound.date),
+    );
   }
   if (filters.sender) {
     const raw = filters.sender.trim();
@@ -2145,27 +2198,27 @@ export async function queryClientOutgoing(
       ]
     : conditions;
 
-  const total: number | null = cursor
-    ? null
-    : (
-        await db
+  const [total, rawRows] = await Promise.all([
+    cursor
+      ? Promise.resolve<number | null>(null)
+      : db
           .select({ count: sql<number>`count(*)::int` })
           .from(outgoingMessages)
           .where(whereClause)
-      )[0]?.count ?? 0;
-
-  const rawRows = await db
-    .select({
-      msg: outgoingMessages,
-      campaignName: campaigns.name,
-      cursorTs: sql<string>`to_char(${outgoingMessages.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-    })
-    .from(outgoingMessages)
-    .leftJoin(campaigns, eq(outgoingMessages.campaignId, campaigns.id))
-    .where(and(...dataConditions))
-    .orderBy(desc(outgoingMessages.createdAt), desc(outgoingMessages.id))
-    .limit(limit + 1)
-    .offset(offset);
+          .then((r) => r[0]?.count ?? 0),
+    db
+      .select({
+        msg: outgoingMessages,
+        campaignName: campaigns.name,
+        cursorTs: sql<string>`to_char(${outgoingMessages.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+      })
+      .from(outgoingMessages)
+      .leftJoin(campaigns, eq(outgoingMessages.campaignId, campaigns.id))
+      .where(and(...dataConditions))
+      .orderBy(desc(outgoingMessages.createdAt), desc(outgoingMessages.id))
+      .limit(limit + 1)
+      .offset(offset),
+  ]);
 
   const hasMore = rawRows.length > limit;
   const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
@@ -2231,13 +2284,17 @@ export async function queryClientIncoming(
   const offset = cursor ? 0 : (page - 1) * limit;
 
   const conditions = [eq(incomingMessages.clientId, clientId)];
-  const fromDate = parseDateFilterBound(filters.from, false);
-  if (fromDate) {
-    conditions.push(gte(incomingMessages.receivedAt, fromDate));
+  const fromBound = parseDateFilterBound(filters.from, false);
+  if (fromBound) {
+    conditions.push(gte(incomingMessages.receivedAt, fromBound.date));
   }
-  const toDate = parseDateFilterBound(filters.to, true);
-  if (toDate) {
-    conditions.push(lte(incomingMessages.receivedAt, toDate));
+  const toBound = parseDateFilterBound(filters.to, true);
+  if (toBound) {
+    conditions.push(
+      toBound.exclusive
+        ? lt(incomingMessages.receivedAt, toBound.date)
+        : lte(incomingMessages.receivedAt, toBound.date),
+    );
   }
   if (filters.receiver) {
     conditions.push(eq(incomingMessages.receiverNumber, filters.receiver.replace(/\D/g, '')));
@@ -2269,25 +2326,25 @@ export async function queryClientIncoming(
       ]
     : conditions;
 
-  const total: number | null = cursor
-    ? null
-    : (
-        await db
+  const [total, rawRows] = await Promise.all([
+    cursor
+      ? Promise.resolve<number | null>(null)
+      : db
           .select({ count: sql<number>`count(*)::int` })
           .from(incomingMessages)
           .where(whereClause)
-      )[0]?.count ?? 0;
-
-  const rawRows = await db
-    .select({
-      msg: incomingMessages,
-      cursorTs: sql<string>`to_char(${incomingMessages.receivedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-    })
-    .from(incomingMessages)
-    .where(and(...dataConditions))
-    .orderBy(desc(incomingMessages.receivedAt), desc(incomingMessages.id))
-    .limit(limit + 1)
-    .offset(offset);
+          .then((r) => r[0]?.count ?? 0),
+    db
+      .select({
+        msg: incomingMessages,
+        cursorTs: sql<string>`to_char(${incomingMessages.receivedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+      })
+      .from(incomingMessages)
+      .where(and(...dataConditions))
+      .orderBy(desc(incomingMessages.receivedAt), desc(incomingMessages.id))
+      .limit(limit + 1)
+      .offset(offset),
+  ]);
 
   const hasMore = rawRows.length > limit;
   const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
@@ -2467,12 +2524,11 @@ export async function getClientCampaignSourceFile(
   return { filename, data };
 }
 
-export async function getClientCampaignReportData(
+export async function prepareClientCampaignReport(
   db: Database,
   clientId: number,
   campaignId: number,
-  options: { pstnProvider?: PstnLookupProvider; maxLivePstnLookups?: number } = {},
-): Promise<{ campaign: ClientCampaignDto; items: ClientOutgoingMessageDto[] }> {
+): Promise<ClientCampaignDto> {
   const campaign = await getClientCampaignWithProgress(db, clientId, campaignId);
   const pendingCount = (campaign.queuedCount ?? 0) + (campaign.sentCount ?? 0);
   const terminalCount =
@@ -2488,38 +2544,105 @@ export async function getClientCampaignReportData(
     throw conflict('Отчёт формируется после завершения всех отправок рассылки');
   }
 
-  const rows = await db
-    .select()
-    .from(outgoingMessages)
-    .where(
-      and(eq(outgoingMessages.clientId, clientId), eq(outgoingMessages.campaignId, campaignId)),
-    )
-    .orderBy(asc(outgoingMessages.createdAt), asc(outgoingMessages.id));
+  return campaign;
+}
 
-  const items = rows.map((r) => toClientOutgoingDto(r, campaign.name));
+export async function* streamClientCampaignReportMessages(
+  db: Database,
+  clientId: number,
+  campaignId: number,
+  campaignName: string,
+  options: {
+    pstnProvider?: PstnLookupProvider;
+    maxLivePstnLookups?: number;
+    chunkSize?: number;
+  } = {},
+): AsyncGenerator<ClientOutgoingMessageDto, void, void> {
+  const chunkSize = Math.max(50, Math.min(2_000, Math.floor(options.chunkSize ?? 1_000)));
+  let remainingLiveLookups = Math.max(0, Math.floor(options.maxLivePstnLookups ?? 30));
+  let lastCursor: { ts: string; id: string } | null = null;
 
-  const unresolved = items.filter((item) => item.direction === 'ru' && !item.recipientOperator);
-  if (unresolved.length > 0) {
-    const carrierMap = await lookupPhoneCarriersBatch(
-      db,
-      unresolved.map((u) => u.recipientNumber),
-      {
-        provider: options.pstnProvider,
-        maxLiveLookups: options.maxLivePstnLookups ?? 30,
-      },
-    );
-    const updates: Array<{ id: string; operator: string; gar: string | null }> = [];
-    for (const item of unresolved) {
-      const info = carrierMap.get(item.recipientNumber);
-      if (info?.found && info.operator) {
-        item.recipientOperator = info.operator;
-        item.recipientGar = info.garTerritory;
-        updates.push({ id: item.id, operator: info.operator, gar: info.garTerritory });
-      }
+  while (true) {
+    const conditions: SQL[] = [
+      eq(outgoingMessages.clientId, clientId),
+      eq(outgoingMessages.campaignId, campaignId),
+    ];
+    if (lastCursor) {
+      conditions.push(
+        sql`(${outgoingMessages.createdAt}, ${outgoingMessages.id}) > (${lastCursor.ts}::timestamptz, ${lastCursor.id}::uuid)`,
+      );
     }
-    await backfillOutgoingCarriers(db, updates);
-  }
 
+    const rawRows = await db
+      .select({
+        msg: outgoingMessages,
+        cursorTs: sql<string>`to_char(${outgoingMessages.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+      })
+      .from(outgoingMessages)
+      .where(and(...conditions))
+      .orderBy(asc(outgoingMessages.createdAt), asc(outgoingMessages.id))
+      .limit(chunkSize);
+
+    if (rawRows.length === 0) break;
+
+    const items = rawRows.map((r) => toClientOutgoingDto(r.msg, campaignName));
+    const unresolved = items.filter((item) => item.direction === 'ru' && !item.recipientOperator);
+    if (unresolved.length > 0) {
+      const uniqueUnresolved = new Set(unresolved.map((u) => u.recipientNumber));
+      const chunkLiveCap = remainingLiveLookups;
+      const carrierMap = await lookupPhoneCarriersBatch(
+        db,
+        Array.from(uniqueUnresolved),
+        {
+          provider: options.pstnProvider,
+          maxLiveLookups: chunkLiveCap,
+          cacheOnly: chunkLiveCap <= 0,
+        },
+      );
+      const updates: Array<{ id: string; operator: string; gar: string | null }> = [];
+      let resolvedCount = 0;
+      for (const item of unresolved) {
+        const info = carrierMap.get(item.recipientNumber);
+        if (info?.found && info.operator) {
+          item.recipientOperator = info.operator;
+          item.recipientGar = info.garTerritory;
+          updates.push({ id: item.id, operator: info.operator, gar: info.garTerritory });
+          resolvedCount += 1;
+        }
+      }
+      if (chunkLiveCap > 0 && resolvedCount > 0) {
+        remainingLiveLookups = Math.max(0, remainingLiveLookups - Math.min(chunkLiveCap, uniqueUnresolved.size));
+      }
+      await backfillOutgoingCarriers(db, updates);
+    }
+
+    for (const item of items) {
+      yield item;
+    }
+
+    if (rawRows.length < chunkSize) break;
+    const tail = rawRows[rawRows.length - 1];
+    lastCursor = { ts: tail.cursorTs, id: tail.msg.id };
+  }
+}
+
+export async function getClientCampaignReportData(
+  db: Database,
+  clientId: number,
+  campaignId: number,
+  options: { pstnProvider?: PstnLookupProvider; maxLivePstnLookups?: number } = {},
+): Promise<{ campaign: ClientCampaignDto; items: ClientOutgoingMessageDto[] }> {
+  const campaign = await prepareClientCampaignReport(db, clientId, campaignId);
+  const items: ClientOutgoingMessageDto[] = [];
+  for await (const item of streamClientCampaignReportMessages(
+    db,
+    clientId,
+    campaignId,
+    campaign.name,
+    options,
+  )) {
+    items.push(item);
+  }
   return { campaign, items };
 }
 
@@ -2580,8 +2703,8 @@ export async function queryAdminSmsTasks(
     filters.clientId <= MAX_INT4
       ? filters.clientId
       : undefined;
-  const fromDate = parseDateFilterBound(filters.from, false);
-  const toDate = parseDateFilterBound(filters.to, true);
+  const fromBound = parseDateFilterBound(filters.from, false);
+  const toBound = parseDateFilterBound(filters.to, true);
   const rawSearch = filters.search?.trim() || '';
   const hasSearch = rawSearch.length > 0;
   const searchPattern = hasSearch ? `%${rawSearch}%` : '';
@@ -2597,11 +2720,15 @@ export async function queryAdminSmsTasks(
   if (validStatus && validStatus !== 'received') {
     omBaseParts.push(sql`om.status = ${validStatus}`);
   }
-  if (fromDate) {
-    omBaseParts.push(sql`om.created_at >= ${fromDate}`);
+  if (fromBound) {
+    omBaseParts.push(sql`om.created_at >= ${fromBound.date}`);
   }
-  if (toDate) {
-    omBaseParts.push(sql`om.created_at <= ${toDate}`);
+  if (toBound) {
+    omBaseParts.push(
+      toBound.exclusive
+        ? sql`om.created_at < ${toBound.date}`
+        : sql`om.created_at <= ${toBound.date}`,
+    );
   }
   if (hasSearch) {
     omBaseParts.push(sql`(
@@ -2618,11 +2745,15 @@ export async function queryAdminSmsTasks(
   if (clientIdFilter !== undefined) {
     imBaseParts.push(sql`im.client_id = ${clientIdFilter}`);
   }
-  if (fromDate) {
-    imBaseParts.push(sql`im.received_at >= ${fromDate}`);
+  if (fromBound) {
+    imBaseParts.push(sql`im.received_at >= ${fromBound.date}`);
   }
-  if (toDate) {
-    imBaseParts.push(sql`im.received_at <= ${toDate}`);
+  if (toBound) {
+    imBaseParts.push(
+      toBound.exclusive
+        ? sql`im.received_at < ${toBound.date}`
+        : sql`im.received_at <= ${toBound.date}`,
+    );
   }
   if (hasSearch) {
     imBaseParts.push(sql`(
@@ -3038,25 +3169,6 @@ export async function getAdminSmsTaskDetail(
     }
     const { msg } = row;
 
-    const events = await db
-      .select()
-      .from(smsProcedureEvents)
-      .where(
-        msg.providerMessageId
-          ? or(
-              eq(smsProcedureEvents.outgoingMessageId, msg.id),
-              eq(smsProcedureEvents.providerMessageId, msg.providerMessageId),
-            )
-          : eq(smsProcedureEvents.outgoingMessageId, msg.id),
-      )
-      .orderBy(asc(smsProcedureEvents.createdAt), asc(smsProcedureEvents.id));
-
-    const txRows = await db
-      .select()
-      .from(balanceTransactions)
-      .where(eq(balanceTransactions.outgoingMessageId, msg.id))
-      .orderBy(asc(balanceTransactions.createdAt), asc(balanceTransactions.id));
-
     // Match related webhooks (both parsed & unparsed) by providerMessageId or recipient phone in procedure window
     const windowStart = new Date(msg.createdAt.getTime() - 2 * 60 * 1000);
     const windowEnd = new Date(
@@ -3085,60 +3197,49 @@ export async function getAdminSmsTaskDetail(
       );
     }
 
-    const relatedWebhookRows =
-      webhookMatchConditions.length > 0
-        ? await db
-            .select()
-            .from(providerWebhookLogs)
-            .where(or(...webhookMatchConditions))
-            .orderBy(desc(providerWebhookLogs.receivedAt))
-            .limit(50)
-        : [];
-
-    // Safely query pg-boss queue & archive job(s) filtered by sms.send / sms.reconcile-sent if boss schema is initialized
-    let queueJobs: AdminQueueJobDto[] = [];
-    try {
-      const schemaIdent = normalizeBossSchemaIdent(options.bossSchema);
-      const bossTablesRes = await db.execute(sql`
-        SELECT
-          to_regclass(${`${schemaIdent}.job`})::text AS job_tbl,
-          to_regclass(${`${schemaIdent}.archive`})::text AS archive_tbl
-      `);
-      const bossTables = bossTablesRes.rows[0] as
-        | { job_tbl?: string | null; archive_tbl?: string | null }
-        | undefined;
-
-      const jobBranches: SQL[] = [];
-      if (bossTables?.job_tbl) {
-        const jobTableRef = sql.raw(`"${schemaIdent}".job`);
-        jobBranches.push(sql`
-          SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
-          FROM ${jobTableRef}
-          WHERE (
-            name = 'sms.send'
-            AND COALESCE(singleton_key, data->>'messageId') = ${msg.id}
-          ) OR (
-            name = 'sms.reconcile-sent'
-            AND COALESCE(singleton_key, data->>'outgoingMessageId') = ${msg.id}
-          )
+    const fetchQueueJobs = async (): Promise<AdminQueueJobDto[]> => {
+      try {
+        const schemaIdent = normalizeBossSchemaIdent(options.bossSchema);
+        const bossTablesRes = await db.execute(sql`
+          SELECT
+            to_regclass(${`${schemaIdent}.job`})::text AS job_tbl,
+            to_regclass(${`${schemaIdent}.archive`})::text AS archive_tbl
         `);
-      }
-      if (bossTables?.archive_tbl) {
-        const archiveTableRef = sql.raw(`"${schemaIdent}".archive`);
-        jobBranches.push(sql`
-          SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
-          FROM ${archiveTableRef}
-          WHERE (
-            name = 'sms.send'
-            AND COALESCE(singleton_key, data->>'messageId') = ${msg.id}
-          ) OR (
-            name = 'sms.reconcile-sent'
-            AND COALESCE(singleton_key, data->>'outgoingMessageId') = ${msg.id}
-          )
-        `);
-      }
+        const bossTables = bossTablesRes.rows[0] as
+          | { job_tbl?: string | null; archive_tbl?: string | null }
+          | undefined;
 
-      if (jobBranches.length > 0) {
+        const jobBranches: SQL[] = [];
+        if (bossTables?.job_tbl) {
+          const jobTableRef = sql.raw(`"${schemaIdent}".job`);
+          jobBranches.push(sql`
+            SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
+            FROM ${jobTableRef}
+            WHERE (
+              name = 'sms.send'
+              AND COALESCE(singleton_key, data->>'messageId') = ${msg.id}
+            ) OR (
+              name = 'sms.reconcile-sent'
+              AND COALESCE(singleton_key, data->>'outgoingMessageId') = ${msg.id}
+            )
+          `);
+        }
+        if (bossTables?.archive_tbl) {
+          const archiveTableRef = sql.raw(`"${schemaIdent}".archive`);
+          jobBranches.push(sql`
+            SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
+            FROM ${archiveTableRef}
+            WHERE (
+              name = 'sms.send'
+              AND COALESCE(singleton_key, data->>'messageId') = ${msg.id}
+            ) OR (
+              name = 'sms.reconcile-sent'
+              AND COALESCE(singleton_key, data->>'outgoingMessageId') = ${msg.id}
+            )
+          `);
+        }
+
+        if (jobBranches.length === 0) return [];
         const jobRes = await db.execute(sql`
           SELECT * FROM (
             ${sql.join(jobBranches, sql` UNION ALL `)}
@@ -3146,7 +3247,7 @@ export async function getAdminSmsTaskDetail(
           ORDER BY created_on DESC
           LIMIT 10
         `);
-        queueJobs = (
+        return (
           jobRes.rows as Array<{
             id: string;
             name: string;
@@ -3171,10 +3272,42 @@ export async function getAdminSmsTaskDetail(
           data: j.data,
           output: j.output,
         }));
+      } catch {
+        return [];
       }
-    } catch {
-      queueJobs = [];
-    }
+    };
+
+    const [events, txRows, relatedWebhookRows, queueJobs] = await Promise.all([
+      db
+        .select()
+        .from(smsProcedureEvents)
+        .where(
+          and(
+            eq(smsProcedureEvents.direction, 'outgoing'),
+            msg.providerMessageId
+              ? or(
+                  eq(smsProcedureEvents.outgoingMessageId, msg.id),
+                  eq(smsProcedureEvents.providerMessageId, msg.providerMessageId),
+                )
+              : eq(smsProcedureEvents.outgoingMessageId, msg.id),
+          ),
+        )
+        .orderBy(asc(smsProcedureEvents.createdAt), asc(smsProcedureEvents.id)),
+      db
+        .select()
+        .from(balanceTransactions)
+        .where(eq(balanceTransactions.outgoingMessageId, msg.id))
+        .orderBy(asc(balanceTransactions.createdAt), asc(balanceTransactions.id)),
+      webhookMatchConditions.length > 0
+        ? db
+            .select()
+            .from(providerWebhookLogs)
+            .where(or(...webhookMatchConditions))
+            .orderBy(desc(providerWebhookLogs.receivedAt))
+            .limit(50)
+        : Promise.resolve([]),
+      fetchQueueJobs(),
+    ]);
 
     let recipientOperator = msg.recipientOperator ?? null;
     let recipientGar = msg.recipientGar ?? null;
@@ -3283,17 +3416,6 @@ export async function getAdminSmsTaskDetail(
   }
   const { msg } = row;
 
-  const events = await db
-    .select()
-    .from(smsProcedureEvents)
-    .where(
-      or(
-        eq(smsProcedureEvents.incomingMessageId, msg.id),
-        eq(smsProcedureEvents.providerMessageId, msg.providerMessageId),
-      ),
-    )
-    .orderBy(asc(smsProcedureEvents.createdAt), asc(smsProcedureEvents.id));
-
   const windowStart = new Date(msg.receivedAt.getTime() - 15 * 60 * 1000);
   const windowEnd = new Date(msg.receivedAt.getTime() + 15 * 60 * 1000);
   const recvTail = msg.receiverNumber.slice(-10);
@@ -3317,16 +3439,30 @@ export async function getAdminSmsTaskDetail(
     );
   }
 
-  const relatedWebhookRows = await db
-    .select()
-    .from(providerWebhookLogs)
-    .where(or(...webhookConditions))
-    .orderBy(desc(providerWebhookLogs.receivedAt))
-    .limit(50);
-
-  const senderCarrier = await lookupPhoneCarrier(db, msg.senderNumber, {
-    provider: options.pstnProvider,
-  });
+  const [events, relatedWebhookRows, senderCarrier] = await Promise.all([
+    db
+      .select()
+      .from(smsProcedureEvents)
+      .where(
+        and(
+          eq(smsProcedureEvents.direction, 'incoming'),
+          or(
+            eq(smsProcedureEvents.incomingMessageId, msg.id),
+            eq(smsProcedureEvents.providerMessageId, msg.providerMessageId),
+          ),
+        ),
+      )
+      .orderBy(asc(smsProcedureEvents.createdAt), asc(smsProcedureEvents.id)),
+    db
+      .select()
+      .from(providerWebhookLogs)
+      .where(or(...webhookConditions))
+      .orderBy(desc(providerWebhookLogs.receivedAt))
+      .limit(50),
+    lookupPhoneCarrier(db, msg.senderNumber, {
+      provider: options.pstnProvider,
+    }),
+  ]);
 
   return {
     kind: 'incoming',

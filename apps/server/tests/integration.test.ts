@@ -3,7 +3,7 @@ import { analyzeSmsText } from '@finenumbers/shared';
 import ExcelJS from 'exceljs';
 import { eq, sql } from 'drizzle-orm';
 import type { Pool } from 'pg';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type AppInstance } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { createIsolatedDb, type Database } from '../src/db/client.js';
@@ -5301,5 +5301,324 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       payload: { phones: ['79991112233'] },
     });
     expect(throttledPstn.statusCode).toBe(429);
+  });
+
+  it('closes Wave 4 tail items: M3 dropped indexes, M4 batched cleanup/report, L1 402, L2 date/direction, L3 non-blocking settings, L4 no-store, L5 maxSmsPdu, L7 tariff clientsCount', async () => {
+    // ---- M3: Verify 6 redundant indexes are dropped by migration ----
+    const redundantRes = await pool!.query<{ indexname: string }>(`
+      SELECT indexname
+      FROM pg_indexes
+      WHERE schemaname = 'public'
+        AND indexname IN (
+          'idx_campaigns_client_created',
+          'idx_outgoing_client_created',
+          'idx_incoming_client_received',
+          'idx_balance_tx_client_created',
+          'idx_webhook_logs_received_at',
+          'idx_pstn_range_cache_lookup'
+        )
+    `);
+    expect(redundantRes.rows).toHaveLength(0);
+
+    const adminAuth = await loginAsAdmin();
+
+    // ---- L4: Cache-Control: no-store on /api/admin/* ----
+    const adminTariffsRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/tariffs',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(adminTariffsRes.statusCode).toBe(200);
+    expect(adminTariffsRes.headers['cache-control']).toBe('no-store');
+
+    // ---- L3: GET /api/admin/settings?includeRemote=false skips provider call & /remote-webhooks returns remote ----
+    const getSmsSettingsSpy = vi.spyOn(fakeProvider, 'getSmsSettings');
+    const fastSettingsRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/settings?includeRemote=false',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(fastSettingsRes.statusCode).toBe(200);
+    expect(getSmsSettingsSpy).not.toHaveBeenCalled();
+    expect(fastSettingsRes.json().runexisCurrentHookUrl).toBeUndefined();
+
+    const remoteWebhooksRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/settings/remote-webhooks',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(remoteWebhooksRes.statusCode).toBe(200);
+    expect(getSmsSettingsSpy).toHaveBeenCalledTimes(1);
+    expect(remoteWebhooksRes.json()).toHaveProperty('runexisWebhooksFetchError', null);
+    getSmsSettingsSpy.mockRestore();
+
+    // Seed tariff + client + number
+    const [tariff] = await db
+      .insert(tariffs)
+      .values({ name: 'Tail Test Tariff', priceRuKopeks: 500, allowIntl: false, isActive: true })
+      .returning();
+    const [client] = await db
+      .insert(clients)
+      .values({
+        companyName: 'Tail Test Co',
+        contactName: 'Tester',
+        tariffId: tariff.id,
+        balanceKopeks: 100, // deliberately insufficient for 1 SMS (500 kopeks)
+        heldKopeks: 0,
+        isActive: true,
+      })
+      .returning();
+    await db.insert(clientUsers).values({
+      clientId: client.id,
+      email: 'tail@finenumbers.test',
+      passwordHash: await hashPassword('TailPass123!'),
+      fullName: 'Tail User',
+      isActive: true,
+    });
+    await db.insert(runexisNumbers).values({
+      phoneNumber: '79005554433',
+      smsDomOut: true,
+      smsIn: true,
+    });
+    await db.insert(clientNumbers).values({ clientId: client.id, phoneNumber: '79005554433' });
+
+    // ---- L7: PATCH /api/admin/tariffs/:id returns clientsCount ----
+    const patchTariffRes = await instance!.app.inject({
+      method: 'PATCH',
+      url: `/api/admin/tariffs/${tariff.id}`,
+      headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+      payload: { name: 'Tail Test Tariff Updated' },
+    });
+    expect(patchTariffRes.statusCode).toBe(200);
+    expect(patchTariffRes.json().clientsCount).toBe(1);
+
+    const clientAuth = await loginAsClient('tail@finenumbers.test', 'TailPass123!');
+
+    // ---- L4 + L5: Cache-Control: no-store on /api/client/* and maxSmsPdu on /api/auth/me ----
+    const meRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(meRes.statusCode).toBe(200);
+    expect(meRes.headers['cache-control']).toBe('no-store');
+    expect(typeof meRes.json().maxSmsPdu).toBe('number');
+
+    const balRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/balance',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(balRes.statusCode).toBe(200);
+    expect(balRes.headers['cache-control']).toBe('no-store');
+
+    // ---- L1: launchCampaign returns HTTP 402 on INSUFFICIENT_BALANCE (consistent with sendSingleSms) ----
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Sheet1');
+    ws.addRow(['phone', 'name']);
+    ws.addRow(['79991112233', 'Иван']);
+    const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+    const parsedUpload = await parseXlsxUpload(db, {
+      clientId: client.id,
+      filename: 'tail.xlsx',
+      buffer: xlsxBuf,
+    });
+
+    const lowBalLaunch = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/launch',
+      headers: { cookie: clientAuth.cookie, 'x-csrf-token': clientAuth.csrfToken },
+      payload: {
+        uploadId: parsedUpload.uploadId,
+        name: 'Low Balance Campaign',
+        senderNumber: '79005554433',
+        phoneColumn: 'phone',
+        templateText: 'Привет, {{name}}!',
+      },
+    });
+    expect(lowBalLaunch.statusCode).toBe(402);
+    expect(lowBalLaunch.json().code).toBe('INSUFFICIENT_BALANCE');
+
+    // Top up balance, re-launch campaign -> verifies M4 source file persisted outside lock & streaming report.xlsx
+    await db.update(clients).set({ balanceKopeks: 5000 }).where(eq(clients.id, client.id));
+    const okLaunch = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/campaigns/launch',
+      headers: { cookie: clientAuth.cookie, 'x-csrf-token': clientAuth.csrfToken },
+      payload: {
+        uploadId: parsedUpload.uploadId,
+        name: 'Streaming Report Campaign',
+        senderNumber: '79005554433',
+        phoneColumn: 'phone',
+        templateText: 'Привет, {{name}}!',
+      },
+    });
+    expect(okLaunch.statusCode).toBe(200);
+    const campId = okLaunch.json().campaign.id as number;
+    expect(okLaunch.json().balance.heldKopeks).toBe(500);
+
+    // Source file must be downloadable immediately after launch
+    const srcRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${campId}/source.xlsx`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(srcRes.statusCode).toBe(200);
+    expect(srcRes.rawPayload.length).toBeGreaterThan(0);
+
+    // Mark campaign message delivered and verify streaming report.xlsx
+    await db
+      .update(outgoingMessages)
+      .set({ status: 'delivered', billingStatus: 'captured', chargedKopeks: 500 })
+      .where(eq(outgoingMessages.campaignId, campId));
+    await db
+      .update(campaigns)
+      .set({ status: 'completed', completedAt: new Date() })
+      .where(eq(campaigns.id, campId));
+
+    const repRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/campaigns/${campId}/report.xlsx`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(repRes.statusCode).toBe(200);
+    const repWb = new ExcelJS.Workbook();
+    await repWb.xlsx.load(repRes.rawPayload as unknown as ArrayBuffer);
+    expect(repWb.getWorksheet('Результаты рассылки')?.rowCount).toBe(2);
+    expect(repWb.getWorksheet('Сводка')).toBeDefined();
+
+    // ---- L2: Microsecond boundary on to=YYYY-MM-DD and direction filter in task details ----
+    const [lateMsg] = await db
+      .insert(outgoingMessages)
+      .values({
+        clientId: client.id,
+        senderNumber: '79005554433',
+        recipientNumber: '79992223344',
+        text: 'Late microsecond SMS',
+        direction: 'ru',
+        estimatedPdu: 1,
+        pricePerPduKopeks: 500,
+        heldKopeks: 0,
+        chargedKopeks: 500,
+        providerMessageId: 'shared-pid-123',
+        status: 'delivered',
+        billingStatus: 'captured',
+        expiresAt: new Date('2026-06-03T00:00:00.000Z'),
+        createdAt: new Date('2026-06-01T23:59:59.999Z'),
+      })
+      .returning();
+    // Bump created_at by 500 microseconds directly in PostgreSQL (23:59:59.999500Z)
+    await pool!.query(
+      `UPDATE outgoing_messages SET created_at = '2026-06-01T23:59:59.999500Z'::timestamptz WHERE id = $1`,
+      [lateMsg.id],
+    );
+    await db.insert(outgoingMessages).values({
+      clientId: client.id,
+      senderNumber: '79005554433',
+      recipientNumber: '79992223355',
+      text: 'Next day midnight SMS',
+      direction: 'ru',
+      estimatedPdu: 1,
+      pricePerPduKopeks: 500,
+      heldKopeks: 0,
+      chargedKopeks: 500,
+      status: 'delivered',
+      billingStatus: 'captured',
+      expiresAt: new Date('2026-06-04T00:00:00.000Z'),
+      createdAt: new Date('2026-06-02T00:00:00.000Z'),
+    });
+
+    const dateFilterRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/outgoing?from=2026-06-01&to=2026-06-01',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(dateFilterRes.statusCode).toBe(200);
+    const dateIds = (dateFilterRes.json().items as Array<{ id: string }>).map((x) => x.id);
+    expect(dateIds).toContain(lateMsg.id);
+    expect(dateIds).toHaveLength(1);
+
+    // Direction isolation in getAdminSmsTaskDetail when outgoing and incoming share providerMessageId
+    const [inMsg] = await db
+      .insert(incomingMessages)
+      .values({
+        clientId: client.id,
+        providerMessageId: 'shared-pid-123',
+        senderNumber: '79992223344',
+        receiverNumber: '79005554433',
+        text: 'Incoming with same pid',
+        pdu: 1,
+      })
+      .returning();
+    await db.insert(smsProcedureEvents).values([
+      {
+        direction: 'outgoing',
+        outgoingMessageId: lateMsg.id,
+        providerMessageId: 'shared-pid-123',
+        eventType: 'send_accepted',
+        source: 'worker',
+        statusSummary: 'out-event',
+      },
+      {
+        direction: 'incoming',
+        incomingMessageId: inMsg.id,
+        providerMessageId: 'shared-pid-123',
+        eventType: 'inbound_webhook',
+        source: 'webhook',
+        statusSummary: 'in-event',
+      },
+    ]);
+
+    const outDetailRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/outgoing/${lateMsg.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(outDetailRes.statusCode).toBe(200);
+    expect(
+      (outDetailRes.json().procedureEvents as Array<{ statusSummary: string }>).map(
+        (e) => e.statusSummary,
+      ),
+    ).toEqual(['out-event']);
+
+    const inDetailRes = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details/incoming/${inMsg.id}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(inDetailRes.statusCode).toBe(200);
+    expect(
+      (inDetailRes.json().procedureEvents as Array<{ statusSummary: string }>).map(
+        (e) => e.statusSummary,
+      ),
+    ).toEqual(['in-event']);
+
+    // ---- M4: Batched cleanupExpiredSessionsAndOldWebhooks respects batchSize & maxBatches ----
+    const expiredAt = new Date(Date.now() - 60_000);
+    await db.insert(sessions).values([
+      { id: 'exp-batch-1', actorType: 'client', actorId: 1, csrfToken: 'c1', expiresAt: expiredAt },
+      { id: 'exp-batch-2', actorType: 'client', actorId: 1, csrfToken: 'c2', expiresAt: expiredAt },
+      { id: 'exp-batch-3', actorType: 'client', actorId: 1, csrfToken: 'c3', expiresAt: expiredAt },
+    ]);
+    const oldReceivedAt = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+    await db.insert(providerWebhookLogs).values([
+      { hookType: 'delivery', method: 'POST', path: '/a', rawBody: '{}', receivedAt: oldReceivedAt },
+      { hookType: 'delivery', method: 'POST', path: '/b', rawBody: '{}', receivedAt: oldReceivedAt },
+      { hookType: 'delivery', method: 'POST', path: '/c', rawBody: '{}', receivedAt: oldReceivedAt },
+    ]);
+
+    const batch1 = await cleanupExpiredSessionsAndOldWebhooks(db, 30, {
+      batchSize: 2,
+      maxBatches: 1,
+    });
+    expect(batch1.deletedSessions).toBe(2);
+    expect(batch1.deletedWebhookLogs).toBe(2);
+
+    const batch2 = await cleanupExpiredSessionsAndOldWebhooks(db, 30, {
+      batchSize: 2,
+      maxBatches: 5,
+    });
+    expect(batch2.deletedSessions).toBeGreaterThanOrEqual(1);
+    expect(batch2.deletedWebhookLogs).toBeGreaterThanOrEqual(1);
   });
 });

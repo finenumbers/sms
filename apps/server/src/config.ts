@@ -1,5 +1,11 @@
 import { z } from 'zod';
 
+function parseEnvBoolDefaultTrue(raw?: string): boolean {
+  if (raw === undefined) return true;
+  const normalized = raw.trim().toLowerCase();
+  return normalized !== 'false' && normalized !== '0' && normalized !== 'no' && normalized !== 'off';
+}
+
 function parseTrustProxy(raw?: string): boolean | number | string | string[] {
   if (raw === undefined || raw.trim() === '') return 1;
   const trimmed = raw.trim();
@@ -55,7 +61,7 @@ const rawEnvSchema = z.object({
   PSTN_ENABLED: z
     .string()
     .optional()
-    .transform((v) => v !== 'false' && v !== '0'),
+    .transform((v) => parseEnvBoolDefaultTrue(v)),
 
   DLR_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(48),
   SEND_RATE_PER_SEC: z.coerce.number().int().min(1).max(100).default(10),
@@ -69,7 +75,7 @@ const rawEnvSchema = z.object({
   ENABLE_WORKERS: z
     .string()
     .optional()
-    .transform((v) => v !== 'false' && v !== '0'),
+    .transform((v) => parseEnvBoolDefaultTrue(v)),
 });
 
 const envSchema = rawEnvSchema.transform((data) => {
@@ -159,4 +165,8 @@ export function getConfig(): AppConfig {
     return loadConfig(process.env);
   }
   return cachedConfig;
+}
+
+export function resetConfigForTests(): void {
+  cachedConfig = null;
 }

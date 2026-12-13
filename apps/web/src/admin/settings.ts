@@ -2,6 +2,7 @@ import type {
   PaginatedResponse,
   ProviderWebhookLogDto,
   QueueHealthDto,
+  RemoteWebhooksStatusDto,
   SystemSettingsDto,
   TestConnectionResponse,
 } from '@finenumbers/shared';
@@ -35,6 +36,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   let lastQueueSig = '';
   let destroyed = false;
   let settingsReqSeq = 0;
+  let remoteWebhooksReqSeq = 0;
   let queueReqSeq = 0;
 
   container.innerHTML = `
@@ -353,13 +355,56 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     }
   };
 
+  const loadRemoteWebhooks = async () => {
+    if (destroyed) return;
+    const seq = ++remoteWebhooksReqSeq;
+    runexisDlrHint.style.color = '';
+    runexisHookHint.style.color = '';
+    runexisDlrHint.textContent = 'В Runexis: проверка…';
+    runexisHookHint.textContent = 'В Runexis: проверка…';
+    try {
+      const remote = await apiRequest<RemoteWebhooksStatusDto>('/api/admin/settings/remote-webhooks');
+      if (destroyed || seq !== remoteWebhooksReqSeq) return;
+      if (settings) {
+        populateSettings(
+          {
+            ...settings,
+            runexisCurrentDlrUrl: remote.runexisCurrentDlrUrl,
+            runexisCurrentHookUrl: remote.runexisCurrentHookUrl,
+            runexisWebhooksFetchError: remote.runexisWebhooksFetchError,
+          },
+          'webhooks',
+        );
+      }
+    } catch (err) {
+      if (destroyed || seq !== remoteWebhooksReqSeq) return;
+      if (settings) {
+        populateSettings(
+          {
+            ...settings,
+            runexisCurrentDlrUrl: null,
+            runexisCurrentHookUrl: null,
+            runexisWebhooksFetchError:
+              err instanceof Error && err.message.trim()
+                ? err.message.trim()
+                : 'Не удалось получить настройки вебхуков из Runexis',
+          },
+          'webhooks',
+        );
+      }
+    }
+  };
+
   const loadSettings = async (section: SettingsSection = 'all') => {
     if (destroyed) return;
     const seq = ++settingsReqSeq;
     try {
-      const s = await apiRequest<SystemSettingsDto>('/api/admin/settings');
+      const s = await apiRequest<SystemSettingsDto>('/api/admin/settings?includeRemote=false');
       if (destroyed || seq !== settingsReqSeq) return;
       populateSettings(s, section);
+      if (section === 'all' || section === 'webhooks') {
+        void loadRemoteWebhooks();
+      }
     } catch (err) {
       if (destroyed || seq !== settingsReqSeq) return;
       showToast('Не удалось загрузить настройки', 'danger');
@@ -841,6 +886,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   return () => {
     destroyed = true;
     settingsReqSeq += 1;
+    remoteWebhooksReqSeq += 1;
     queueReqSeq += 1;
     monitoringPoller.stop();
     logsTable.destroy();

@@ -228,9 +228,9 @@ export async function exportOutgoingDetailsXlsx(
 
 export async function exportCampaignReportXlsx(
   summary: ExportCampaignReportSummary,
-  rows: ExportOutgoingRow[],
+  rows: Iterable<ExportOutgoingRow> | AsyncIterable<ExportOutgoingRow>,
 ): Promise<Buffer> {
-  return writeStreamingWorkbook((wb) => {
+  return writeStreamingWorkbook(async (wb) => {
     const ws = wb.addWorksheet('Результаты рассылки');
     ws.columns = [
       { header: 'Время отправки', key: 'createdAt', width: 20 },
@@ -253,7 +253,7 @@ export async function exportCampaignReportXlsx(
     let totalPdu = 0;
     let totalChargedKopeks = 0;
 
-    for (const r of rows) {
+    for await (const r of rows) {
       totalPdu += r.pdu;
       const chargedKopeks = r.billingStatus === 'captured' ? r.chargedKopeks : 0;
       totalChargedKopeks += chargedKopeks;

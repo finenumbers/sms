@@ -182,11 +182,19 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
     await startWorkers();
   }
 
-  // Baseline HTTP security headers
-  app.addHook('onSend', async (_request, reply, payload) => {
+  // Baseline HTTP security headers + no-store cache protection on authenticated API endpoints
+  app.addHook('onSend', async (request, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'same-origin');
+    if (
+      (request.url.startsWith('/api/client') ||
+        request.url.startsWith('/api/admin') ||
+        request.url.startsWith('/api/auth')) &&
+      !reply.getHeader('cache-control')
+    ) {
+      reply.header('Cache-Control', 'no-store');
+    }
     return payload;
   });
 

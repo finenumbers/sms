@@ -19,6 +19,7 @@ import {
   txTypeLabel,
   updateSelectOptionsSafely,
   wireDialogClose,
+  wireMobileSidebarToggle,
 } from '../src/lib/dom';
 
 describe('web dom utilities', () => {
@@ -251,5 +252,25 @@ describe('web dom utilities', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(btn.disabled).toBe(false);
+  });
+
+  it('wireMobileSidebarToggle closes mobile sidebar even when clicking the already-active nav link (L7)', () => {
+    document.body.innerHTML = `
+      <button type="button" data-sidebar-toggle>Menu</button>
+      <aside data-sidebar>
+        <a href="#clients" data-nav="clients" aria-current="page">Клиенты</a>
+      </aside>
+    `;
+    document.body.classList.remove('fn-sidebar-open');
+    wireMobileSidebarToggle();
+
+    const toggle = document.querySelector<HTMLButtonElement>('[data-sidebar-toggle]')!;
+    const activeLink = document.querySelector<HTMLAnchorElement>('a[data-nav="clients"]')!;
+
+    toggle.click();
+    expect(document.body.classList.contains('fn-sidebar-open')).toBe(true);
+
+    activeLink.click();
+    expect(document.body.classList.contains('fn-sidebar-open')).toBe(false);
   });
 });

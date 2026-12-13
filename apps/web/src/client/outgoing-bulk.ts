@@ -6,6 +6,7 @@ import {
   formatPhoneDisplay,
   renderTemplate,
   type BulkPhoneAnalysisResult,
+  type ClientBalanceResponse,
   type ClientCampaignDto,
   type PaginatedResponse,
   type ParsedXlsxResponse,
@@ -1221,7 +1222,10 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     launchBtn.textContent = 'Запуск рассылки…';
 
     try {
-      const res = await apiRequest<{ campaign: ClientCampaignDto }>('/api/client/campaigns/launch', {
+      const res = await apiRequest<{
+        campaign: ClientCampaignDto;
+        balance?: ClientBalanceResponse;
+      }>('/api/client/campaigns/launch', {
         method: 'POST',
         body: {
           uploadId: parsedFile.uploadId,
@@ -1232,11 +1236,15 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         },
       });
 
-      const camp = (res as { campaign?: ClientCampaignDto }).campaign ?? (res as unknown as ClientCampaignDto);
+      const camp = res.campaign ?? (res as unknown as ClientCampaignDto);
       resetUploadEditor();
       showToast(`Рассылка «${camp.name}» запущена (${camp.validRows} получателей)`, 'success');
 
-      void ctx.refreshBalance();
+      if (res.balance) {
+        ctx.updateBalanceUI(res.balance);
+      } else {
+        void ctx.refreshBalance();
+      }
       void campaignsTable
         .reset({ showLoading: false })
         .catch(() => {})
@@ -1263,12 +1271,43 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const onBalanceEvent = () => updateBalanceAvailability();
   window.addEventListener('fn:balance-updated', onBalanceEvent);
 
-  void campaignsTable
-    .reset({ showLoading: true })
-    .catch(() => {})
-    .then(() => campaignsPoller.start(false));
+  let campaignsInitialized = false;
+  let initialVisibilityObserver: MutationObserver | null = null;
+  let destroyed = false;
+
+  const ensureCampaignsInitialized = () => {
+    if (destroyed || campaignsInitialized || container.hidden) return;
+    campaignsInitialized = true;
+    initialVisibilityObserver?.disconnect();
+    initialVisibilityObserver = null;
+    void campaignsTable
+      .reset({ showLoading: true })
+      .catch(() => {})
+      .then(() => {
+        if (!destroyed) {
+          campaignsPoller.start(false);
+        }
+      });
+  };
+
+  if (!container.hidden) {
+    ensureCampaignsInitialized();
+  } else {
+    initialVisibilityObserver = new MutationObserver(() => {
+      if (!container.hidden) {
+        ensureCampaignsInitialized();
+      }
+    });
+    initialVisibilityObserver.observe(container, {
+      attributes: true,
+      attributeFilter: ['hidden'],
+    });
+  }
 
   return () => {
+    destroyed = true;
+    initialVisibilityObserver?.disconnect();
+    initialVisibilityObserver = null;
     uploadSeq += 1;
     uploadAbort?.abort();
     uploadAbort = null;

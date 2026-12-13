@@ -33,16 +33,26 @@ export const admins = pgTable('admins', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const tariffs = pgTable('tariffs', {
-  id: serial('id').primaryKey(),
-  name: varchar('name', { length: 255 }).notNull(),
-  priceRuKopeks: integer('price_ru_kopeks').notNull(),
-  priceIntlKopeks: integer('price_intl_kopeks'),
-  allowIntl: boolean('allow_intl').notNull().default(false),
-  isActive: boolean('is_active').notNull().default(true),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const tariffs = pgTable(
+  'tariffs',
+  {
+    id: serial('id').primaryKey(),
+    name: varchar('name', { length: 255 }).notNull(),
+    priceRuKopeks: integer('price_ru_kopeks').notNull(),
+    priceIntlKopeks: integer('price_intl_kopeks'),
+    allowIntl: boolean('allow_intl').notNull().default(false),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check('tariffs_price_ru_kopeks_check', sql`${table.priceRuKopeks} >= 0`),
+    check(
+      'tariffs_price_intl_kopeks_check',
+      sql`${table.priceIntlKopeks} IS NULL OR ${table.priceIntlKopeks} >= 0`,
+    ),
+  ],
+);
 
 export const clients = pgTable(
   'clients',
@@ -100,9 +110,12 @@ export const sessions = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    check('sessions_actor_type_check', sql`${table.actorType} IN ('admin', 'client')`),
     index('idx_sessions_actor').on(table.actorType, table.actorId),
     index('idx_sessions_expires_at').on(table.expiresAt),
-    index('idx_sessions_impersonator').on(table.impersonatorSessionId),
+    index('idx_sessions_impersonator')
+      .on(table.impersonatorSessionId)
+      .where(sql`${table.impersonatorSessionId} IS NOT NULL`),
   ],
 );
 
@@ -123,7 +136,7 @@ export const adminAuditLogs = pgTable(
     details: jsonb('details').$type<Record<string, unknown>>(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index('idx_admin_audit_logs_created').on(table.createdAt)],
+  (table) => [index('idx_admin_audit_logs_created').on(table.createdAt.desc())],
 );
 
 export const runexisNumbers = pgTable('runexis_numbers', {
@@ -186,8 +199,15 @@ export const campaigns = pgTable(
     completedAt: timestamp('completed_at', { withTimezone: true }),
   },
   (table) => [
-    index('idx_campaigns_client_created').on(table.clientId, table.createdAt),
-    index('idx_campaigns_client_created_id').on(table.clientId, table.createdAt, table.id),
+    check(
+      'campaigns_status_check',
+      sql`${table.status} IN ('processing', 'completed', 'partial', 'cancelled')`,
+    ),
+    index('idx_campaigns_client_created_id').on(
+      table.clientId,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
     index('idx_campaigns_processing')
       .on(table.id)
       .where(sql`${table.status} = 'processing'`),
@@ -242,9 +262,29 @@ export const outgoingMessages = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index('idx_outgoing_client_created').on(table.clientId, table.createdAt),
-    index('idx_outgoing_client_created_id').on(table.clientId, table.createdAt, table.id),
-    index('idx_outgoing_created_id').on(table.createdAt, table.id),
+    check('outgoing_messages_direction_check', sql`${table.direction} IN ('ru', 'intl')`),
+    check('outgoing_messages_estimated_pdu_check', sql`${table.estimatedPdu} >= 1`),
+    check(
+      'outgoing_messages_actual_pdu_check',
+      sql`${table.actualPdu} IS NULL OR ${table.actualPdu} >= 1`,
+    ),
+    check('outgoing_messages_price_per_pdu_check', sql`${table.pricePerPduKopeks} >= 0`),
+    check('outgoing_messages_held_kopeks_check', sql`${table.heldKopeks} >= 0`),
+    check('outgoing_messages_charged_kopeks_check', sql`${table.chargedKopeks} >= 0`),
+    check(
+      'outgoing_messages_status_check',
+      sql`${table.status} IN ('queued', 'sending', 'sent', 'delivered', 'failed', 'expired')`,
+    ),
+    check(
+      'outgoing_messages_billing_status_check',
+      sql`${table.billingStatus} IN ('held', 'captured', 'released')`,
+    ),
+    index('idx_outgoing_client_created_id').on(
+      table.clientId,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+    index('idx_outgoing_created_id').on(table.createdAt.desc(), table.id.desc()),
     index('idx_outgoing_campaign_status').on(table.campaignId, table.status),
     index('idx_outgoing_status_expires').on(table.status, table.billingStatus, table.expiresAt),
     index('idx_outgoing_held_provider_id')
@@ -269,9 +309,12 @@ export const incomingMessages = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index('idx_incoming_client_received').on(table.clientId, table.receivedAt),
-    index('idx_incoming_client_received_id').on(table.clientId, table.receivedAt, table.id),
-    index('idx_incoming_received_id').on(table.receivedAt, table.id),
+    index('idx_incoming_client_received_id').on(
+      table.clientId,
+      table.receivedAt.desc(),
+      table.id.desc(),
+    ),
+    index('idx_incoming_received_id').on(table.receivedAt.desc(), table.id.desc()),
     index('idx_incoming_receiver').on(table.receiverNumber),
   ],
 );
@@ -299,36 +342,58 @@ export const balanceTransactions = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    check(
+      'balance_transactions_tx_type_check',
+      sql`${table.txType} IN ('topup', 'adjustment', 'hold', 'hold_adjust', 'capture', 'release')`,
+    ),
     uniqueIndex('uq_balance_tx_msg_type')
       .on(table.outgoingMessageId, table.txType)
       .where(
         sql`${table.outgoingMessageId} IS NOT NULL AND ${table.txType} IN ('hold', 'capture', 'release')`,
       ),
     index('idx_balance_tx_outgoing_msg_id').on(table.outgoingMessageId),
-    index('idx_balance_tx_client_created').on(table.clientId, table.createdAt),
-    index('idx_balance_tx_client_created_id').on(table.clientId, table.createdAt, table.id),
-    index('idx_balance_tx_created_id').on(table.createdAt, table.id),
+    index('idx_balance_tx_client_created_id').on(
+      table.clientId,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+    index('idx_balance_tx_created_id').on(table.createdAt.desc(), table.id.desc()),
   ],
 );
 
-export const systemSettings = pgTable('system_settings', {
-  id: integer('id').primaryKey().default(1),
-  runexisBaseUrl: text('runexis_base_url').notNull().default('https://didapi.runexis.ru'),
-  runexisEmail: varchar('runexis_email', { length: 255 }).notNull().default(''),
-  runexisPasswordEncrypted: text('runexis_password_encrypted'),
-  dlrTtlHours: integer('dlr_ttl_hours').notNull().default(48),
-  sendRatePerSec: integer('send_rate_per_sec').notNull().default(10),
-  maxXlsxRows: integer('max_xlsx_rows').notNull().default(10000),
-  maxSmsPdu: integer('max_sms_pdu').notNull().default(10),
-  pollIntervalSec: integer('poll_interval_sec').notNull().default(20),
-  numbersSyncIntervalMin: integer('numbers_sync_interval_min').notNull().default(60),
-  publicBaseUrl: text('public_base_url').notNull().default(''),
-  webhookSecret: varchar('webhook_secret', { length: 128 }).notNull().default(''),
-  lastNumbersSyncAt: timestamp('last_numbers_sync_at', { withTimezone: true }),
-  lastStatsSyncAt: timestamp('last_stats_sync_at', { withTimezone: true }),
-  lastTtlCheckAt: timestamp('last_ttl_check_at', { withTimezone: true }),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const systemSettings = pgTable(
+  'system_settings',
+  {
+    id: integer('id').primaryKey().default(1),
+    runexisBaseUrl: text('runexis_base_url').notNull().default('https://didapi.runexis.ru'),
+    runexisEmail: varchar('runexis_email', { length: 255 }).notNull().default(''),
+    runexisPasswordEncrypted: text('runexis_password_encrypted'),
+    dlrTtlHours: integer('dlr_ttl_hours').notNull().default(48),
+    sendRatePerSec: integer('send_rate_per_sec').notNull().default(10),
+    maxXlsxRows: integer('max_xlsx_rows').notNull().default(10000),
+    maxSmsPdu: integer('max_sms_pdu').notNull().default(10),
+    pollIntervalSec: integer('poll_interval_sec').notNull().default(20),
+    numbersSyncIntervalMin: integer('numbers_sync_interval_min').notNull().default(60),
+    publicBaseUrl: text('public_base_url').notNull().default(''),
+    webhookSecret: varchar('webhook_secret', { length: 128 }).notNull().default(''),
+    lastNumbersSyncAt: timestamp('last_numbers_sync_at', { withTimezone: true }),
+    lastStatsSyncAt: timestamp('last_stats_sync_at', { withTimezone: true }),
+    lastTtlCheckAt: timestamp('last_ttl_check_at', { withTimezone: true }),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check('system_settings_id_check', sql`${table.id} = 1`),
+    check('system_settings_dlr_ttl_hours_check', sql`${table.dlrTtlHours} BETWEEN 1 AND 168`),
+    check('system_settings_send_rate_per_sec_check', sql`${table.sendRatePerSec} BETWEEN 1 AND 100`),
+    check('system_settings_max_xlsx_rows_check', sql`${table.maxXlsxRows} BETWEEN 10 AND 100000`),
+    check('system_settings_max_sms_pdu_check', sql`${table.maxSmsPdu} BETWEEN 1 AND 20`),
+    check('system_settings_poll_interval_sec_check', sql`${table.pollIntervalSec} BETWEEN 5 AND 300`),
+    check(
+      'system_settings_numbers_sync_interval_min_check',
+      sql`${table.numbersSyncIntervalMin} BETWEEN 5 AND 1440`,
+    ),
+  ],
+);
 
 export const providerWebhookLogs = pgTable(
   'provider_webhook_logs',
@@ -349,8 +414,12 @@ export const providerWebhookLogs = pgTable(
     receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index('idx_webhook_logs_received_at').on(table.receivedAt),
-    index('idx_webhook_logs_received_id').on(table.receivedAt, table.id),
+    check(
+      'provider_webhook_logs_hook_type_check',
+      sql`${table.hookType} IN ('delivery', 'inbound')`,
+    ),
+    index('idx_webhook_logs_received_id').on(table.receivedAt.desc(), table.id.desc()),
+    index('idx_webhook_logs_provider_msg_ids').using('gin', table.providerMessageIds),
   ],
 );
 
@@ -375,8 +444,12 @@ export const smsProcedureEvents = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index('idx_sms_proc_events_outgoing').on(table.outgoingMessageId, table.createdAt),
-    index('idx_sms_proc_events_incoming').on(table.incomingMessageId, table.createdAt),
+    check(
+      'sms_procedure_events_direction_check',
+      sql`${table.direction} IN ('outgoing', 'incoming')`,
+    ),
+    index('idx_sms_proc_events_outgoing').on(table.outgoingMessageId, table.createdAt.desc()),
+    index('idx_sms_proc_events_incoming').on(table.incomingMessageId, table.createdAt.desc()),
     index('idx_sms_proc_events_provider_id').on(table.providerMessageId),
   ],
 );
@@ -391,11 +464,13 @@ export const pstnRangeCache = pgTable(
     garTerritory: text('gar_territory').notNull().default(''),
     fetchedAt: timestamp('fetched_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [
-    primaryKey({ columns: [table.abc, table.rangeStart, table.rangeEnd] }),
-    index('idx_pstn_range_cache_lookup').on(table.abc, table.rangeStart, table.rangeEnd),
-  ],
+  (table) => [primaryKey({ columns: [table.abc, table.rangeStart, table.rangeEnd] })],
 );
+
+export const schemaMigrations = pgTable('schema_migrations', {
+  id: varchar('id', { length: 128 }).primaryKey(),
+  appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
+});
 
 export type AdminRow = typeof admins.$inferSelect;
 export type TariffRow = typeof tariffs.$inferSelect;

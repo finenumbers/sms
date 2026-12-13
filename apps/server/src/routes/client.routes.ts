@@ -31,15 +31,16 @@ import {
 } from '../services/export.service.js';
 import { lookupPhoneCarrier, lookupPhoneCarriersBatch } from '../services/pstn.service.js';
 import {
-  getClientCampaignReportData,
   getClientCampaignSourceFile,
   getClientCampaignWithProgress,
   launchCampaign,
   mapCampaignsWithProgress,
   parseXlsxUpload,
+  prepareClientCampaignReport,
   queryClientIncoming,
   queryClientOutgoing,
   sendSingleSms,
+  streamClientCampaignReportMessages,
 } from '../services/sms.service.js';
 import type { WorkerRuntime } from '../workers/boss.js';
 
@@ -278,25 +279,25 @@ export function registerClientRoutes(
             )
           : baseWhere;
 
-        const total: number | null = cursor
-          ? null
-          : (
-              await db
+        const [total, rawRows] = await Promise.all([
+          cursor
+            ? Promise.resolve<number | null>(null)
+            : db
                 .select({ count: sql<number>`count(*)::int` })
                 .from(campaigns)
                 .where(baseWhere)
-            )[0]?.count ?? 0;
-
-        const rawRows = await db
-          .select({
-            campaign: campaigns,
-            cursorTs: sql<string>`to_char(${campaigns.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-          })
-          .from(campaigns)
-          .where(dataWhere)
-          .orderBy(desc(campaigns.createdAt), desc(campaigns.id))
-          .limit(limit + 1)
-          .offset(offset);
+                .then((r) => r[0]?.count ?? 0),
+          db
+            .select({
+              campaign: campaigns,
+              cursorTs: sql<string>`to_char(${campaigns.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+            })
+            .from(campaigns)
+            .where(dataWhere)
+            .orderBy(desc(campaigns.createdAt), desc(campaigns.id))
+            .limit(limit + 1)
+            .offset(offset),
+        ]);
 
         const hasMore = rawRows.length > limit;
         const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
@@ -350,27 +351,37 @@ export function registerClientRoutes(
       const params = request.params as { id: string };
       const id = parseInt4IdParam(params.id, 'идентификатор рассылки');
 
-      const { campaign, items } = await getClientCampaignReportData(db, ctx.client.id, id, {
-        pstnProvider,
-        maxLivePstnLookups: 30,
-      });
+      const campaign = await prepareClientCampaignReport(db, ctx.client.id, id);
 
-      const exportRows = items.map((item) => ({
-        createdAt: item.createdAt,
-        campaignName: campaign.name,
-        senderNumber: item.senderNumber,
-        recipientNumber: item.recipientNumber,
-        recipientOperator: item.recipientOperator,
-        recipientGar: item.recipientGar,
-        text: item.text,
-        pdu: item.actualPdu ?? item.estimatedPdu,
-        status: item.status,
-        billingStatus: item.billingStatus,
-        heldKopeks: item.heldKopeks,
-        chargedKopeks: item.chargedKopeks,
-        deliveredAt: item.deliveredAt,
-        errorMessage: item.errorMessage,
-      }));
+      async function* streamExportRows() {
+        for await (const item of streamClientCampaignReportMessages(
+          db,
+          ctx.client.id,
+          id,
+          campaign.name,
+          {
+            pstnProvider,
+            maxLivePstnLookups: 30,
+          },
+        )) {
+          yield {
+            createdAt: item.createdAt,
+            campaignName: campaign.name,
+            senderNumber: item.senderNumber,
+            recipientNumber: item.recipientNumber,
+            recipientOperator: item.recipientOperator,
+            recipientGar: item.recipientGar,
+            text: item.text,
+            pdu: item.actualPdu ?? item.estimatedPdu,
+            status: item.status,
+            billingStatus: item.billingStatus,
+            heldKopeks: item.heldKopeks,
+            chargedKopeks: item.chargedKopeks,
+            deliveredAt: item.deliveredAt,
+            errorMessage: item.errorMessage,
+          };
+        }
+      }
 
       const xlsx = await exportCampaignReportXlsx(
         {
@@ -385,7 +396,7 @@ export function registerClientRoutes(
           failedCount: campaign.failedCount ?? 0,
           expiredCount: campaign.expiredCount ?? 0,
         },
-        exportRows,
+        streamExportRows(),
       );
 
       const dateTag = new Date().toISOString().slice(0, 10);
@@ -434,25 +445,25 @@ export function registerClientRoutes(
             )
           : baseWhere;
 
-        const total: number | null = cursor
-          ? null
-          : (
-              await db
+        const [total, rawRows] = await Promise.all([
+          cursor
+            ? Promise.resolve<number | null>(null)
+            : db
                 .select({ count: sql<number>`count(*)::int` })
                 .from(balanceTransactions)
                 .where(baseWhere)
-            )[0]?.count ?? 0;
-
-        const rawRows = await db
-          .select({
-            tx: balanceTransactions,
-            cursorTs: sql<string>`to_char(${balanceTransactions.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-          })
-          .from(balanceTransactions)
-          .where(dataWhere)
-          .orderBy(desc(balanceTransactions.createdAt), desc(balanceTransactions.id))
-          .limit(limit + 1)
-          .offset(offset);
+                .then((r) => r[0]?.count ?? 0),
+          db
+            .select({
+              tx: balanceTransactions,
+              cursorTs: sql<string>`to_char(${balanceTransactions.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+            })
+            .from(balanceTransactions)
+            .where(dataWhere)
+            .orderBy(desc(balanceTransactions.createdAt), desc(balanceTransactions.id))
+            .limit(limit + 1)
+            .offset(offset),
+        ]);
 
         const hasMore = rawRows.length > limit;
         const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;

@@ -1,7 +1,7 @@
 import '../styles/finenumbers.css';
 import '@knadh/oat/oat.min.js';
 import type { AdminMeResponse } from '@finenumbers/shared';
-import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
+import { ApiError, apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
 import { closeDialog, showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
 import { initWindowScrollHelpers } from '../lib/infinite-list';
 import { mountAdminClients } from './clients';
@@ -105,6 +105,9 @@ async function bootstrap(): Promise<void> {
     window.addEventListener('hashchange', renderRoute);
     renderRoute();
   } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      return;
+    }
     const root = document.getElementById('admin-root');
     if (root) {
       root.innerHTML = `<div class="fn-alert" data-variant="danger">Ошибка загрузки панели администратора</div>`;

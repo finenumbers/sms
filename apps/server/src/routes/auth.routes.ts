@@ -53,6 +53,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
       numbers: context.numbers,
       csrfToken: context.csrfToken,
       appVersion: context.appVersion,
+      maxSmsPdu: context.maxSmsPdu,
     };
   });
 
@@ -98,6 +99,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
       numbers: ctx.numbers,
       csrfToken: ctx.csrfToken,
       appVersion: ctx.appVersion,
+      maxSmsPdu: ctx.maxSmsPdu,
       ...(ctx.impersonation ? { impersonation: ctx.impersonation } : {}),
     };
   });

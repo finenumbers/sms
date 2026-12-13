@@ -1,7 +1,11 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import { isPrivateOrReservedIp } from '../lib/ip.js';
-import type { SystemSettingsDto, UpdateSystemSettingsRequest } from '@finenumbers/shared';
+import type {
+  RemoteWebhooksStatusDto,
+  SystemSettingsDto,
+  UpdateSystemSettingsRequest,
+} from '@finenumbers/shared';
 import { eq } from 'drizzle-orm';
 import { getConfig } from '../config.js';
 import type { Database } from '../db/client.js';
@@ -213,6 +217,43 @@ export async function getRawSettings(db: Database): Promise<SystemSettingsRow> {
   return reloaded;
 }
 
+export async function getRemoteProviderWebhooks(
+  db: Database,
+  registry: ProviderRegistry = getProviderRegistry(),
+  timeoutMs = 8_000,
+): Promise<RemoteWebhooksStatusDto> {
+  const row = await getRawSettings(db);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const client = registry.getClient(row);
+    const remote = await Promise.race([
+      client.getSmsSettings(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('Таймаут запроса настроек вебхуков из Runexis'));
+        }, Math.max(500, timeoutMs));
+        timer.unref?.();
+      }),
+    ]);
+    return {
+      runexisCurrentDlrUrl: remote.dlrUrl ?? null,
+      runexisCurrentHookUrl: remote.hookUrl ?? null,
+      runexisWebhooksFetchError: null,
+    };
+  } catch (err) {
+    return {
+      runexisCurrentDlrUrl: null,
+      runexisCurrentHookUrl: null,
+      runexisWebhooksFetchError:
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Не удалось получить настройки вебхуков из Runexis',
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function getAdminSettings(
   db: Database,
   registry: ProviderRegistry = getProviderRegistry(),
@@ -224,24 +265,12 @@ export async function getAdminSettings(
     | undefined;
 
   if (includeRemoteWebhooks) {
-    try {
-      const client = registry.getClient(row);
-      const remote = await client.getSmsSettings();
-      providerWebhooks = {
-        dlrUrl: remote.dlrUrl ?? null,
-        hookUrl: remote.hookUrl ?? null,
-        fetchError: null,
-      };
-    } catch (err) {
-      providerWebhooks = {
-        dlrUrl: null,
-        hookUrl: null,
-        fetchError:
-          err instanceof Error && err.message.trim()
-            ? err.message.trim()
-            : 'Не удалось получить настройки вебхуков из Runexis',
-      };
-    }
+    const remote = await getRemoteProviderWebhooks(db, registry);
+    providerWebhooks = {
+      dlrUrl: remote.runexisCurrentDlrUrl,
+      hookUrl: remote.runexisCurrentHookUrl,
+      fetchError: remote.runexisWebhooksFetchError,
+    };
   }
 
   return toAdminSettingsView(row, providerWebhooks);

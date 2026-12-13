@@ -14,6 +14,7 @@ import {
   escapeHtml,
   formatDateTime,
   formatSignedKopeks,
+  localDateInputToIsoBound,
   openDialog,
   renderBillingBadge,
   renderCarrierCell,
@@ -21,6 +22,7 @@ import {
   renderPrimaryPhoneCell,
   renderStatusBadge,
   txTypeLabel,
+  updateSelectOptionsSafely,
 } from '../lib/dom';
 import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { ClientAppContext } from './main';
@@ -112,6 +114,8 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
             </div>
           </div>
 
+          <div id="det-export-limit-warning" class="fn-alert" data-variant="warning" style="margin-bottom:12px" hidden></div>
+
           <div class="fn-table-wrap" id="det-sms-wrap">
             <table class="fn-table fn-table--fit">
               <thead>
@@ -171,6 +175,8 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
               </a>
             </div>
           </div>
+
+          <div id="det-inc-export-limit-warning" class="fn-alert" data-variant="warning" style="margin-bottom:12px" hidden></div>
 
           <div class="fn-table-wrap" id="det-inc-wrap">
             <table class="fn-table fn-table--fit">
@@ -232,31 +238,43 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   const panelIncoming = container.querySelector<HTMLElement>('#panel-incoming')!;
   const panelLedger = container.querySelector<HTMLElement>('#panel-ledger')!;
 
-  const selectTab = (which: 'outgoing' | 'incoming' | 'ledger') => {
+  let activeTab: 'outgoing' | 'incoming' | 'ledger' = 'outgoing';
+  let incomingBootstrapped = false;
+  let ledgerBootstrapped = false;
+
+  const activateTab = (which: 'outgoing' | 'incoming' | 'ledger') => {
+    const changed = activeTab !== which;
+    activeTab = which;
     tabOutgoing.setAttribute('aria-selected', String(which === 'outgoing'));
     tabIncoming.setAttribute('aria-selected', String(which === 'incoming'));
     tabLedger.setAttribute('aria-selected', String(which === 'ledger'));
     panelOutgoing.hidden = which !== 'outgoing';
     panelIncoming.hidden = which !== 'incoming';
     panelLedger.hidden = which !== 'ledger';
-    if (which === 'incoming' && !incomingTable.isInitialized()) {
-      void incomingPoller.triggerNow(false);
+    if (!changed) return;
+    if (which === 'incoming' && !incomingBootstrapped) {
+      incomingBootstrapped = true;
+      void incomingTable
+        .reset({ showLoading: true })
+        .catch(() => {})
+        .then(() => incomingPoller.start(false));
     }
-    if (which === 'ledger' && !ledgerTable.isInitialized()) {
-      void ledgerPoller.triggerNow(false);
+    if (which === 'ledger' && !ledgerBootstrapped) {
+      ledgerBootstrapped = true;
+      void ledgerTable
+        .reset({ showLoading: true })
+        .catch(() => {})
+        .then(() => ledgerPoller.start(false));
     }
   };
-  tabOutgoing.addEventListener('click', () => selectTab('outgoing'));
-  tabIncoming.addEventListener('click', () => selectTab('incoming'));
-  tabLedger.addEventListener('click', () => selectTab('ledger'));
+  tabOutgoing.addEventListener('click', () => activateTab('outgoing'));
+  tabIncoming.addEventListener('click', () => activateTab('incoming'));
+  tabLedger.addEventListener('click', () => activateTab('ledger'));
   container.querySelector('#details-tabs')?.addEventListener('ot-tab-change', (e) => {
     const detail = (e as CustomEvent<{ index?: number }>).detail;
-    if (detail?.index === 1 && !incomingTable.isInitialized()) {
-      void incomingPoller.triggerNow(false);
-    }
-    if (detail?.index === 2 && !ledgerTable.isInitialized()) {
-      void ledgerPoller.triggerNow(false);
-    }
+    if (detail?.index === 0) activateTab('outgoing');
+    else if (detail?.index === 1) activateTab('incoming');
+    else if (detail?.index === 2) activateTab('ledger');
   });
 
   // Outgoing elements
@@ -270,6 +288,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   const resetBtn = container.querySelector<HTMLButtonElement>('#det-reset')!;
   const exportXlsxLink = container.querySelector<HTMLAnchorElement>('#det-export-xlsx')!;
   const exportCsvLink = container.querySelector<HTMLAnchorElement>('#det-export-csv')!;
+  const exportLimitWarning = container.querySelector<HTMLElement>('#det-export-limit-warning')!;
 
   const smsWrap = container.querySelector<HTMLElement>('#det-sms-wrap')!;
   const smsTbody = container.querySelector<HTMLElement>('#det-sms-tbody')!;
@@ -283,6 +302,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   const incResetBtn = container.querySelector<HTMLButtonElement>('#det-inc-reset')!;
   const incExportXlsxLink = container.querySelector<HTMLAnchorElement>('#det-inc-export-xlsx')!;
   const incExportCsvLink = container.querySelector<HTMLAnchorElement>('#det-inc-export-csv')!;
+  const incExportLimitWarning = container.querySelector<HTMLElement>('#det-inc-export-limit-warning')!;
 
   const incWrap = container.querySelector<HTMLElement>('#det-inc-wrap')!;
   const incTbody = container.querySelector<HTMLElement>('#det-inc-tbody')!;
@@ -317,8 +337,8 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   dialogEl?.addEventListener('close', onDialogClose);
 
   const readOutgoingFiltersFromInputs = () => ({
-    from: fromInput.value,
-    to: toInput.value,
+    from: localDateInputToIsoBound(fromInput.value, false) ?? '',
+    to: localDateInputToIsoBound(toInput.value, true) ?? '',
     sender: senderSelect.value,
     recipient: recipientInput.value.trim(),
     status: statusSelect.value,
@@ -326,8 +346,8 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   });
 
   const readIncomingFiltersFromInputs = () => ({
-    from: incFromInput.value,
-    to: incToInput.value,
+    from: localDateInputToIsoBound(incFromInput.value, false) ?? '',
+    to: localDateInputToIsoBound(incToInput.value, true) ?? '',
     receiver: incReceiverSelect.value,
     search: incSearchInput.value.trim(),
   });
@@ -407,14 +427,26 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
       const res = await apiRequest<PaginatedResponse<ClientCampaignDto>>(
         `/api/client/campaigns${buildQuery({ page: 1, limit: 50 })}`,
       );
-      const prevVal = campaignSelect.value;
       const opts = res.items
         .map((c) => `<option value="${c.id}">#${c.id} — ${escapeHtml(c.name)}</option>`)
         .join('');
-      campaignSelect.innerHTML = `<option value="">Все (одиночные и рассылки)</option>${opts}`;
-      if (prevVal) campaignSelect.value = prevVal;
+      updateSelectOptionsSafely(
+        campaignSelect,
+        `<option value="">Все (одиночные и рассылки)</option>${opts}`,
+      );
     } catch {
       // Non-fatal
+    }
+  };
+
+  const EXPORT_MAX_ROWS = 10_000;
+  const syncExportLimitWarning = (el: HTMLElement, total: number) => {
+    if (total > EXPORT_MAX_ROWS) {
+      el.hidden = false;
+      el.textContent = `Найдено ${total.toLocaleString('ru-RU')} записей. В файл экспорта (XLSX/CSV) попадают первые ${EXPORT_MAX_ROWS.toLocaleString('ru-RU')} записей — сузьте период дат или фильтры для полной выгрузки.`;
+    } else {
+      el.hidden = true;
+      el.textContent = '';
     }
   };
 
@@ -478,6 +510,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
       `;
     },
     onAfterRender: (items) => {
+      syncExportLimitWarning(exportLimitWarning, outgoingTable.getTotal());
       if (openDialogOutgoingId && dialogEl?.open) {
         const updatedOpen = items.find((i) => i.id === openDialogOutgoingId);
         if (updatedOpen) {
@@ -542,6 +575,9 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
         </td>
       </tr>
     `,
+    onAfterRender: () => {
+      syncExportLimitWarning(incExportLimitWarning, incomingTable.getTotal());
+    },
   });
 
   incTbody.addEventListener('click', (e) => {
@@ -690,8 +726,6 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     .reset({ showLoading: true })
     .catch(() => {})
     .then(() => outgoingPoller.start(false));
-  incomingPoller.start(false);
-  ledgerPoller.start(false);
 
   return () => {
     outgoingPoller.stop();

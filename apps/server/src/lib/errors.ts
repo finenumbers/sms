@@ -51,8 +51,15 @@ export function tooManyRequests(
 export function sanitizeClientError(raw?: string | null): string {
   if (!raw) return 'Не удалось доставить сообщение';
   const lower = raw.toLowerCase();
-  if (lower.includes('insufficient') || lower.includes('баланс')) {
-    return 'Недостаточно средств на балансе';
+  // Upstream gateway balance/funds errors belong to the carrier account, never the client's balance
+  if (
+    lower.includes('insufficient') ||
+    lower.includes('balance') ||
+    lower.includes('баланс') ||
+    lower.includes('funds') ||
+    lower.includes('средств')
+  ) {
+    return 'Временная ошибка оператора связи. Повторите попытку позже или обратитесь в поддержку';
   }
   if (lower.includes('invalid') || lower.includes('number') || lower.includes('номер')) {
     return 'Некорректный номер получателя или направление недоступно';

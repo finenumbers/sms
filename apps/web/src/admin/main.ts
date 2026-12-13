@@ -2,7 +2,7 @@ import '../styles/finenumbers.css';
 import '@knadh/oat/oat.min.js';
 import type { AdminMeResponse } from '@finenumbers/shared';
 import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
-import { showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
+import { closeDialog, showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
 import { initWindowScrollHelpers } from '../lib/infinite-list';
 import { mountAdminClients } from './clients';
 import { mountAdminTariffs } from './tariffs';
@@ -47,6 +47,8 @@ function renderRoute(): void {
   if (!currentMe) return;
   const root = document.getElementById('admin-root');
   if (!root) return;
+
+  closeDialog('admin-dialog');
 
   if (currentCleanup) {
     currentCleanup();

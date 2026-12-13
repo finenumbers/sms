@@ -29,6 +29,8 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   let lastClientsSig = '';
   let clientsReqSeq = 0;
   let fetchAllSeq = 0;
+  let deleteDialogSeq = 0;
+  let deleteSummaryAbort: AbortController | null = null;
 
   const dialogEl = document.getElementById('admin-dialog') as HTMLDialogElement | null;
 
@@ -684,6 +686,11 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   };
 
   const openDeleteDialog = async (client: AdminClientDto) => {
+    const seq = ++deleteDialogSeq;
+    deleteSummaryAbort?.abort();
+    const controller = new AbortController();
+    deleteSummaryAbort = controller;
+
     const title = `Удаление клиента: ${client.companyName}`;
     openDialog(
       'admin-dialog',
@@ -695,9 +702,10 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     try {
       summary = await apiRequest<AdminClientDeleteSummaryDto>(
         `/api/admin/clients/${client.id}/delete-summary`,
+        { signal: controller.signal },
       );
     } catch (err) {
-      if (!dialogEl?.open) return;
+      if (seq !== deleteDialogSeq || controller.signal.aborted || !dialogEl?.open) return;
       const msg = err instanceof ApiError ? err.message : 'Не удалось получить сводку по клиенту';
       openDialog(
         'admin-dialog',
@@ -713,9 +721,13 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       );
       showToast(msg, 'danger');
       return;
+    } finally {
+      if (deleteSummaryAbort === controller) {
+        deleteSummaryAbort = null;
+      }
     }
 
-    if (!dialogEl?.open) return;
+    if (seq !== deleteDialogSeq || !dialogEl?.open) return;
 
     const assignedNumsText =
       summary.assignedNumbers.length > 0
@@ -782,11 +794,13 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       }
     });
 
+    let deleting = false;
     form?.addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (!confirmInput || confirmInput.value.trim() !== expectedName) {
+      if (deleting || !confirmInput || confirmInput.value.trim() !== expectedName) {
         return;
       }
+      deleting = true;
       if (confirmBtn) {
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Удаление…';
@@ -802,10 +816,11 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
           'success',
         );
         lastClientsSig = '';
-        await fetchAll();
+        await fetchAll().catch(() => {});
         poller.reschedule();
       } catch (err) {
-        if (confirmBtn) {
+        deleting = false;
+        if (confirmBtn && confirmBtn.isConnected) {
           confirmBtn.disabled = confirmInput.value.trim() !== expectedName;
           confirmBtn.textContent = 'Удалить навсегда';
         }
@@ -823,6 +838,9 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   });
 
   const onDialogClose = () => {
+    deleteDialogSeq += 1;
+    deleteSummaryAbort?.abort();
+    deleteSummaryAbort = null;
     poller.reschedule();
   };
   dialogEl?.addEventListener('close', onDialogClose);
@@ -835,6 +853,9 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   void fetchAll().then(() => poller.start(false));
 
   return () => {
+    deleteDialogSeq += 1;
+    deleteSummaryAbort?.abort();
+    deleteSummaryAbort = null;
     poller.stop();
     clientsTable.destroy();
     dialogEl?.removeEventListener('close', onDialogClose);

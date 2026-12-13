@@ -33,7 +33,6 @@
 printf "POSTGRES_PASSWORD=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_SECRET=%s\n" \
   "$(openssl rand -hex 24)" \
   "$(openssl rand -hex 32)" \
-  "$(openssl rand -hex 32)" \
   "$(openssl rand -hex 24)"
 ```
 
@@ -141,26 +140,46 @@ printf "POSTGRES_PASSWORD=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_SECRET=%s\n" \
 Найдите имя контейнера БД (`docker ps --filter name=postgres`), например `finenumbers-sms-postgres-1`:
 
 ```bash
+set -euo pipefail
+umask 077
 mkdir -p /var/backups/finenumbers-sms
+OUT="/var/backups/finenumbers-sms/finenumbers_sms_$(date +%Y%m%d_%H%M%S).dump"
+TMP="${OUT}.tmp"
 docker exec finenumbers-sms-postgres-1 \
-  pg_dump -U finenumbers -d finenumbers_sms -Fc \
-  > "/var/backups/finenumbers-sms/finenumbers_sms_$(date +%Y%m%d_%H%M%S).dump"
+  pg_dump -U finenumbers -d finenumbers_sms -Fc > "${TMP}"
+test -s "${TMP}"
+mv "${TMP}" "${OUT}"
+chmod 600 "${OUT}"
 ```
 
-### Ежедневный cron-бэкап с хранением 14 дней
-Добавьте в `crontab -e` на Docker-хосте (запуск в 03:30):
+### Ежедневный бэкап с хранением 14 дней
+Рекомендуется вынести команду в `/usr/local/sbin/backup-finenumbers-sms.sh` (`chmod 700`) с атомарной записью во временный файл и `set -euo pipefail` + `umask 077`, а запуск оформить через `systemd`-таймер (или `crontab -e`, запуск в 03:30):
 
-```cron
-30 3 * * * mkdir -p /var/backups/finenumbers-sms && docker exec finenumbers-sms-postgres-1 pg_dump -U finenumbers -d finenumbers_sms -Fc > /var/backups/finenumbers-sms/finenumbers_sms_$(date +\%Y\%m\%d_\%H\%M\%S).dump && find /var/backups/finenumbers-sms -name '*.dump' -mtime +14 -delete
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+BACKUP_DIR="/var/backups/finenumbers-sms"
+mkdir -p "${BACKUP_DIR}"
+OUT="${BACKUP_DIR}/finenumbers_sms_$(date +%Y%m%d_%H%M%S).dump"
+TMP="${OUT}.tmp"
+trap 'rm -f "${TMP}"' ERR
+docker exec finenumbers-sms-postgres-1 \
+  pg_dump -U finenumbers -d finenumbers_sms -Fc > "${TMP}"
+test -s "${TMP}"
+mv "${TMP}" "${OUT}"
+find "${BACKUP_DIR}" -maxdepth 1 -name '*.dump' -type f -mtime +14 -delete
 ```
 
 ### Восстановление из бэкапа
 1. Остановите контейнер `app` (чтобы воркеры не писали в БД во время восстановления).
-2. Восстановите дамп:
+2. Проверьте целостность архива и восстановите дамп в одной транзакции:
    ```bash
-   cat /var/backups/finenumbers-sms/finenumbers_sms_YYYYMMDD_HHMMSS.dump | \
-     docker exec -i finenumbers-sms-postgres-1 \
-     pg_restore -U finenumbers -d finenumbers_sms --clean --if-exists
+   docker exec -i finenumbers-sms-postgres-1 \
+     pg_restore --list < /var/backups/finenumbers-sms/finenumbers_sms_YYYYMMDD_HHMMSS.dump > /dev/null
+   docker exec -i finenumbers-sms-postgres-1 \
+     pg_restore -U finenumbers -d finenumbers_sms --clean --if-exists --single-transaction --exit-on-error \
+     < /var/backups/finenumbers-sms/finenumbers_sms_YYYYMMDD_HHMMSS.dump
    ```
 3. Запустите контейнер `app` и проверьте `/health`.
 

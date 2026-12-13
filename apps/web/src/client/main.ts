@@ -7,7 +7,13 @@ import {
 } from '@finenumbers/shared';
 import { apiRequest, setAuthRedirectPath, setCsrfToken } from '../lib/api';
 import { createAutoRefresh, type AutoRefreshController } from '../lib/auto-refresh';
-import { formatDateTime, showToast, wireDialogClose, wireMobileSidebarToggle } from '../lib/dom';
+import {
+  closeDialog,
+  formatDateTime,
+  showToast,
+  wireDialogClose,
+  wireMobileSidebarToggle,
+} from '../lib/dom';
 import { initWindowScrollHelpers } from '../lib/infinite-list';
 import { mountOutgoingSingle } from './outgoing-single';
 import { mountOutgoingBulk } from './outgoing-bulk';
@@ -29,7 +35,14 @@ let balanceAutoRefresh: AutoRefreshController | null = null;
 setAuthRedirectPath('/login');
 
 function updateBalanceUI(balance: ClientBalanceResponse): void {
+  const prevBalance = currentMe?.client.balanceKopeks;
   const prevHeld = currentMe?.client.heldKopeks ?? 0;
+  const prevAvailable = currentMe?.client.availableKopeks;
+  const balanceChanged =
+    prevBalance !== balance.balanceKopeks ||
+    prevHeld !== balance.heldKopeks ||
+    prevAvailable !== balance.availableKopeks;
+
   if (currentMe) {
     currentMe.client.balanceKopeks = balance.balanceKopeks;
     currentMe.client.heldKopeks = balance.heldKopeks;
@@ -59,10 +72,14 @@ function updateBalanceUI(balance: ClientBalanceResponse): void {
     balanceAutoRefresh?.reschedule();
   }
 
-  window.dispatchEvent(new CustomEvent('fn:balance-updated', { detail: balance }));
+  if (balanceChanged) {
+    window.dispatchEvent(new CustomEvent('fn:balance-updated', { detail: balance }));
+  }
 }
 
-async function refreshBalance(): Promise<ClientBalanceResponse | null> {
+async function refreshBalance(options?: {
+  rethrow?: boolean;
+}): Promise<ClientBalanceResponse | null> {
   try {
     const balance = await apiRequest<ClientBalanceResponse>('/api/client/balance');
     // Guard against stale tab if an impersonating admin switched to another client in another tab
@@ -72,7 +89,8 @@ async function refreshBalance(): Promise<ClientBalanceResponse | null> {
     }
     updateBalanceUI(balance);
     return balance;
-  } catch {
+  } catch (err) {
+    if (options?.rethrow) throw err;
     return null;
   }
 }
@@ -147,6 +165,8 @@ function renderRoute(): void {
   if (!currentMe) return;
   const root = document.getElementById('client-root');
   if (!root) return;
+
+  closeDialog('client-dialog');
 
   if (currentCleanup) {
     currentCleanup();
@@ -230,7 +250,7 @@ async function bootstrap(): Promise<void> {
     balanceAutoRefresh?.stop();
     balanceAutoRefresh = createAutoRefresh({
       task: async () => {
-        await refreshBalance();
+        await refreshBalance({ rethrow: true });
       },
       fastIntervalMs: 5_000,
       idleIntervalMs: 15_000,

@@ -37,9 +37,10 @@ export async function startWorkerRuntime(options: {
   pstnProvider?: PstnLookupProvider;
   enableWorkers: boolean;
   databaseUrl?: string;
+  bossSchema?: string;
   logger?: { info: (msg: string) => void; error: (err: unknown, msg?: string) => void };
 }): Promise<WorkerRuntime> {
-  const { db, pool, registry, pstnProvider, enableWorkers, logger } = options;
+  const { db, pool, registry, pstnProvider, enableWorkers, bossSchema, logger } = options;
 
   if (!enableWorkers) {
     return {
@@ -69,6 +70,7 @@ export async function startWorkerRuntime(options: {
 
   const boss = new PgBoss({
     connectionString: options.databaseUrl ?? getConfig().DATABASE_URL,
+    ...(bossSchema ? { schema: bossSchema } : {}),
     deleteAfterDays: 7,
     archiveCompletedAfterSeconds: 3600,
     monitorStateIntervalSeconds: 30,
@@ -191,6 +193,8 @@ export async function startWorkerRuntime(options: {
     enqueueSendBatch,
     getQueueHealth: async (): Promise<QueueHealthDto> => {
       try {
+        const schemaIdent =
+          bossSchema && /^[a-zA-Z0-9_]+$/.test(bossSchema) ? bossSchema : 'pgboss';
         const res = await pool.query<{
           name: string;
           created: string;
@@ -204,7 +208,7 @@ export async function startWorkerRuntime(options: {
             COUNT(*) FILTER (WHERE state = 'active')::text AS active,
             COUNT(*) FILTER (WHERE state = 'completed')::text AS completed,
             COUNT(*) FILTER (WHERE state = 'failed')::text AS failed
-          FROM pgboss.job
+          FROM "${schemaIdent}".job
           WHERE name = ANY($1)
           GROUP BY name
         `, [ALL_QUEUES]);

@@ -13,6 +13,7 @@ import {
   escapeHtml,
   formatDateTime,
   formatSignedKopeks,
+  localDateInputToIsoBound,
   openDialog,
   renderBillingBadge,
   renderCarrierCell,
@@ -21,6 +22,7 @@ import {
   renderStatusBadge,
   showToast,
   txTypeLabel,
+  updateSelectOptionsSafely,
 } from '../lib/dom';
 import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { AdminAppContext } from './main';
@@ -564,6 +566,8 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
 
   const dialogEl = document.getElementById('admin-dialog') as HTMLDialogElement | null;
   let modalPoller: AutoRefreshController | null = null;
+  let detailOpenSeq = 0;
+  let detailAbort: AbortController | null = null;
 
   let appliedOutgoingFilters = {
     clientId: '',
@@ -584,8 +588,8 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     appliedOutgoingFilters = {
       clientId: outClientSelect.value,
       status: outStatusSelect.value,
-      from: outFromInput.value,
-      to: outToInput.value,
+      from: localDateInputToIsoBound(outFromInput.value, false) ?? '',
+      to: localDateInputToIsoBound(outToInput.value, true) ?? '',
       search: outSearchInput.value.trim(),
     };
   };
@@ -593,8 +597,8 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
   const syncIncomingFiltersFromInputs = () => {
     appliedIncomingFilters = {
       clientId: inClientSelect.value,
-      from: inFromInput.value,
-      to: inToInput.value,
+      from: localDateInputToIsoBound(inFromInput.value, false) ?? '',
+      to: localDateInputToIsoBound(inToInput.value, true) ?? '',
       search: inSearchInput.value.trim(),
     };
   };
@@ -611,14 +615,23 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     modalPoller = null;
   };
 
+  const cancelDetailFetch = () => {
+    detailOpenSeq += 1;
+    detailAbort?.abort();
+    detailAbort = null;
+  };
+
   const onDialogClose = () => {
     stopModalPoller();
+    cancelDetailFetch();
     dialogEl?.classList.remove('fn-dialog--wide');
   };
   dialogEl?.addEventListener('close', onDialogClose);
 
   const openTaskDetail = async (task: AdminSmsTaskDto) => {
     stopModalPoller();
+    cancelDetailFetch();
+    const seq = ++detailOpenSeq;
     const titlePrefix = task.kind === 'outgoing' ? 'Отправка SMS' : 'Получение SMS';
     const title = `${titlePrefix}: ${formatPhoneDisplay(task.senderNumber)} → ${formatPhoneDisplay(task.recipientNumber)}`;
 
@@ -633,74 +646,92 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     let lastDetailSig = '';
 
     const loadDetail = async (isBackground: boolean): Promise<AdminSmsTaskDetailDto | null> => {
-      const detail = await apiRequest<AdminSmsTaskDetailDto>(detailUrl);
-      if (!dialogEl?.open) {
-        stopModalPoller();
-        return null;
-      }
+      if (seq !== detailOpenSeq || !dialogEl?.open) return null;
+      detailAbort?.abort();
+      const controller = new AbortController();
+      detailAbort = controller;
 
-      const nextSig = JSON.stringify({
-        status: detail.status,
-        billingStatus: detail.billingStatus,
-        heldKopeks: detail.heldKopeks,
-        chargedKopeks: detail.chargedKopeks,
-        actualPdu: detail.actualPdu,
-        senderOperator: detail.senderOperator,
-        senderGar: detail.senderGar,
-        recipientOperator: detail.recipientOperator,
-        recipientGar: detail.recipientGar,
-        providerMessageId: detail.providerMessageId,
-        providerSent: detail.providerSent,
-        providerDelivered: detail.providerDelivered,
-        providerErrorRaw: detail.providerErrorRaw,
-        deliveredAt: detail.deliveredAt,
-        updatedAt: detail.updatedAt,
-        events: detail.procedureEvents.map((e) => e.id),
-        webhooks: detail.relatedWebhooks.map((w) => [w.id, w.parsedOk]),
-        ledger: detail.ledgerTransactions.map((l) => l.id),
-        jobs: detail.queueJobs.map((j) => [j.id, j.state, j.retryCount, j.completedOn]),
-      });
-
-      if (nextSig !== lastDetailSig) {
-        const bodyEl = dialogEl.querySelector<HTMLElement>('.fn-dialog-body');
-        const prevScrollTop = bodyEl?.scrollTop ?? 0;
-        lastDetailSig = nextSig;
-        openDialog('admin-dialog', title, renderTaskDetailHtml(detail));
-        if (isBackground && bodyEl) {
-          bodyEl.scrollTop = prevScrollTop;
+      try {
+        const detail = await apiRequest<AdminSmsTaskDetailDto>(detailUrl, {
+          signal: controller.signal,
+        });
+        if (seq !== detailOpenSeq || controller.signal.aborted || !dialogEl?.open) {
+          if (seq === detailOpenSeq) stopModalPoller();
+          return null;
         }
-        if (isBackground) {
-          void outgoingTable.refresh(true);
+
+        const nextSig = JSON.stringify({
+          status: detail.status,
+          billingStatus: detail.billingStatus,
+          heldKopeks: detail.heldKopeks,
+          chargedKopeks: detail.chargedKopeks,
+          actualPdu: detail.actualPdu,
+          senderOperator: detail.senderOperator,
+          senderGar: detail.senderGar,
+          recipientOperator: detail.recipientOperator,
+          recipientGar: detail.recipientGar,
+          providerMessageId: detail.providerMessageId,
+          providerSent: detail.providerSent,
+          providerDelivered: detail.providerDelivered,
+          providerErrorRaw: detail.providerErrorRaw,
+          deliveredAt: detail.deliveredAt,
+          updatedAt: detail.updatedAt,
+          events: detail.procedureEvents.map((e) => e.id),
+          webhooks: detail.relatedWebhooks.map((w) => [w.id, w.parsedOk]),
+          ledger: detail.ledgerTransactions.map((l) => l.id),
+          jobs: detail.queueJobs.map((j) => [j.id, j.state, j.retryCount, j.completedOn]),
+        });
+
+        if (nextSig !== lastDetailSig) {
+          const bodyEl = dialogEl.querySelector<HTMLElement>('.fn-dialog-body');
+          const prevScrollTop = bodyEl?.scrollTop ?? 0;
+          lastDetailSig = nextSig;
+          openDialog('admin-dialog', title, renderTaskDetailHtml(detail));
+          if (isBackground && bodyEl) {
+            bodyEl.scrollTop = prevScrollTop;
+          }
+          if (isBackground) {
+            void outgoingTable.refresh(true);
+          }
+        }
+
+        if (!isPendingTask(detail)) {
+          stopModalPoller();
+        }
+        return detail;
+      } finally {
+        if (detailAbort === controller) {
+          detailAbort = null;
         }
       }
-
-      if (!isPendingTask(detail)) {
-        stopModalPoller();
-      }
-      return detail;
     };
 
     try {
       const initialDetail = await loadDetail(false);
-      if (dialogEl?.open && initialDetail && isPendingTask(initialDetail)) {
+      if (seq === detailOpenSeq && dialogEl?.open && initialDetail && isPendingTask(initialDetail)) {
         modalPoller = createAutoRefresh({
           task: async (isBackground) => {
             await loadDetail(isBackground);
           },
           fastIntervalMs: 4_000,
           idleIntervalMs: 4_000,
-          isActive: () => Boolean(dialogEl?.open),
+          isActive: () => seq === detailOpenSeq && Boolean(dialogEl?.open),
           isHot: () => true,
         });
         modalPoller.start(false);
       }
     } catch (err) {
+      if (seq !== detailOpenSeq || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
       const msg = err instanceof ApiError ? err.message : 'Не удалось загрузить детализацию задачи';
-      openDialog(
-        'admin-dialog',
-        title,
-        `<div class="fn-alert" data-variant="danger">${escapeHtml(msg)}</div>`,
-      );
+      if (dialogEl?.open) {
+        openDialog(
+          'admin-dialog',
+          title,
+          `<div class="fn-alert" data-variant="danger">${escapeHtml(msg)}</div>`,
+        );
+      }
       showToast(msg, 'danger');
     }
   };
@@ -715,13 +746,8 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
         .map((c) => `<option value="${c.id}">${escapeHtml(c.companyName)}</option>`)
         .join('')}`;
 
-      const prevOut = outClientSelect.value;
-      outClientSelect.innerHTML = optionsHtml;
-      if (prevOut) outClientSelect.value = prevOut;
-
-      const prevIn = inClientSelect.value;
-      inClientSelect.innerHTML = optionsHtml;
-      if (prevIn) inClientSelect.value = prevIn;
+      updateSelectOptionsSafely(outClientSelect, optionsHtml);
+      updateSelectOptionsSafely(inClientSelect, optionsHtml);
     } catch {
       // Non-fatal
     }
@@ -913,29 +939,31 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     watchVisibilityEl: panelIncoming,
   });
 
-  const selectTab = (which: 'outgoing' | 'incoming') => {
+  let incomingBootstrapped = false;
+
+  const activateTab = (which: 'outgoing' | 'incoming') => {
+    const changed = activeTab !== which;
     activeTab = which;
     tabOutgoing.setAttribute('aria-selected', String(which === 'outgoing'));
     tabIncoming.setAttribute('aria-selected', String(which === 'incoming'));
     panelOutgoing.hidden = which !== 'outgoing';
     panelIncoming.hidden = which !== 'incoming';
-    if (which === 'incoming' && !incomingTable.isInitialized()) {
-      void incomingPoller.triggerNow(false);
+    if (!changed) return;
+    if (which === 'incoming' && !incomingBootstrapped) {
+      incomingBootstrapped = true;
+      void incomingTable
+        .reset({ showLoading: true })
+        .catch(() => {})
+        .then(() => incomingPoller.start(false));
     }
   };
 
-  tabOutgoing.addEventListener('click', () => selectTab('outgoing'));
-  tabIncoming.addEventListener('click', () => selectTab('incoming'));
+  tabOutgoing.addEventListener('click', () => activateTab('outgoing'));
+  tabIncoming.addEventListener('click', () => activateTab('incoming'));
   container.querySelector('#admin-details-tabs')?.addEventListener('ot-tab-change', (e) => {
     const detail = (e as CustomEvent<{ index?: number }>).detail;
-    if (detail?.index === 0) {
-      activeTab = 'outgoing';
-    } else if (detail?.index === 1) {
-      activeTab = 'incoming';
-      if (!incomingTable.isInitialized()) {
-        void incomingPoller.triggerNow(false);
-      }
-    }
+    if (detail?.index === 0) activateTab('outgoing');
+    else if (detail?.index === 1) activateTab('incoming');
   });
 
   // Outgoing events
@@ -998,7 +1026,6 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     .reset({ showLoading: true })
     .catch(() => {})
     .then(() => outgoingPoller.start(false));
-  incomingPoller.start(false);
 
   return () => {
     outgoingPoller.stop();
@@ -1006,6 +1033,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     outgoingTable.destroy();
     incomingTable.destroy();
     stopModalPoller();
+    cancelDetailFetch();
     dialogEl?.removeEventListener('close', onDialogClose);
     dialogEl?.classList.remove('fn-dialog--wide');
   };

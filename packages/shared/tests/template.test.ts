@@ -21,6 +21,24 @@ describe('template utilities', () => {
     expect(hasTemplateVariables('Код: {{code}}')).toBe(true);
     expect(hasTemplateVariables('Обычный текст без переменных')).toBe(false);
     expect(hasTemplateVariables('Пустые {{}}')).toBe(false);
+    expect(hasTemplateVariables('Пробелы {{   }}')).toBe(false);
+  });
+
+  it('leaves empty or whitespace-only braces untouched and preserves non-empty duplicate keys', () => {
+    expect(renderTemplate('Тест {{   }} {{name}}', { name: 'Ольга' })).toEqual({
+      text: 'Тест {{   }} Ольга',
+      missingVars: [],
+    });
+
+    expect(
+      renderTemplate('Привет, {{name}}!', {
+        Name: 'Анна',
+        name: '   ',
+      }),
+    ).toEqual({
+      text: 'Привет, Анна!',
+      missingVars: [],
+    });
   });
 
   it('renders variables with case-insensitive trimmed key matching', () => {

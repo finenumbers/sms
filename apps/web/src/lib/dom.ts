@@ -17,6 +17,75 @@ export function formatDateTime(input: string | Date | null | undefined): string 
   return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} / ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+/**
+ * Converts a local HTML `<input type="date">` value (`YYYY-MM-DD`) into an exact UTC ISO
+ * boundary timestamp representing the start (00:00:00.000) or end (23:59:59.999) of that
+ * local calendar day in the user's browser timezone.
+ */
+export function localDateInputToIsoBound(
+  dateStr: string | null | undefined,
+  endOfDay: boolean,
+): string | undefined {
+  const trimmed = (dateStr ?? '').trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = endOfDay
+    ? new Date(year, month - 1, day, 23, 59, 59, 999)
+    : new Date(year, month - 1, day, 0, 0, 0, 0);
+  if (
+    Number.isNaN(dt.getTime()) ||
+    dt.getFullYear() !== year ||
+    dt.getMonth() !== month - 1 ||
+    dt.getDate() !== day
+  ) {
+    return undefined;
+  }
+  return dt.toISOString();
+}
+
+const pendingSelectOptions = new WeakMap<HTMLSelectElement, string>();
+const selectBlurWired = new WeakSet<HTMLSelectElement>();
+
+/**
+ * Updates `<select>` options without interrupting an open/focused dropdown.
+ * If the select is currently focused, defers DOM replacement until `blur`.
+ */
+export function updateSelectOptionsSafely(
+  select: HTMLSelectElement,
+  optionsHtml: string,
+): void {
+  const apply = (html: string) => {
+    if (select.dataset.fnLastOptionsHtml === html) return;
+    const prevVal = select.value;
+    select.innerHTML = html;
+    select.dataset.fnLastOptionsHtml = html;
+    if (prevVal) {
+      select.value = prevVal;
+    }
+  };
+
+  if (document.activeElement === select) {
+    pendingSelectOptions.set(select, optionsHtml);
+    if (!selectBlurWired.has(select)) {
+      selectBlurWired.add(select);
+      select.addEventListener('blur', () => {
+        const queued = pendingSelectOptions.get(select);
+        if (queued !== undefined) {
+          pendingSelectOptions.delete(select);
+          apply(queued);
+        }
+      });
+    }
+    return;
+  }
+
+  pendingSelectOptions.delete(select);
+  apply(optionsHtml);
+}
+
 export function renderDateTimeCell(input: string | Date | null | undefined): string {
   if (!input) return '<span class="fn-field-hint">—</span>';
   const d = typeof input === 'string' ? new Date(input) : input;
@@ -149,11 +218,26 @@ export function showToast(
 export function wireDialogClose(dialogId: string): HTMLDialogElement | null {
   const dialog = document.getElementById(dialogId) as HTMLDialogElement | null;
   if (!dialog) return null;
+  let pointerDownOnBackdrop = false;
+
+  dialog.addEventListener('pointerdown', (e) => {
+    pointerDownOnBackdrop = e.target === dialog;
+  });
+
   dialog.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('[data-close-dialog]') || target === dialog) {
+    if (target?.closest('[data-close-dialog]')) {
+      pointerDownOnBackdrop = false;
       dialog.close();
+      return;
     }
+    if (target === dialog && pointerDownOnBackdrop) {
+      const sel = window.getSelection?.();
+      if (!sel || sel.toString().length === 0) {
+        dialog.close();
+      }
+    }
+    pointerDownOnBackdrop = false;
   });
   return dialog;
 }

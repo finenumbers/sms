@@ -97,7 +97,9 @@ export function registerClientRoutes(
     clientScope.addHook('preHandler', async (request: FastifyRequest) => {
       const rawToken = request.cookies[CLIENT_SESSION_COOKIE];
       const adminRawToken = request.cookies[ADMIN_SESSION_COOKIE];
-      const ctx = await getClientAuthContext(db, rawToken, adminRawToken);
+      const ctx = await getClientAuthContext(db, rawToken, adminRawToken, {
+        includeNumbers: false,
+      });
       if (!ctx) {
         throw unauthorized('Требуется авторизация в личном кабинете');
       }
@@ -452,6 +454,7 @@ export function registerClientRoutes(
       const q = request.query as Record<string, string | undefined>;
       const format = (q.format ?? 'xlsx').toLowerCase();
 
+      const exportLimit = 10000;
       const data = await queryClientOutgoing(db, ctx.client.id, {
         from: q.from,
         to: q.to,
@@ -460,8 +463,8 @@ export function registerClientRoutes(
         status: q.status,
         campaignId: q.campaignId,
         page: 1,
-        limit: 10000,
-        maxLimit: 10000,
+        limit: exportLimit,
+        maxLimit: exportLimit,
         pstnProvider,
         maxLivePstnLookups: 30,
       });
@@ -482,10 +485,17 @@ export function registerClientRoutes(
         errorMessage: item.errorMessage,
       }));
 
+      const truncated = data.total > exportRows.length;
+      const exportMeta = { truncated, totalRows: data.total, exportLimit };
       const dateTag = new Date().toISOString().slice(0, 10);
 
+      reply
+        .header('X-Export-Limit', String(exportLimit))
+        .header('X-Export-Total', String(data.total))
+        .header('X-Export-Truncated', truncated ? 'true' : 'false');
+
       if (format === 'csv') {
-        const csv = exportOutgoingDetailsCsv(exportRows);
+        const csv = exportOutgoingDetailsCsv(exportRows, exportMeta);
         reply
           .header('Content-Type', 'text/csv; charset=utf-8')
           .header('Content-Disposition', `attachment; filename="sms-details-${dateTag}.csv"`)
@@ -493,7 +503,7 @@ export function registerClientRoutes(
         return;
       }
 
-      const xlsx = await exportOutgoingDetailsXlsx(exportRows);
+      const xlsx = await exportOutgoingDetailsXlsx(exportRows, exportMeta);
       reply
         .header(
           'Content-Type',
@@ -508,14 +518,15 @@ export function registerClientRoutes(
       const q = request.query as Record<string, string | undefined>;
       const format = (q.format ?? 'xlsx').toLowerCase();
 
+      const exportLimit = 10000;
       const data = await queryClientIncoming(db, ctx.client.id, {
         from: q.from,
         to: q.to,
         receiver: q.receiver,
         search: q.search,
         page: 1,
-        limit: 10000,
-        maxLimit: 10000,
+        limit: exportLimit,
+        maxLimit: exportLimit,
         pstnProvider,
         maxLivePstnLookups: 30,
       });
@@ -529,10 +540,17 @@ export function registerClientRoutes(
         text: item.text,
       }));
 
+      const truncated = data.total > exportRows.length;
+      const exportMeta = { truncated, totalRows: data.total, exportLimit };
       const dateTag = new Date().toISOString().slice(0, 10);
 
+      reply
+        .header('X-Export-Limit', String(exportLimit))
+        .header('X-Export-Total', String(data.total))
+        .header('X-Export-Truncated', truncated ? 'true' : 'false');
+
       if (format === 'csv') {
-        const csv = exportIncomingDetailsCsv(exportRows);
+        const csv = exportIncomingDetailsCsv(exportRows, exportMeta);
         reply
           .header('Content-Type', 'text/csv; charset=utf-8')
           .header(
@@ -543,7 +561,7 @@ export function registerClientRoutes(
         return;
       }
 
-      const xlsx = await exportIncomingDetailsXlsx(exportRows);
+      const xlsx = await exportIncomingDetailsXlsx(exportRows, exportMeta);
       reply
         .header(
           'Content-Type',

@@ -61,7 +61,9 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
     const rawToken = request.cookies[CLIENT_SESSION_COOKIE];
     const adminRawToken = request.cookies[ADMIN_SESSION_COOKIE];
     if (rawToken) {
-      const ctx = await getClientAuthContext(db, rawToken, adminRawToken);
+      const ctx = await getClientAuthContext(db, rawToken, adminRawToken, {
+        includeNumbers: false,
+      });
       if (ctx) {
         assertCsrf(request, ctx.csrfToken);
         if (ctx.impersonation) {
@@ -139,7 +141,9 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database): void {
       if (ctx) {
         assertCsrf(request, ctx.csrfToken);
         if (clientRawToken) {
-          const clientCtx = await getClientAuthContext(db, clientRawToken, rawToken);
+          const clientCtx = await getClientAuthContext(db, clientRawToken, rawToken, {
+            includeNumbers: false,
+          });
           if (clientCtx?.impersonation?.adminId === ctx.admin.id) {
             shouldClearClientCookie = true;
             await logAdminAudit(db, {

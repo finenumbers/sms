@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ExcelJS from 'exceljs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getInsecureProductionConfigWarnings, loadConfig } from '../src/config.js';
 import { LivePstnClient, PstnApiError } from '../src/integrations/pstn/pstn-client.js';
@@ -287,7 +288,7 @@ describe('LiveRunexisClient auth mutex & API calls', () => {
 
   it('deduplicates concurrent login calls via in-flight mutex and parses numbers', async () => {
     let loginCalls = 0;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.endsWith('/api/v1/login')) {
         loginCalls += 1;
@@ -729,5 +730,221 @@ describe('Wave 2 security helpers', () => {
     expect(() => decodeTimeIntIdCursor(rollover)).toThrow(/Некорректный курсор/);
     const big = encodeTimeIdCursor('2026-12-10T14:00:00.000Z', '3000000000');
     expect(() => decodeTimeIntIdCursor(big)).toThrow(/Некорректный курсор/);
+  });
+});
+
+describe('Wave 3 hardening: Runexis token refresh, XLSX injection & truncation, errors & PSTN edge cases', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('LiveRunexisClient refreshes near-expiry token via /api/v1/refresh and retries once on 401 via reloginIfStale', async () => {
+    let loginCount = 0;
+    let refreshCount = 0;
+    let smsSettingsCalls = 0;
+    const seenAuthHeaders: string[] = [];
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url.endsWith('/api/v1/login')) {
+        loginCount += 1;
+        // First login returns a token already inside the 60s safety window so the next call refreshes
+        const tokenExpire =
+          loginCount === 1
+            ? new Date(Date.now() + 10_000).toISOString()
+            : new Date(Date.now() + 3_600_000).toISOString();
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              token: `login-tok-${loginCount}`,
+              refresh_token: `ref-tok-${loginCount}`,
+              token_expire: tokenExpire,
+              refresh_token_expire: new Date(Date.now() + 86_400_000).toISOString(),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith('/api/v1/refresh')) {
+        refreshCount += 1;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              token: `refreshed-tok-${refreshCount}`,
+              refresh_token: `ref-tok-next-${refreshCount}`,
+              token_expire: new Date(Date.now() + 3_600_000).toISOString(),
+              refresh_token_expire: new Date(Date.now() + 86_400_000).toISOString(),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith('/api/v1/sms/settings')) {
+        smsSettingsCalls += 1;
+        seenAuthHeaders.push(headers.Authorization ?? '');
+        // Simulate server rejecting the refreshed token once with 401 -> must relogin and retry
+        if (headers.Authorization === 'Bearer refreshed-tok-1' && smsSettingsCalls === 2) {
+          return new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401 });
+        }
+        return new Response(
+          JSON.stringify({ success: true, data: { hook_url: 'https://sms.finenumbers.com/hook' } }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(JSON.stringify({ success: true, data: {} }), { status: 200 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new LiveRunexisClient({
+      baseUrl: 'https://didapi.runexis.ru',
+      email: 'api@test.local',
+      password: 'secret',
+    });
+
+    // Call 1: logs in and gets short-lived token login-tok-1
+    await client.getSmsSettings();
+    // Call 2: sees token inside safety window -> calls /api/v1/refresh -> gets refreshed-tok-1 ->
+    // hits 401 -> reloginIfStale triggers login #2 -> retries with login-tok-2 and succeeds!
+    const settings = await client.getSmsSettings();
+
+    expect(settings.hookUrl).toBe('https://sms.finenumbers.com/hook');
+    expect(loginCount).toBe(2);
+    expect(refreshCount).toBe(1);
+    expect(seenAuthHeaders).toEqual([
+      'Bearer login-tok-1',
+      'Bearer refreshed-tok-1',
+      'Bearer login-tok-2',
+    ]);
+  });
+
+  it('neutralizes formula injection in generated XLSX/CSV files and includes truncation warning when truncated', async () => {
+    const outgoingRows = [
+      {
+        createdAt: '2026-12-10T10:00:00.000Z',
+        campaignName: '=CMD|"calc"!A0',
+        senderNumber: '79391125968',
+        recipientNumber: '79991112233',
+        recipientOperator: '+МТС',
+        recipientGar: '@Москва',
+        text: '=HYPERLINK("https://evil.example","Click")',
+        pdu: 1,
+        status: 'delivered',
+        billingStatus: 'captured',
+        heldKopeks: 350,
+        chargedKopeks: 350,
+        errorMessage: '-1+1',
+      },
+    ];
+
+    const xlsxBuf = await exportOutgoingDetailsXlsx(outgoingRows, {
+      truncated: true,
+      totalRows: 12345,
+      exportLimit: 10000,
+    });
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(xlsxBuf as unknown as ArrayBuffer);
+
+    const dataSheet = wb.getWorksheet('Детализация SMS');
+    expect(dataSheet).toBeDefined();
+    const row2 = dataSheet!.getRow(2);
+    expect(String(row2.getCell(2).value)).toBe(`'=CMD|"calc"!A0`);
+    expect(String(row2.getCell(5).value)).toBe(`'+МТС`);
+    expect(String(row2.getCell(6).value)).toBe(`'@Москва`);
+    expect(String(row2.getCell(7).value)).toBe(`'=HYPERLINK("https://evil.example","Click")`);
+    expect(String(row2.getCell(12).value)).toBe(`'-1+1`);
+
+    const noteSheet = wb.getWorksheet('Примечание');
+    expect(noteSheet).toBeDefined();
+    expect(String(noteSheet!.getRow(2).getCell(1).value)).toContain('10');
+    expect(String(noteSheet!.getRow(2).getCell(1).value)).toContain('12');
+
+    const csv = exportOutgoingDetailsCsv(outgoingRows, {
+      truncated: true,
+      totalRows: 12345,
+      exportLimit: 10000,
+    });
+    expect(csv).toContain(`'=HYPERLINK`);
+    expect(csv).toContain('выгрузка ограничена');
+
+    const incXlsx = await exportIncomingDetailsXlsx(
+      [
+        {
+          receivedAt: '2026-12-10T10:00:00.000Z',
+          senderNumber: '79991112233',
+          senderOperator: '=OP',
+          senderGar: null,
+          receiverNumber: '79391125968',
+          text: '\t=SUM(A1:A2)',
+        },
+      ],
+      { truncated: true, totalRows: 10500, exportLimit: 10000 },
+    );
+    const incWb = new ExcelJS.Workbook();
+    await incWb.xlsx.load(incXlsx as unknown as ArrayBuffer);
+    expect(String(incWb.getWorksheet('Входящие SMS')!.getRow(2).getCell(6).value)).toBe(
+      `'\t=SUM(A1:A2)`,
+    );
+    expect(incWb.getWorksheet('Примечание')).toBeDefined();
+    const incCsv = exportIncomingDetailsCsv(
+      [
+        {
+          receivedAt: '2026-12-10T10:00:00.000Z',
+          senderNumber: '79991112233',
+          senderOperator: null,
+          senderGar: null,
+          receiverNumber: '79391125968',
+          text: '=2+2',
+        },
+      ],
+      { truncated: true, totalRows: 10500, exportLimit: 10000 },
+    );
+    expect(incCsv).toContain(`'=2+2`);
+    expect(incCsv).toContain('выгрузка ограничена');
+  });
+
+  it('sanitizeClientError maps upstream provider balance errors to carrier error instead of client balance error', () => {
+    const msg1 = sanitizeClientError('Runexis DIDAPI: Insufficient funds on account balance');
+    expect(msg1).not.toMatch(/runexis|didapi/i);
+    expect(msg1).not.toContain('Недостаточно средств на балансе');
+    expect(msg1).toContain('Временная ошибка оператора связи');
+
+    const msg2 = sanitizeClientError('Недостаточно средств на балансе провайдера');
+    expect(msg2).not.toContain('Недостаточно средств на балансе');
+    expect(msg2).toContain('Временная ошибка оператора связи');
+  });
+
+  it('LivePstnClient rejects malformed range bounds, non-object JSON, and out-of-range matches', async () => {
+    const responses = [
+      // Malformed null/empty bounds (Number(null) === 0 must NOT slip through)
+      {
+        found: true,
+        data: { abc: '999', rangeStart: null, rangeEnd: '', operator: 'ПАО "МТС"', garTerritory: 'Москва' },
+      },
+      // Mismatched range not covering queried 9991234567
+      {
+        found: true,
+        data: { abc: '999', rangeStart: 2000000, rangeEnd: 2999999, operator: 'ПАО "МТС"', garTerritory: 'Москва' },
+      },
+      // Non-object JSON body
+      null,
+    ];
+    let idx = 0;
+    const client = new LivePstnClient({
+      baseUrl: 'https://pstn.test.local',
+      apiKey: 'k',
+      fetchImpl: (async () =>
+        new Response(JSON.stringify(responses[idx++]), { status: 200 })) as typeof fetch,
+    });
+
+    await expect(client.lookupByNational10('9991234567')).resolves.toBeNull();
+    await expect(client.lookupByNational10('9991234567')).resolves.toBeNull();
+    await expect(client.lookupByNational10('9991234567')).resolves.toBeNull();
   });
 });

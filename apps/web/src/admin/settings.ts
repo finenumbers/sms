@@ -272,7 +272,9 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   const logsWrap = container.querySelector<HTMLElement>('#webhook-logs-wrap')!;
   const logsTbody = container.querySelector<HTMLElement>('#webhook-logs-tbody')!;
 
-  const populateSettings = (s: SystemSettingsDto) => {
+  type SettingsSection = 'all' | 'access' | 'limits' | 'sync' | 'webhooks';
+
+  const populateSettings = (s: SystemSettingsDto, section: SettingsSection = 'all') => {
     const merged: SystemSettingsDto = {
       ...s,
       runexisCurrentDlrUrl:
@@ -286,31 +288,40 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
     };
     settings = merged;
 
-    passStatus.innerHTML = merged.runexisPasswordSet
-      ? `<span class="fn-status" data-variant="success">Пароль задан</span>`
-      : `<span class="fn-status" data-variant="neutral">Пароль не задан</span>`;
+    if (section === 'all' || section === 'access') {
+      passStatus.innerHTML = merged.runexisPasswordSet
+        ? `<span class="fn-status" data-variant="success">Пароль задан</span>`
+        : `<span class="fn-status" data-variant="neutral">Пароль не задан</span>`;
 
-    baseUrlInput.value = merged.runexisBaseUrl || 'https://didapi.runexis.ru';
-    emailInput.value = merged.runexisEmail || '';
-    passwordInput.value = '';
+      baseUrlInput.value = merged.runexisBaseUrl || 'https://didapi.runexis.ru';
+      emailInput.value = merged.runexisEmail || '';
+      passwordInput.value = '';
+    }
 
-    ttlInput.value = String(merged.dlrTtlHours);
-    rateInput.value = String(merged.sendRatePerSec);
-    maxRowsInput.value = String(merged.maxXlsxRows);
-    maxPduInput.value = String(merged.maxSmsPdu);
+    if (section === 'all' || section === 'limits') {
+      ttlInput.value = String(merged.dlrTtlHours);
+      rateInput.value = String(merged.sendRatePerSec);
+      maxRowsInput.value = String(merged.maxXlsxRows);
+      maxPduInput.value = String(merged.maxSmsPdu);
+    }
 
-    pollSecInput.value = String(merged.pollIntervalSec);
-    numMinInput.value = String(merged.numbersSyncIntervalMin);
-    publicUrlInput.value = merged.publicBaseUrl || '';
+    if (section === 'all' || section === 'sync') {
+      pollSecInput.value = String(merged.pollIntervalSec);
+      numMinInput.value = String(merged.numbersSyncIntervalMin);
+      publicUrlInput.value = merged.publicBaseUrl || '';
+    }
 
-    const base = (merged.publicBaseUrl || window.location.origin).replace(/\/+$/, '');
-    dlrUrlCode.textContent = merged.dlrWebhookUrl || `${base}/api/hooks/delivery/${merged.webhookSecret}`;
-    inboundUrlCode.textContent =
-      merged.inboundWebhookUrl || `${base}/api/hooks/inbound/${merged.webhookSecret}`;
-    runexisDlrHint.textContent = merged.runexisCurrentDlrUrl
-      ? `В Runexis: ${merged.runexisCurrentDlrUrl}`
-      : 'В Runexis: API Runexis не возвращает текущий dlr-url (применяется через «Применить вебхуки в Runexis»)';
-    runexisHookHint.textContent = `В Runexis: ${merged.runexisCurrentHookUrl || 'не задан'}`;
+    if (section === 'all' || section === 'sync' || section === 'webhooks') {
+      const base = (merged.publicBaseUrl || window.location.origin).replace(/\/+$/, '');
+      dlrUrlCode.textContent =
+        merged.dlrWebhookUrl || `${base}/api/hooks/delivery/${merged.webhookSecret}`;
+      inboundUrlCode.textContent =
+        merged.inboundWebhookUrl || `${base}/api/hooks/inbound/${merged.webhookSecret}`;
+      runexisDlrHint.textContent = merged.runexisCurrentDlrUrl
+        ? `В Runexis: ${merged.runexisCurrentDlrUrl}`
+        : 'В Runexis: API Runexis не возвращает текущий dlr-url (применяется через «Применить вебхуки в Runexis»)';
+      runexisHookHint.textContent = `В Runexis: ${merged.runexisCurrentHookUrl || 'не задан'}`;
+    }
   };
 
   const loadSettings = async () => {
@@ -477,7 +488,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
           method: 'PUT',
           body,
         });
-        populateSettings(updated);
+        populateSettings(updated, 'access');
         showToast('Настройки доступа Runexis сохранены', 'success');
       } catch (err) {
         showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения настроек', 'danger');
@@ -527,7 +538,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
             maxSmsPdu: Number(maxPduInput.value),
           },
         });
-        populateSettings(updated);
+        populateSettings(updated, 'limits');
         showToast('Параметры биллинга и лимитов сохранены', 'success');
       } catch (err) {
         showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения лимитов', 'danger');
@@ -549,7 +560,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
             publicBaseUrl: publicUrlInput.value.trim(),
           },
         });
-        populateSettings(updated);
+        populateSettings(updated, 'sync');
         showToast('Настройки синхронизации сохранены', 'success');
       } catch (err) {
         showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения синхронизации', 'danger');
@@ -640,7 +651,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
           });
           closeDialog('admin-dialog');
           if (updated && updated.webhookSecret) {
-            populateSettings(updated);
+            populateSettings(updated, 'webhooks');
           } else {
             await loadSettings();
           }

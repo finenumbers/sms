@@ -52,6 +52,17 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
   let parsedFile: ParsedXlsxResponse | null = null;
   let isLaunching = false;
+  let uploadSeq = 0;
+  let uploadAbort: AbortController | null = null;
+  let templateDebounceTimer: number | null = null;
+
+  // Cached calculation summary used for lightweight balance-only UI updates
+  let lastTotalCostKopeks = 0;
+  let lastValidCount = 0;
+  let lastPhoneHasBlockingIssues = false;
+  let lastBlockingSummary: string | null = null;
+  let lastSenderBlockedMsg: string | null = null;
+  let lastHasTemplate = false;
 
   const previewCarrierCache = new Map<string, PhoneCarrierInfoDto>();
   let allPreviews: PreviewRowInfo[] = [];
@@ -520,11 +531,69 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     });
   };
 
-  const recalculateAllRows = () => {
+  const clearTemplateDebounce = () => {
+    if (templateDebounceTimer !== null) {
+      window.clearTimeout(templateDebounceTimer);
+      templateDebounceTimer = null;
+    }
+  };
+
+  const updateBalanceAvailability = () => {
     const available = ctx.me.client.availableKopeks;
     kpiAvail.textContent = formatKopeks(available);
 
     if (!parsedFile) {
+      kpiCostCard.classList.remove('is-danger');
+      kpiCostCard.classList.add('is-accent');
+      balanceError.hidden = true;
+      balanceError.textContent = '';
+      launchBtn.disabled = true;
+      return;
+    }
+
+    const insufficient = !lastPhoneHasBlockingIssues && lastTotalCostKopeks > available;
+    kpiCostCard.classList.toggle('is-danger', insufficient);
+    kpiCostCard.classList.toggle('is-accent', !insufficient);
+
+    if (lastPhoneHasBlockingIssues) {
+      balanceError.hidden = false;
+      balanceError.textContent =
+        lastBlockingSummary ??
+        'Запуск рассылки заблокирован: в файле есть номера, которые нельзя нормализовать в российские DEF-номера (+7 9XX XXX-XX-XX).';
+    } else if (lastSenderBlockedMsg) {
+      balanceError.hidden = false;
+      balanceError.textContent = lastSenderBlockedMsg;
+    } else if (insufficient) {
+      balanceError.hidden = false;
+      balanceError.textContent = `Недостаточно доступных средств для рассылки: требуется ${formatKopeks(lastTotalCostKopeks)}, доступно ${formatKopeks(available)}.`;
+    } else {
+      balanceError.hidden = true;
+      balanceError.textContent = '';
+    }
+
+    launchBtn.disabled =
+      isLaunching ||
+      hasNoNumbers ||
+      !senderSelect.value ||
+      lastPhoneHasBlockingIssues ||
+      Boolean(lastSenderBlockedMsg) ||
+      !lastHasTemplate ||
+      lastValidCount === 0 ||
+      insufficient;
+  };
+
+  const recalculateAllRows = () => {
+    clearTemplateDebounce();
+    const available = ctx.me.client.availableKopeks;
+    kpiAvail.textContent = formatKopeks(available);
+
+    if (!parsedFile) {
+      lastTotalCostKopeks = 0;
+      lastValidCount = 0;
+      lastPhoneHasBlockingIssues = false;
+      lastBlockingSummary = null;
+      lastSenderBlockedMsg = null;
+      lastHasTemplate = false;
       launchBtn.disabled = true;
       return;
     }
@@ -777,36 +846,15 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       previewFooter.hidden = true;
     }
 
-    // 6. Blocking reason / balance check right above the launch button
-    const insufficient = !phoneAnalysis.hasBlockingIssues && totalCostKopeks > available;
-    kpiCostCard.classList.toggle('is-danger', insufficient);
-    kpiCostCard.classList.toggle('is-accent', !insufficient);
+    // 6. Cache calculation state and update balance availability + launch button state
+    lastTotalCostKopeks = totalCostKopeks;
+    lastValidCount = validCount;
+    lastPhoneHasBlockingIssues = phoneAnalysis.hasBlockingIssues;
+    lastBlockingSummary = phoneAnalysis.blockingSummary;
+    lastSenderBlockedMsg = senderBlockedMsg;
+    lastHasTemplate = hasTemplate;
 
-    if (phoneAnalysis.hasBlockingIssues) {
-      balanceError.hidden = false;
-      balanceError.textContent =
-        phoneAnalysis.blockingSummary ??
-        'Запуск рассылки заблокирован: в файле есть номера, которые нельзя нормализовать в российские DEF-номера (+7 9XX XXX-XX-XX).';
-    } else if (senderBlockedMsg) {
-      balanceError.hidden = false;
-      balanceError.textContent = senderBlockedMsg;
-    } else if (insufficient) {
-      balanceError.hidden = false;
-      balanceError.textContent = `Недостаточно доступных средств для рассылки: требуется ${formatKopeks(totalCostKopeks)}, доступно ${formatKopeks(available)}.`;
-    } else {
-      balanceError.hidden = true;
-      balanceError.textContent = '';
-    }
-
-    launchBtn.disabled =
-      isLaunching ||
-      hasNoNumbers ||
-      !senderSelect.value ||
-      phoneAnalysis.hasBlockingIssues ||
-      Boolean(senderBlockedMsg) ||
-      !hasTemplate ||
-      validCount === 0 ||
-      insufficient;
+    updateBalanceAvailability();
   };
 
   const handleFileUpload = async (file: File) => {
@@ -814,6 +862,12 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       showToast('Поддерживаются только файлы формата .xlsx', 'danger');
       return;
     }
+
+    clearTemplateDebounce();
+    const seq = ++uploadSeq;
+    uploadAbort?.abort();
+    const controller = new AbortController();
+    uploadAbort = controller;
 
     dropzoneTitle.textContent = `Загрузка и разбор ${file.name}…`;
     dropzoneSub.textContent = 'Пожалуйста, подождите';
@@ -825,7 +879,9 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       const res = await apiRequest<ParsedXlsxResponse>('/api/client/campaigns/parse-xlsx', {
         method: 'POST',
         body: fd,
+        signal: controller.signal,
       });
+      if (seq !== uploadSeq || controller.signal.aborted) return;
 
       parsedFile = res;
       dropzoneTitle.textContent = `Загружен файл: ${res.filename}`;
@@ -860,10 +916,15 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
         );
       }
     } catch (err) {
+      if (seq !== uploadSeq || controller.signal.aborted) return;
       const msg = err instanceof ApiError ? err.message : 'Не удалось разобрать XLSX-файл';
       showToast(msg, 'danger');
       dropzoneTitle.textContent = 'Перетащите .xlsx файл сюда или нажмите для выбора';
       dropzoneSub.textContent = 'Ошибка разбора файла. Попробуйте другой .xlsx';
+    } finally {
+      if (uploadAbort === controller) {
+        uploadAbort = null;
+      }
     }
   };
 
@@ -896,10 +957,27 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     recalculateAllRows();
   });
   senderSelect.addEventListener('change', recalculateAllRows);
-  templateTextarea.addEventListener('input', recalculateAllRows);
+  templateTextarea.addEventListener('input', () => {
+    clearTemplateDebounce();
+    templateDebounceTimer = window.setTimeout(() => {
+      templateDebounceTimer = null;
+      recalculateAllRows();
+    }, 150);
+  });
 
   const resetUploadEditor = () => {
+    uploadSeq += 1;
+    uploadAbort?.abort();
+    uploadAbort = null;
+    clearTemplateDebounce();
+    resetPreviewCarrierLookup();
     parsedFile = null;
+    allPreviews = [];
+    renderedPreviewCount = 0;
+    previewTbody.innerHTML = '';
+    previewSection.hidden = true;
+    previewCounter.textContent = '';
+    previewFooter.hidden = true;
     editor.hidden = true;
     nameInput.value = '';
     templateTextarea.value = '';
@@ -909,6 +987,8 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     phoneSummaryEl.hidden = true;
     blockingBox.hidden = true;
     duplicatesBox.hidden = true;
+    skippedBox.hidden = true;
+    balanceError.hidden = true;
     recalculateAllRows();
   };
 
@@ -919,6 +999,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     tableWrap: campaignsTableWrap,
     colSpan: 12,
     pageSize: 20,
+    maxLiveWindowRows: 100,
     visibilityEl: container,
     emptyText: 'Групповых рассылок пока нет',
     errorText: 'Не удалось загрузить рассылки',
@@ -1003,6 +1084,9 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   });
 
   launchBtn.addEventListener('click', async () => {
+    if (templateDebounceTimer !== null) {
+      recalculateAllRows();
+    }
     if (!parsedFile || launchBtn.disabled) return;
     const precheck = analyzeBulkPhoneColumn(parsedFile.rows, phoneColSelect.value);
     if (precheck.hasBlockingIssues) {
@@ -1058,7 +1142,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     void ctx.refreshBalance();
   });
 
-  const onBalanceEvent = () => recalculateAllRows();
+  const onBalanceEvent = () => updateBalanceAvailability();
   window.addEventListener('fn:balance-updated', onBalanceEvent);
 
   void campaignsTable
@@ -1067,6 +1151,10 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     .then(() => campaignsPoller.start(false));
 
   return () => {
+    uploadSeq += 1;
+    uploadAbort?.abort();
+    uploadAbort = null;
+    clearTemplateDebounce();
     campaignsPoller.stop();
     campaignsTable.destroy();
     previewObserver.disconnect();

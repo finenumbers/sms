@@ -7,12 +7,13 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "@finenumbers/shared": "*",
     "@fontsource-variable/golos-text": "^5.3.1",
-    "@knadh/oat": "latest"
+    "@knadh/oat": "1.1.0"
   },
   "devDependencies": {
     "typescript": "^5.8.2",

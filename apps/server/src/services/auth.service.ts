@@ -404,6 +404,7 @@ export async function getClientAuthContext(
   db: Database,
   rawToken?: string,
   adminRawToken?: string,
+  options?: { includeNumbers?: boolean },
 ): Promise<ClientAuthContext | null> {
   if (!rawToken) return null;
   const sessionHash = hashToken(rawToken);
@@ -476,7 +477,8 @@ export async function getClientAuthContext(
     };
   }
 
-  const assignedNumbers = await fetchClientNumbers(db, client.id);
+  const assignedNumbers =
+    options?.includeNumbers === false ? [] : await fetchClientNumbers(db, client.id);
   const balanceKopeks = Number(client.balanceKopeks);
   const heldKopeks = Number(client.heldKopeks);
 

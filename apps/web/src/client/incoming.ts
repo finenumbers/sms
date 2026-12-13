@@ -9,6 +9,7 @@ import { createAutoRefresh } from '../lib/auto-refresh';
 import {
   escapeHtml,
   formatDateTime,
+  localDateInputToIsoBound,
   openDialog,
   renderCarrierCell,
   renderDateTimeCell,
@@ -97,8 +98,8 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
 
   const syncFiltersFromInputs = () => {
     appliedFilters = {
-      from: fromInput.value,
-      to: toInput.value,
+      from: localDateInputToIsoBound(fromInput.value, false) ?? '',
+      to: localDateInputToIsoBound(toInput.value, true) ?? '',
       receiver: receiverSelect.value,
       search: searchInput.value.trim(),
     };

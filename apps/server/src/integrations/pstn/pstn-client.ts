@@ -29,24 +29,44 @@ export interface LivePstnClientOptions {
   fetchImpl?: typeof fetch;
 }
 
-function parseRangeRow(raw: unknown): PstnRangeMatch | null {
+function parseRangeBound(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 0 && raw <= 9_999_999 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d{1,7}$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n >= 0 && n <= 9_999_999 ? n : null;
+  }
+  return null;
+}
+
+function parseRangeRow(raw: unknown, phone10?: string): PstnRangeMatch | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const abc = typeof obj.abc === 'string' ? obj.abc.trim() : '';
-  const rangeStart = Number(obj.rangeStart);
-  const rangeEnd = Number(obj.rangeEnd);
+  const rangeStart = parseRangeBound(obj.rangeStart);
+  const rangeEnd = parseRangeBound(obj.rangeEnd);
   const operator = typeof obj.operator === 'string' ? obj.operator.trim() : '';
   const garTerritory = typeof obj.garTerritory === 'string' ? obj.garTerritory.trim() : '';
 
   if (
     !/^\d{3}$/.test(abc) ||
-    !Number.isInteger(rangeStart) ||
-    !Number.isInteger(rangeEnd) ||
-    rangeStart < 0 ||
+    rangeStart === null ||
+    rangeEnd === null ||
     rangeEnd < rangeStart ||
     !operator
   ) {
     return null;
+  }
+
+  if (phone10) {
+    const phoneAbc = phone10.slice(0, 3);
+    const subNum = Number(phone10.slice(3));
+    if (abc !== phoneAbc || subNum < rangeStart || subNum > rangeEnd) {
+      return null;
+    }
   }
 
   return {
@@ -106,20 +126,24 @@ export class LivePstnClient implements PstnLookupProvider {
         throw new PstnApiError(`PSTN API HTTP ${res.status}`, res.status);
       }
 
-      const json = (await res.json()) as Record<string, unknown>;
+      const parsedJson = (await res.json()) as unknown;
+      if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+        return null;
+      }
+      const json = parsedJson as Record<string, unknown>;
 
       if (useExternalLookup) {
-        if (!json || json.found !== true) {
+        if (json.found !== true) {
           return null;
         }
-        return parseRangeRow(json.data);
+        return parseRangeRow(json.data, phone10);
       }
 
-      const rows = Array.isArray(json?.data) ? json.data : [];
+      const rows = Array.isArray(json.data) ? json.data : [];
       if (rows.length === 0) {
         return null;
       }
-      return parseRangeRow(rows[0]);
+      return parseRangeRow(rows[0], phone10);
     } catch (err) {
       if (err instanceof PstnApiError) {
         throw err;

@@ -120,6 +120,22 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
       return;
     }
 
+    const pgCode =
+      (typeof (err as { code?: unknown })?.code === 'string'
+        ? (err as { code: string }).code
+        : null) ??
+      (typeof (err as { cause?: { code?: unknown } })?.cause?.code === 'string'
+        ? (err as { cause: { code: string } }).cause.code
+        : null);
+
+    if (pgCode === '23505') {
+      reply.code(409).send({
+        error: 'Конфликт данных: такая запись уже существует',
+        code: 'CONFLICT',
+      });
+      return;
+    }
+
     const statusCode =
       typeof (err as { statusCode?: number }).statusCode === 'number'
         ? (err as { statusCode: number }).statusCode

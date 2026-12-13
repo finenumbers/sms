@@ -3,7 +3,8 @@ export interface TemplateRenderResult {
   missingVars: string[];
 }
 
-const TEMPLATE_VAR_REGEX = /\{\{\s*([^{}]+?)\s*\}\}/g;
+// Require at least one non-whitespace, non-brace character inside {{ ... }}
+const TEMPLATE_VAR_REGEX = /\{\{\s*([^{}\s](?:[^{}]*?[^{}\s])?)\s*\}\}/g;
 
 export function hasTemplateVariables(text: string): boolean {
   if (!text) return false;
@@ -44,7 +45,11 @@ export function renderTemplate(
   for (const [key, value] of Object.entries(row)) {
     const normalizedKey = key.trim().toLowerCase();
     if (normalizedKey.length > 0) {
-      lookup.set(normalizedKey, value == null ? '' : String(value).trim());
+      const normalizedValue = value == null ? '' : String(value).trim();
+      const existing = lookup.get(normalizedKey);
+      if (existing === undefined || existing.length === 0 || normalizedValue.length > 0) {
+        lookup.set(normalizedKey, normalizedValue);
+      }
     }
   }
 

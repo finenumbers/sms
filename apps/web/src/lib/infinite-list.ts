@@ -114,6 +114,7 @@ export interface CursorInfiniteTableOptions<T> {
   tableWrap: HTMLElement;
   colSpan: number;
   pageSize?: number;
+  maxLiveWindowRows?: number;
   visibilityEl?: HTMLElement | null;
   emptyText: string;
   errorText: string;
@@ -160,6 +161,7 @@ export function createCursorInfiniteTable<T>(
     tableWrap,
     colSpan,
     pageSize = 30,
+    maxLiveWindowRows: maxLiveWindowRowsOption = LIVE_WINDOW_MAX_ROWS,
     visibilityEl = null,
     emptyText,
     errorText,
@@ -172,16 +174,22 @@ export function createCursorInfiniteTable<T>(
     onDataChanged,
   } = options;
 
+  const effectiveMaxLiveWindowRows = Math.max(pageSize, maxLiveWindowRowsOption);
+
   let items: T[] = [];
   let total = 0;
+  let headBaselineTotal = 0;
   let nextCursor: string | null = null;
   let hasMore = false;
   let initialized = false;
   let isLoadingInitial = false;
   let isLoadingMore = false;
+  let isRefreshing = false;
+  let activeRefreshToken = 0;
   let loadMoreError = false;
   let pendingNewCount = 0;
   let generation = 0;
+  let mutationSeq = 0;
   let lastWindowSig = '';
   let destroyed = false;
 
@@ -216,12 +224,28 @@ export function createCursorInfiniteTable<T>(
 
   const detachSticky = attachStickyTableHeader(tableWrap);
 
+  const serializeItemSig = (item: T): string =>
+    JSON.stringify(getItemSignature ? getItemSignature(item) : item);
+
   const computeListSig = (list: T[], nextTotal: number, nextHasMore: boolean): string =>
     JSON.stringify({
       total: nextTotal,
       hasMore: nextHasMore,
       items: list.map((item) => (getItemSignature ? getItemSignature(item) : item)),
     });
+
+  const patchRowsInPlace = (indices: number[]): boolean => {
+    if (tbody.children.length !== items.length) return false;
+    const scratch = document.createElement('tbody');
+    for (const idx of indices) {
+      const existingRow = tbody.children[idx];
+      if (!existingRow) return false;
+      scratch.innerHTML = renderRow(items[idx], idx);
+      if (scratch.children.length !== 1) return false;
+      existingRow.replaceWith(scratch.firstElementChild!);
+    }
+    return true;
+  };
 
   const isNearTableTop = (): boolean => {
     const rect = tableWrap.getBoundingClientRect();
@@ -342,9 +366,14 @@ export function createCursorInfiniteTable<T>(
 
       total = Math.max(total, res.total, items.length);
       const serverHasMore = Boolean(res.hasMore && res.nextCursor);
-      // Guard against infinite loop if server returned a cursor with 0 new unique rows
-      nextCursor = serverHasMore && res.items.length > 0 ? (res.nextCursor ?? null) : null;
+      const prevCursor = nextCursor;
+      // Guard against infinite loop if server returned a cursor with 0 new unique rows or identical cursor
+      nextCursor =
+        serverHasMore && freshItems.length > 0 && res.nextCursor !== prevCursor
+          ? (res.nextCursor ?? null)
+          : null;
       hasMore = Boolean(nextCursor);
+      mutationSeq += 1;
       lastWindowSig = computeListSig(items, total, hasMore);
 
       isLoadingMore = false;
@@ -367,6 +396,7 @@ export function createCursorInfiniteTable<T>(
     if (destroyed) return;
     const showLoading = opts?.showLoading ?? !initialized;
     const gen = ++generation;
+    mutationSeq += 1;
     isLoadingInitial = true;
     isLoadingMore = false;
     loadMoreError = false;
@@ -384,11 +414,13 @@ export function createCursorInfiniteTable<T>(
 
       items = res.items;
       total = res.total;
+      headBaselineTotal = res.total;
       const serverHasMore = Boolean(res.hasMore && res.nextCursor);
       nextCursor = serverHasMore ? (res.nextCursor ?? null) : null;
       hasMore = Boolean(nextCursor);
       initialized = true;
       isLoadingInitial = false;
+      mutationSeq += 1;
       lastWindowSig = computeListSig(items, total, hasMore);
 
       renderAllRows();
@@ -415,7 +447,7 @@ export function createCursorInfiniteTable<T>(
       await reset({ showLoading: !isBackground });
       return true;
     }
-    if (isLoadingInitial || isLoadingMore) return false;
+    if (isLoadingInitial || isLoadingMore || isRefreshing) return false;
 
     if (!isBackground) {
       const prevSig = lastWindowSig;
@@ -424,89 +456,132 @@ export function createCursorInfiniteTable<T>(
     }
 
     const gen = generation;
-    const nearTop = isNearTableTop();
-    const canRefreshFullWindow = nearTop && items.length <= LIVE_WINDOW_MAX_ROWS;
+    const mut = mutationSeq;
+    const refreshToken = ++activeRefreshToken;
+    isRefreshing = true;
 
-    if (canRefreshFullWindow) {
-      const targetLimit = Math.min(200, Math.max(pageSize, items.length));
-      const res = await fetchPage({ cursor: null, limit: targetLimit });
-      if (destroyed || gen !== generation) return false;
+    try {
+      const nearTop = isNearTableTop();
+      const canRefreshFullWindow = nearTop && items.length <= effectiveMaxLiveWindowRows;
 
-      const serverHasMore = Boolean(res.hasMore && res.nextCursor);
-      const nextSig = computeListSig(res.items, res.total, serverHasMore);
-      if (nextSig === lastWindowSig) {
-        return false;
+      if (canRefreshFullWindow) {
+        const targetLimit = Math.min(effectiveMaxLiveWindowRows, Math.max(pageSize, items.length));
+        const res = await fetchPage({ cursor: null, limit: targetLimit });
+        if (destroyed || gen !== generation || mut !== mutationSeq || isLoadingMore) return false;
+
+        const serverHasMore = Boolean(res.hasMore && res.nextCursor);
+        const nextSig = computeListSig(res.items, res.total, serverHasMore);
+        if (nextSig === lastWindowSig) {
+          return false;
+        }
+
+        const prevItems = items;
+        const sameOrderAndIds =
+          prevItems.length > 0 &&
+          res.items.length === prevItems.length &&
+          res.items.every((item, idx) => getId(item) === getId(prevItems[idx]));
+
+        const changedIndices: number[] = [];
+        if (sameOrderAndIds) {
+          for (let i = 0; i < res.items.length; i += 1) {
+            if (serializeItemSig(res.items[i]) !== serializeItemSig(prevItems[i])) {
+              changedIndices.push(i);
+            }
+          }
+        }
+
+        items = res.items;
+        total = res.total;
+        headBaselineTotal = res.total;
+        nextCursor = serverHasMore ? (res.nextCursor ?? null) : null;
+        hasMore = Boolean(nextCursor);
+        pendingNewCount = 0;
+        loadMoreError = false;
+        lastWindowSig = nextSig;
+
+        renderNewItemsBar();
+        if (sameOrderAndIds) {
+          if (changedIndices.length === 0) {
+            renderFooter();
+          } else if (patchRowsInPlace(changedIndices)) {
+            onAfterRender?.(items, tbody);
+            renderFooter();
+          } else {
+            renderAllRows();
+          }
+        } else {
+          renderAllRows();
+        }
+        onDataChanged?.(items, true);
+        return true;
       }
 
-      items = res.items;
-      total = res.total;
-      nextCursor = serverHasMore ? (res.nextCursor ?? null) : null;
-      hasMore = Boolean(nextCursor);
-      pendingNewCount = 0;
-      loadMoreError = false;
-      lastWindowSig = nextSig;
+      // Scrolled deep down or > effectiveMaxLiveWindowRows loaded:
+      // Fetch only fresh page 1; update existing items in place without shifting scroll,
+      // and show a non-intrusive sticky banner if brand-new records appeared at the top.
+      const res = await fetchPage({ cursor: null, limit: pageSize });
+      if (destroyed || gen !== generation || mut !== mutationSeq || isLoadingMore) return false;
 
-      renderNewItemsBar();
-      renderAllRows();
-      onDataChanged?.(items, true);
-      return true;
-    }
+      const existingIndex = new Map<string, number>();
+      items.forEach((item, idx) => existingIndex.set(getId(item), idx));
 
-    // Scrolled deep down or > 150 rows loaded:
-    // Fetch only fresh page 1; update existing items in place without shifting scroll,
-    // and show a non-intrusive banner if brand-new records appeared at the top.
-    const res = await fetchPage({ cursor: null, limit: pageSize });
-    if (destroyed || gen !== generation) return false;
+      const changedIndices: number[] = [];
+      let freshHeadNewCount = 0;
 
-    const existingIndex = new Map<string, number>();
-    items.forEach((item, idx) => existingIndex.set(getId(item), idx));
-
-    let inPlaceChanged = false;
-    let freshHeadNewCount = 0;
-
-    for (const fresh of res.items) {
-      const id = getId(fresh);
-      const idx = existingIndex.get(id);
-      if (idx === undefined) {
-        freshHeadNewCount += 1;
-      } else {
-        const oldSig = JSON.stringify(getItemSignature ? getItemSignature(items[idx]) : items[idx]);
-        const newSig = JSON.stringify(getItemSignature ? getItemSignature(fresh) : fresh);
-        if (oldSig !== newSig) {
-          items[idx] = fresh;
-          inPlaceChanged = true;
+      for (const fresh of res.items) {
+        const id = getId(fresh);
+        const idx = existingIndex.get(id);
+        if (idx === undefined) {
+          freshHeadNewCount += 1;
+        } else {
+          const oldSig = serializeItemSig(items[idx]);
+          const newSig = serializeItemSig(fresh);
+          if (oldSig !== newSig) {
+            items[idx] = fresh;
+            changedIndices.push(idx);
+          }
         }
       }
-    }
 
-    const totalDelta = Math.max(0, res.total - total);
-    const nextPending = Math.max(freshHeadNewCount, totalDelta);
-    let anythingChanged = inPlaceChanged;
+      const inPlaceChanged = changedIndices.length > 0;
+      const totalDelta = Math.max(0, res.total - headBaselineTotal);
+      const nextPending = Math.max(freshHeadNewCount, totalDelta);
+      let anythingChanged = inPlaceChanged;
 
-    if (res.total > total) {
-      total = res.total;
-      anythingChanged = true;
-    }
-
-    if (nextPending > pendingNewCount) {
-      pendingNewCount = nextPending;
-      renderNewItemsBar();
-      anythingChanged = true;
-    }
-
-    if (inPlaceChanged) {
-      const savedScrollY = window.scrollY;
-      lastWindowSig = computeListSig(items, total, hasMore);
-      renderAllRows();
-      if (Math.abs(window.scrollY - savedScrollY) > 4) {
-        window.scrollTo({ top: savedScrollY, behavior: 'auto' });
+      if (res.total > total) {
+        total = res.total;
+        anythingChanged = true;
       }
-      onDataChanged?.(items, true);
-    } else if (anythingChanged) {
-      renderFooter();
-    }
 
-    return anythingChanged;
+      if (nextPending !== pendingNewCount) {
+        pendingNewCount = nextPending;
+        renderNewItemsBar();
+        anythingChanged = true;
+      }
+
+      if (inPlaceChanged) {
+        lastWindowSig = computeListSig(items, total, hasMore);
+        if (patchRowsInPlace(changedIndices)) {
+          onAfterRender?.(items, tbody);
+          renderFooter();
+        } else {
+          const savedScrollY = window.scrollY;
+          renderAllRows();
+          if (Math.abs(window.scrollY - savedScrollY) > 4) {
+            window.scrollTo({ top: savedScrollY, behavior: 'auto' });
+          }
+        }
+        onDataChanged?.(items, true);
+      } else if (anythingChanged) {
+        renderFooter();
+      }
+
+      return anythingChanged;
+    } finally {
+      if (refreshToken === activeRefreshToken) {
+        isRefreshing = false;
+      }
+    }
   };
 
   // Click handlers on footer & new-items bar
@@ -521,10 +596,12 @@ export function createCursorInfiniteTable<T>(
   newItemsApplyBtn.addEventListener('click', () => {
     pendingNewCount = 0;
     renderNewItemsBar();
-    void reset({ showLoading: false }).then(() => {
-      const top = tableWrap.getBoundingClientRect().top + window.scrollY - 88;
-      window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
-    });
+    void reset({ showLoading: false })
+      .then(() => {
+        const top = tableWrap.getBoundingClientRect().top + window.scrollY - 88;
+        window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+      })
+      .catch(() => {});
   });
 
   // IntersectionObserver + passive scroll fallback for window scrolling
@@ -562,6 +639,9 @@ export function createCursorInfiniteTable<T>(
     destroy() {
       destroyed = true;
       generation += 1;
+      mutationSeq += 1;
+      activeRefreshToken += 1;
+      isRefreshing = false;
       observer?.disconnect();
       observer = null;
       window.removeEventListener('scroll', onWindowScroll);

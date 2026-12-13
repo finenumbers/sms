@@ -97,10 +97,25 @@ describe('normalizePhone', () => {
     expect(formatPhoneDisplay('89991112233')).toBe('+7 (999) 111-22-33');
     expect(formatPhoneDisplay('9991112233')).toBe('+7 (999) 111-22-33');
     expect(formatPhoneDisplay('375291234567')).toBe('+375291234567');
+    expect(formatPhoneDisplay('+81 3-1234-5678')).toBe('+81312345678');
     expect(formatPhoneDisplay('900')).toBe('900');
     expect(formatPhoneDisplay('Sberbank')).toBe('Sberbank');
     expect(formatPhoneDisplay('Alfa123')).toBe('Alfa123');
     expect(formatPhoneDisplay('')).toBe('');
+  });
+
+  it('strips invisible bidi and zero-width characters copied from messengers', () => {
+    expect(normalizePhone('\u202A+7 (999) 111-22-33\u202C')).toEqual({
+      valid: true,
+      normalized: '79991112233',
+      direction: 'ru',
+    });
+    expect(normalizePhone('\uFEFF\u200E8 (916) 222-33-44\u200B')).toEqual({
+      valid: true,
+      normalized: '79162223344',
+      direction: 'ru',
+    });
+    expect(formatPhoneDisplay('\u200E+79991112233\u200F')).toBe('+7 (999) 111-22-33');
   });
 });
 

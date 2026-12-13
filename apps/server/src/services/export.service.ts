@@ -145,7 +145,37 @@ export async function generateCampaignTemplateXlsx(): Promise<Buffer> {
   });
 }
 
-export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Promise<Buffer> {
+export interface ExportDetailsOptions {
+  truncated?: boolean;
+  totalRows?: number;
+  exportLimit?: number;
+}
+
+function buildTruncationWarning(options?: ExportDetailsOptions): string | null {
+  if (!options?.truncated) return null;
+  const limit = options.exportLimit ?? 10000;
+  const total = options.totalRows ?? limit;
+  return `Внимание: выгрузка ограничена первыми ${limit.toLocaleString('ru-RU')} записями из ${total.toLocaleString('ru-RU')}. Сузьте период дат или фильтры для полного отчёта.`;
+}
+
+function addTruncationWarningSheet(
+  wb: ExcelJS.stream.xlsx.WorkbookWriter,
+  options?: ExportDetailsOptions,
+): void {
+  const warning = buildTruncationWarning(options);
+  if (!warning) return;
+  const noteSheet = wb.addWorksheet('Примечание');
+  noteSheet.columns = [{ header: 'Предупреждение об ограничении выгрузки', key: 'note', width: 96 }];
+  noteSheet.getRow(1).font = { bold: true };
+  noteSheet.getRow(1).commit();
+  noteSheet.addRow({ note: warning }).commit();
+  noteSheet.commit();
+}
+
+export async function exportOutgoingDetailsXlsx(
+  rows: ExportOutgoingRow[],
+  options?: ExportDetailsOptions,
+): Promise<Buffer> {
   return writeStreamingWorkbook((wb) => {
     const ws = wb.addWorksheet('Детализация SMS');
     ws.columns = [
@@ -190,6 +220,7 @@ export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Prom
     }
 
     ws.commit();
+    addTruncationWarningSheet(wb, options);
   });
 }
 
@@ -280,7 +311,10 @@ export function escapeCsvField(value: string): string {
   return needsQuotes ? `"${escaped}"` : escaped;
 }
 
-export function exportOutgoingDetailsCsv(rows: ExportOutgoingRow[]): string {
+export function exportOutgoingDetailsCsv(
+  rows: ExportOutgoingRow[],
+  options?: ExportDetailsOptions,
+): string {
   const header = [
     'Дата и время',
     'Тип / Рассылка',
@@ -326,10 +360,20 @@ export function exportOutgoingDetailsCsv(rows: ExportOutgoingRow[]): string {
     );
   }
 
+  const warning = buildTruncationWarning(options);
+  if (warning) {
+    lines.push(
+      ['', '', '', '', '', '', '', '', '', '', '', warning].map(escapeCsvField).join(';'),
+    );
+  }
+
   return '\uFEFF' + lines.join('\r\n');
 }
 
-export async function exportIncomingDetailsXlsx(rows: ExportIncomingRow[]): Promise<Buffer> {
+export async function exportIncomingDetailsXlsx(
+  rows: ExportIncomingRow[],
+  options?: ExportDetailsOptions,
+): Promise<Buffer> {
   return writeStreamingWorkbook((wb) => {
     const ws = wb.addWorksheet('Входящие SMS');
     ws.columns = [
@@ -356,10 +400,14 @@ export async function exportIncomingDetailsXlsx(rows: ExportIncomingRow[]): Prom
     }
 
     ws.commit();
+    addTruncationWarningSheet(wb, options);
   });
 }
 
-export function exportIncomingDetailsCsv(rows: ExportIncomingRow[]): string {
+export function exportIncomingDetailsCsv(
+  rows: ExportIncomingRow[],
+  options?: ExportDetailsOptions,
+): string {
   const header = [
     'Дата и время',
     'Отправитель',
@@ -384,6 +432,11 @@ export function exportIncomingDetailsCsv(rows: ExportIncomingRow[]): string {
         .map(escapeCsvField)
         .join(';'),
     );
+  }
+
+  const warning = buildTruncationWarning(options);
+  if (warning) {
+    lines.push(['', '', '', '', '', warning].map(escapeCsvField).join(';'));
   }
 
   return '\uFEFF' + lines.join('\r\n');

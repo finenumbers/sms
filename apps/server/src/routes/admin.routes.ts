@@ -179,11 +179,19 @@ async function buildAdminClientList(db: Database, singleClientId?: number): Prom
 
   if (clientRows.length === 0) return [];
 
-  const allUsers = await db.select().from(clientUsers);
-  const activeNums = await db
-    .select()
-    .from(clientNumbers)
-    .where(isNull(clientNumbers.unassignedAt));
+  const [allUsers, activeNums] = await Promise.all([
+    singleClientId !== undefined
+      ? db.select().from(clientUsers).where(eq(clientUsers.clientId, singleClientId))
+      : db.select().from(clientUsers),
+    singleClientId !== undefined
+      ? db
+          .select()
+          .from(clientNumbers)
+          .where(
+            and(eq(clientNumbers.clientId, singleClientId), isNull(clientNumbers.unassignedAt)),
+          )
+      : db.select().from(clientNumbers).where(isNull(clientNumbers.unassignedAt)),
+  ]);
 
   const usersByClient = new Map<number, typeof allUsers>();
   for (const u of allUsers) {
@@ -655,54 +663,28 @@ export function registerAdminRoutes(
 
     // ---- Billing ----
     adminScope.get('/api/admin/billing/summary', async (): Promise<AdminBillingSummaryDto> => {
-      const [balRow] = await db
-        .select({
-          totalBalance: sql<string>`COALESCE(SUM(${clients.balanceKopeks}), 0)::text`,
-          totalHeld: sql<string>`COALESCE(SUM(${clients.heldKopeks}), 0)::text`,
-        })
-        .from(clients);
-
       const now = new Date();
       const startOfToday = new Date(
         Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
       );
       const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 
-      const [capturedTodayRow] = await db
-        .select({
-          total: sql<string>`COALESCE(SUM(ABS(${balanceTransactions.amountKopeks})), 0)::text`,
-        })
-        .from(balanceTransactions)
-        .where(
-          and(
-            eq(balanceTransactions.txType, 'capture'),
-            gte(balanceTransactions.createdAt, startOfToday),
-          ),
-        );
-
-      const [capturedMonthRow] = await db
-        .select({
-          total: sql<string>`COALESCE(SUM(ABS(${balanceTransactions.amountKopeks})), 0)::text`,
-        })
-        .from(balanceTransactions)
-        .where(
-          and(
-            eq(balanceTransactions.txType, 'capture'),
-            gte(balanceTransactions.createdAt, startOfMonth),
-          ),
-        );
-
-      const [topupsMonthRow] = await db
-        .select({
-          total: sql<string>`COALESCE(SUM(${balanceTransactions.amountKopeks}), 0)::text`,
-        })
-        .from(balanceTransactions)
-        .where(
-          and(
-            eq(balanceTransactions.txType, 'topup'),
-            gte(balanceTransactions.createdAt, startOfMonth),
-          ),
-        );
+      const [[balRow], [txStatsRow]] = await Promise.all([
+        db
+          .select({
+            totalBalance: sql<string>`COALESCE(SUM(${clients.balanceKopeks}), 0)::text`,
+            totalHeld: sql<string>`COALESCE(SUM(${clients.heldKopeks}), 0)::text`,
+          })
+          .from(clients),
+        db
+          .select({
+            capturedToday: sql<string>`COALESCE(SUM(ABS(${balanceTransactions.amountKopeks})) FILTER (WHERE ${balanceTransactions.txType} = 'capture' AND ${balanceTransactions.createdAt} >= ${startOfToday}), 0)::text`,
+            capturedMonth: sql<string>`COALESCE(SUM(ABS(${balanceTransactions.amountKopeks})) FILTER (WHERE ${balanceTransactions.txType} = 'capture'), 0)::text`,
+            topupsMonth: sql<string>`COALESCE(SUM(${balanceTransactions.amountKopeks}) FILTER (WHERE ${balanceTransactions.txType} = 'topup'), 0)::text`,
+          })
+          .from(balanceTransactions)
+          .where(gte(balanceTransactions.createdAt, startOfMonth)),
+      ]);
 
       const totalBalanceKopeks = Number(balRow?.totalBalance ?? 0);
       const totalHeldKopeks = Number(balRow?.totalHeld ?? 0);
@@ -711,9 +693,9 @@ export function registerAdminRoutes(
         totalBalanceKopeks,
         totalHeldKopeks,
         totalAvailableKopeks: totalBalanceKopeks - totalHeldKopeks,
-        capturedTodayKopeks: Number(capturedTodayRow?.total ?? 0),
-        capturedMonthKopeks: Number(capturedMonthRow?.total ?? 0),
-        topupsMonthKopeks: Number(topupsMonthRow?.total ?? 0),
+        capturedTodayKopeks: Number(txStatsRow?.capturedToday ?? 0),
+        capturedMonthKopeks: Number(txStatsRow?.capturedMonth ?? 0),
+        topupsMonthKopeks: Number(txStatsRow?.topupsMonth ?? 0),
       };
     });
 

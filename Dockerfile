@@ -3,12 +3,12 @@ FROM node:22-alpine AS builder
 
 WORKDIR /app
 
-COPY package.json package-lock.json* tsconfig.base.json ./
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/web/package.json apps/web/package.json
 
-RUN npm ci || npm install
+RUN npm ci
 
 COPY packages/shared packages/shared
 COPY apps/server apps/server
@@ -19,14 +19,11 @@ RUN npm run build && npm prune --omit=dev
 # Stage 2: Production runtime
 FROM node:22-alpine AS runner
 
-ARG APP_VERSION=1.0.0
-
 WORKDIR /app
 
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=3000
-ENV APP_VERSION=${APP_VERSION}
 
 COPY --chown=node:node --from=builder /app/package.json ./
 COPY --chown=node:node --from=builder /app/node_modules ./node_modules
@@ -35,6 +32,9 @@ COPY --chown=node:node --from=builder /app/packages/shared/dist ./packages/share
 COPY --chown=node:node --from=builder /app/apps/server/package.json ./apps/server/package.json
 COPY --chown=node:node --from=builder /app/apps/server/dist ./apps/server/dist
 COPY --chown=node:node --from=builder /app/apps/web/dist ./apps/web/dist
+
+ARG APP_VERSION=1.0.0
+ENV APP_VERSION=${APP_VERSION}
 
 USER node
 

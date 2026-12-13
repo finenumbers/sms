@@ -9,11 +9,13 @@ import {
 import { apiRequest, ApiError, buildQuery } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
 import {
+  bindGuardedSubmit,
   escapeHtml,
   formatSignedKopeks,
   renderDateTimeCell,
   showToast,
   txTypeLabel,
+  updateSelectOptionsSafely,
 } from '../lib/dom';
 import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { AdminAppContext } from './main';
@@ -115,7 +117,6 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   const clientSelect = container.querySelector<HTMLSelectElement>('#ba-client')!;
   const filterClientSelect = container.querySelector<HTMLSelectElement>('#ba-filter-client')!;
   const adjustForm = container.querySelector<HTMLFormElement>('#billing-adjust-form')!;
-  const submitBtn = container.querySelector<HTMLButtonElement>('#ba-submit')!;
   const refreshBtn = container.querySelector<HTMLButtonElement>('#billing-refresh-btn')!;
 
   const tableWrap = container.querySelector<HTMLElement>('#admin-ledger-wrap')!;
@@ -152,18 +153,14 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
     try {
       const res = await apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>('/api/admin/clients');
       clients = Array.isArray(res) ? res : res.items ?? [];
-      const prevClientVal = clientSelect.value;
-      const prevFilterVal = filterClientSelect.value;
       const opts = clients
         .map(
           (c) =>
             `<option value="${c.id}">${escapeHtml(c.companyName)} (${escapeHtml(formatKopeks(c.balanceKopeks))})</option>`,
         )
         .join('');
-      clientSelect.innerHTML = `<option value="">Выберите клиента…</option>${opts}`;
-      filterClientSelect.innerHTML = `<option value="">Все клиенты</option>${opts}`;
-      if (prevClientVal) clientSelect.value = prevClientVal;
-      if (prevFilterVal) filterClientSelect.value = prevFilterVal;
+      updateSelectOptionsSafely(clientSelect, `<option value="">Выберите клиента…</option>${opts}`);
+      updateSelectOptionsSafely(filterClientSelect, `<option value="">Все клиенты</option>${opts}`);
     } catch (err) {
       console.error(err);
     }
@@ -227,54 +224,54 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
     isHot: () => totalHeldKopeks > 0,
   });
 
-  adjustForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const fd = new FormData(adjustForm);
-    const clientId = Number(fd.get('clientId'));
-    const txType = String(fd.get('txType')) as 'topup' | 'adjustment';
-    const comment = String(fd.get('comment') ?? '').trim();
+  bindGuardedSubmit(
+    adjustForm,
+    async () => {
+      const fd = new FormData(adjustForm);
+      const clientId = Number(fd.get('clientId'));
+      const txType = String(fd.get('txType')) as 'topup' | 'adjustment';
+      const comment = String(fd.get('comment') ?? '').trim();
 
-    if (!clientId) {
-      showToast('Выберите клиента', 'warning');
-      return;
-    }
-    let amountKopeks = 0;
-    try {
-      amountKopeks = rubToKopeks(String(fd.get('amountRub') ?? '').trim());
-    } catch {
-      showToast('Некорректная сумма', 'danger');
-      return;
-    }
-    if (txType === 'topup' && amountKopeks <= 0) {
-      showToast('Сумма пополнения должна быть положительной', 'danger');
-      return;
-    }
-    if (amountKopeks === 0) {
-      showToast('Сумма операции не может быть 0', 'danger');
-      return;
-    }
+      if (!clientId) {
+        showToast('Выберите клиента', 'warning');
+        return;
+      }
+      let amountKopeks = 0;
+      try {
+        amountKopeks = rubToKopeks(String(fd.get('amountRub') ?? '').trim());
+      } catch {
+        showToast('Некорректная сумма', 'danger');
+        return;
+      }
+      if (txType === 'topup' && amountKopeks <= 0) {
+        showToast('Сумма пополнения должна быть положительной', 'danger');
+        return;
+      }
+      if (amountKopeks === 0) {
+        showToast('Сумма операции не может быть 0', 'danger');
+        return;
+      }
 
-    submitBtn.disabled = true;
-    try {
-      await apiRequest('/api/admin/billing/adjust', {
-        method: 'POST',
-        body: { clientId, txType, amountKopeks, comment },
-      });
-      showToast('Финансовая операция проведена', 'success');
-      adjustForm.reset();
-      lastSummarySig = '';
-      await Promise.all([
-        loadSummary(false),
-        loadClients(),
-        ledgerTable.reset({ showLoading: false }),
-      ]);
-      poller.reschedule();
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Ошибка проведения операции', 'danger');
-    } finally {
-      submitBtn.disabled = false;
-    }
-  });
+      try {
+        await apiRequest('/api/admin/billing/adjust', {
+          method: 'POST',
+          body: { clientId, txType, amountKopeks, comment },
+        });
+        showToast('Финансовая операция проведена', 'success');
+        adjustForm.reset();
+        lastSummarySig = '';
+        await Promise.all([
+          loadSummary(false).catch(() => {}),
+          loadClients().catch(() => {}),
+          ledgerTable.reset({ showLoading: false }).catch(() => {}),
+        ]);
+        poller.reschedule();
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка проведения операции', 'danger');
+      }
+    },
+    'Проведение…',
+  );
 
   filterClientSelect.addEventListener('change', () => {
     void ledgerTable

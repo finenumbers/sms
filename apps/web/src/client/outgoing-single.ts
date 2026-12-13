@@ -490,7 +490,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
       textArea.value = '';
       recipientInput.value = '';
       showToast('SMS принято в отправку', 'success');
-      await recentTable.reset({ showLoading: false });
+      await recentTable.reset({ showLoading: false }).catch(() => {});
       poller.reschedule();
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Не удалось отправить SMS';

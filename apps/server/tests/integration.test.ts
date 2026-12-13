@@ -70,6 +70,7 @@ import {
   sendSingleSms,
   syncStatisticsFromProvider,
 } from '../src/services/sms.service.js';
+import { startWorkerRuntime } from '../src/workers/boss.js';
 
 const DATABASE_URL =
   process.env.DATABASE_URL ??
@@ -3909,15 +3910,19 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
         loops += 1;
         expect(loops).toBeLessThan(20);
         const sep = urlBase.includes('?') ? '&' : '?';
-        const url = `${urlBase}${sep}limit=${limit}${cur ? `&cursor=${encodeURIComponent(cur)}` : ''}`;
+        const url: string = `${urlBase}${sep}limit=${limit}${cur ? `&cursor=${encodeURIComponent(cur)}` : ''}`;
         const res = await instance!.app.inject({
           method: 'GET',
           url,
           headers: { cookie },
         });
         expect(res.statusCode).toBe(200);
-        const body = res.json();
-        for (const item of body.items as Array<{ id: string | number }>) {
+        const body = res.json() as {
+          items: Array<{ id: string | number }>;
+          hasMore: boolean;
+          nextCursor: string | null;
+        };
+        for (const item of body.items) {
           collected.push(String(item.id));
         }
         cur = body.hasMore ? body.nextCursor : null;
@@ -4219,4 +4224,245 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
     });
     expect(badUrl.statusCode).toBe(400);
   });
+
+  it('26. Wave 3 hardening: webhook 403/GET, 23505->409, export headers, and billing summary query', async () => {
+    const { client, email, password } = await seedTestClientFixture(10000);
+    const adminAuth = await loginAsAdmin();
+    const clientAuth = await loginAsClient(email, password);
+
+    const [settingsRow] = await db.select().from(systemSettings).where(eq(systemSettings.id, 1));
+    const secret = settingsRow.webhookSecret;
+
+    // 1. Wrong webhook secret -> 403 on both POST and GET
+    for (const [method, url] of [
+      ['POST', '/api/hooks/delivery/wrong-secret-xyz'],
+      ['GET', '/api/hooks/delivery/wrong-secret-xyz?sms_id=1&message_status=2'],
+      ['POST', '/api/hooks/inbound/wrong-secret-xyz'],
+      ['GET', '/api/hooks/inbound/wrong-secret-xyz?sender=79991112233&receiver=79391125968&text=hi'],
+    ] as const) {
+      const r = await instance!.app.inject({ method, url });
+      expect(r.statusCode).toBe(403);
+    }
+
+    // 2. Valid GET delivery & GET inbound webhooks work and update DB
+    const sendRes = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/outgoing/single',
+      headers: { cookie: clientAuth.cookie, 'x-csrf-token': clientAuth.csrfToken },
+      payload: {
+        senderNumber: '79391125968',
+        recipientNumber: '79991112233',
+        text: 'GET webhook DLR test',
+      },
+    });
+    expect(sendRes.statusCode).toBe(200);
+    const sentId = sendRes.json().message.id as string;
+    const [sentRow] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, sentId));
+    expect(sentRow.providerMessageId).toBeTruthy();
+
+    const getDlr = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/hooks/delivery/${secret}?sms_id=${encodeURIComponent(sentRow.providerMessageId!)}&message_status=2`,
+    });
+    expect(getDlr.statusCode).toBe(200);
+
+    const [deliveredRow] = await db
+      .select()
+      .from(outgoingMessages)
+      .where(eq(outgoingMessages.id, sentId));
+    expect(deliveredRow.status).toBe('delivered');
+    expect(deliveredRow.billingStatus).toBe('captured');
+
+    const getInbound = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/hooks/inbound/${secret}?sms_id=in-get-1&sender=79991112233&receiver=79391125968&text=${encodeURIComponent('Привет по GET')}`,
+    });
+    expect(getInbound.statusCode).toBe(200);
+    const inboundRows = await db.select().from(incomingMessages);
+    expect(inboundRows.some((r) => r.text === 'Привет по GET')).toBe(true);
+
+    // 3. Export endpoints emit X-Export-Limit / X-Export-Total / X-Export-Truncated headers
+    const expOut = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/details/export?format=csv',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(expOut.statusCode).toBe(200);
+    expect(expOut.headers['x-export-limit']).toBe('10000');
+    expect(expOut.headers['x-export-total']).toBe('1');
+    expect(expOut.headers['x-export-truncated']).toBe('false');
+
+    const expIn = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/details/incoming/export?format=csv',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(expIn.statusCode).toBe(200);
+    expect(expIn.headers['x-export-truncated']).toBe('false');
+
+    // 4. Billing summary combined FILTER query returns accurate metrics
+    const [adminRow] = await db.select().from(admins).limit(1);
+    await manualBalanceOperation(db, {
+      clientId: client.id,
+      adminId: adminRow.id,
+      txType: 'topup',
+      amountKopeks: 5000,
+      comment: 'Summary topup test',
+    });
+    const summaryRes = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/billing/summary',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(summaryRes.statusCode).toBe(200);
+    const summary = summaryRes.json();
+    expect(summary.totalBalanceKopeks).toBe(10000 - 350 + 5000);
+    expect(summary.totalHeldKopeks).toBe(0);
+    expect(summary.totalAvailableKopeks).toBe(10000 - 350 + 5000);
+    expect(summary.capturedTodayKopeks).toBe(350);
+    expect(summary.capturedMonthKopeks).toBe(350);
+    expect(summary.topupsMonthKopeks).toBe(5000);
+
+    // 5. Concurrent duplicate client creation (23505) returns 409 instead of 500
+    const [tariffRow] = await db.select().from(tariffs).limit(1);
+    const dupEmail = `race-${crypto.randomBytes(4).toString('hex')}@test.local`;
+    const [r1, r2] = await Promise.all([
+      instance!.app.inject({
+        method: 'POST',
+        url: '/api/admin/clients',
+        headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+        payload: {
+          companyName: 'Race Co 1',
+          contactName: 'User 1',
+          tariffId: tariffRow.id,
+          email: dupEmail,
+          password: 'Password123!',
+        },
+      }),
+      instance!.app.inject({
+        method: 'POST',
+        url: '/api/admin/clients',
+        headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+        payload: {
+          companyName: 'Race Co 2',
+          contactName: 'User 2',
+          tariffId: tariffRow.id,
+          email: dupEmail,
+          password: 'Password123!',
+        },
+      }),
+    ]);
+    const codes = [r1.statusCode, r2.statusCode].sort();
+    expect(codes).toEqual([201, 409]);
+  });
+
+  it('27. Wave 3 hardening: concurrent billing races (parallel sends & capture-vs-release)', async () => {
+    // Balance 500 kopeks, tariff 350 kopeks/PDU -> strictly 1 SMS can be reserved
+    const { client } = await seedTestClientFixture(500);
+
+    const results = await Promise.allSettled(
+      [1, 2, 3].map((i) =>
+        sendSingleSms(db, {
+          clientId: client.id,
+          senderNumber: '79391125968',
+          recipientNumber: `7999111220${i}`,
+          text: `Concurrent SMS #${i}`,
+          enqueueSend: async () => {
+            // Keep message queued/held for race check
+          },
+          pstnProvider: fakePstn,
+        }),
+      ),
+    );
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(2);
+
+    const [clientAfterSend] = await db.select().from(clients).where(eq(clients.id, client.id));
+    expect(Number(clientAfterSend.balanceKopeks)).toBe(500);
+    expect(Number(clientAfterSend.heldKopeks)).toBe(350);
+
+    const winningId =
+      fulfilled[0].status === 'fulfilled' ? fulfilled[0].value.message.id : '';
+    expect(winningId).toBeTruthy();
+
+    // Race captureHold vs releaseHold on the exact same held outgoing message
+    const [capRes, relRes] = await Promise.all([
+      captureHold(db, { outgoingMessageId: winningId, actualPdu: 1 }),
+      releaseHold(db, {
+        outgoingMessageId: winningId,
+        nextStatus: 'failed',
+        clientError: 'Race failure',
+      }),
+    ]);
+
+    expect(Number(capRes.applied) + Number(relRes.applied)).toBe(1);
+
+    const [clientFinal] = await db.select().from(clients).where(eq(clients.id, client.id));
+    expect(Number(clientFinal.heldKopeks)).toBe(0);
+    if (capRes.applied) {
+      expect(Number(clientFinal.balanceKopeks)).toBe(150);
+    } else {
+      expect(Number(clientFinal.balanceKopeks)).toBe(500);
+    }
+  });
+
+  it('28. Wave 3 hardening: real pg-boss worker runtime dispatches sms.send end-to-end', async () => {
+    const { client } = await seedTestClientFixture(5000);
+    const isolatedBossSchema = `${testSchema}_boss`;
+
+    const realWorkers = await startWorkerRuntime({
+      db,
+      pool,
+      registry,
+      pstnProvider: fakePstn,
+      enableWorkers: true,
+      databaseUrl: DATABASE_URL,
+      bossSchema: isolatedBossSchema,
+    });
+
+    try {
+      const sent = await sendSingleSms(db, {
+        clientId: client.id,
+        senderNumber: '79391125968',
+        recipientNumber: '79994445566',
+        text: 'Real pg-boss queue dispatch test',
+        enqueueSend: realWorkers.enqueueSend,
+        pstnProvider: fakePstn,
+      });
+
+      const msgId = sent.message.id;
+      let dispatchedRow: (typeof outgoingMessages.$inferSelect) | undefined;
+
+      const deadline = Date.now() + 8_000;
+      while (Date.now() < deadline) {
+        const [row] = await db
+          .select()
+          .from(outgoingMessages)
+          .where(eq(outgoingMessages.id, msgId));
+        if (row && row.status === 'sent' && row.providerMessageId) {
+          dispatchedRow = row;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      expect(dispatchedRow).toBeDefined();
+      expect(dispatchedRow!.status).toBe('sent');
+      expect(dispatchedRow!.providerMessageId).toBeTruthy();
+
+      const health = await realWorkers.getQueueHealth();
+      const sendQueue = health.queues.find((q) => q.name === 'sms.send');
+      expect(sendQueue).toBeDefined();
+      expect((sendQueue?.completed ?? 0) + (sendQueue?.active ?? 0)).toBeGreaterThanOrEqual(1);
+    } finally {
+      await realWorkers.stop();
+      await adminPool.query(`DROP SCHEMA IF EXISTS "${isolatedBossSchema}" CASCADE`);
+    }
+  }, 20_000);
 });

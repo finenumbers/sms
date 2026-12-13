@@ -32,7 +32,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U finenumbers -d finenumbers_sms"
+          --health-cmd="pg_isready -h 127.0.0.1 -U finenumbers -d finenumbers_sms"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -87,6 +87,9 @@ jobs:
       - name: Run shared unit tests
         run: npm run test:shared
 
+      - name: Run web unit tests
+        run: npm run test:web
+
       - name: Run server unit & PostgreSQL integration tests
         env:
           NODE_ENV: test
@@ -98,9 +101,12 @@ jobs:
   publish:
     name: Publish Release Image & Trigger Portainer
     needs: verify
+    concurrency:
+      group: finenumbers-sms-publish-prod
+      cancel-in-progress: false
     if: >-
       (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
-      github.event_name == 'workflow_dispatch'
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -109,6 +115,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce main-branch release gate
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "::error::Refusing to publish: commit ${GITHUB_SHA} is not on main"
+            exit 1
+          fi
+          echo "Verified ${GITHUB_SHA} is an ancestor of origin/main"
 
       - name: Prepare release image metadata
         id: img

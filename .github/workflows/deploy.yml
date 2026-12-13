@@ -62,18 +62,46 @@ jobs:
             const fs = require("node:fs");
             const path = require("node:path");
             const distDir = path.resolve("apps/web/dist");
-            const assetsDir = path.join(distDir, "assets");
-            const clientFiles = [
-              path.join(distDir, "index.html"),
-              path.join(distDir, "login.html"),
-              ...fs
-                .readdirSync(assetsDir)
-                .filter((name) => /\.(js|css)$/i.test(name) && !/^admin/i.test(name))
-                .map((name) => path.join(assetsDir, name)),
-            ];
+            const entryHtmls = ["index.html", "login.html"];
+            const visited = new Set();
+            const queue = entryHtmls.map((f) => path.join(distDir, f));
+
+            const addAsset = (baseFile, ref) => {
+              if (!ref || /^https?:|^data:|^mailto:/i.test(ref)) return;
+              const cleanRef = ref.split("?")[0].split("#")[0];
+              if (!/\.(js|mjs|css|html)$/i.test(cleanRef)) return;
+              const resolved = cleanRef.startsWith("/")
+                ? path.join(distDir, cleanRef.slice(1))
+                : path.resolve(path.dirname(baseFile), cleanRef);
+              if (resolved.startsWith(distDir) && fs.existsSync(resolved) && !visited.has(resolved)) {
+                queue.push(resolved);
+              }
+            };
+
+            while (queue.length > 0) {
+              const file = queue.shift();
+              if (visited.has(file)) continue;
+              visited.add(file);
+              const body = fs.readFileSync(file, "utf8");
+              if (file.endsWith(".html")) {
+                for (const m of body.matchAll(/(?:src|href)="([^"]+)"/g)) {
+                  addAsset(file, m[1]);
+                }
+              } else if (/\.(js|mjs)$/i.test(file)) {
+                for (const m of body.matchAll(/(?:from|import\s*\(|import)\s*["'\''](\.[^"'\'']+\.(?:js|mjs|css))["'\'']/g)) {
+                  addAsset(file, m[1]);
+                }
+              }
+            }
+
+            if (visited.size < 4) {
+              console.error("Unexpectedly small client bundle graph:", Array.from(visited));
+              process.exit(1);
+            }
+
             const forbidden = /runexis|didapi/i;
             const leaks = [];
-            for (const file of clientFiles) {
+            for (const file of visited) {
               const body = fs.readFileSync(file, "utf8");
               if (forbidden.test(body)) leaks.push(path.relative(distDir, file));
             }
@@ -81,7 +109,7 @@ jobs:
               console.error("White-label violation in client bundle:", leaks);
               process.exit(1);
             }
-            console.log("WHITE_LABEL_OK (" + clientFiles.length + " client files checked)");
+            console.log("WHITE_LABEL_OK (" + visited.size + " client graph files checked)");
           '
 
       - name: Run shared unit tests
@@ -97,6 +125,17 @@ jobs:
           REQUIRE_DB_TESTS: 'true'
           DATABASE_URL: postgres://finenumbers:finenumbers_ci_password@127.0.0.1:5432/finenumbers_sms
         run: npm run test:server
+
+      - name: Configure Docker Buildx for CI check
+        uses: docker/setup-buildx-action@v3
+
+      - name: Verify Docker image build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          cache-from: type=gha
 
   publish:
     name: Publish Release Image & Trigger Portainer
@@ -121,11 +160,12 @@ jobs:
       - name: Enforce main-branch release gate
         run: |
           git fetch --no-tags origin main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
-            echo "::error::Refusing to publish: commit ${GITHUB_SHA} is not on main"
+          MAIN_HEAD="$(git rev-parse refs/remotes/origin/main)"
+          if [[ "${GITHUB_SHA}" != "${MAIN_HEAD}" ]]; then
+            echo "::error::Refusing to publish: commit ${GITHUB_SHA} is not current origin/main HEAD (${MAIN_HEAD})"
             exit 1
           fi
-          echo "Verified ${GITHUB_SHA} is an ancestor of origin/main"
+          echo "Verified ${GITHUB_SHA} matches origin/main HEAD"
 
       - name: Prepare release image metadata
         id: img
@@ -144,13 +184,17 @@ jobs:
           fi
 
           if [[ -n "${RAW_TAG}" ]]; then
-            if [[ ! "${RAW_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::Invalid version tag format: ${RAW_TAG}"
+            if [[ ! "${RAW_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid stable release version tag format (prereleases are not allowed on :latest): ${RAW_TAG}"
               exit 1
             fi
             CLEAN_VER="${RAW_TAG#v}"
             APP_VER="${CLEAN_VER}"
-            TAGS="${IMAGE_BASE}:${RAW_TAG},${IMAGE_BASE}:${CLEAN_VER},${IMAGE_BASE}:latest"
+            if [[ "${RAW_TAG}" == "v${CLEAN_VER}" ]]; then
+              TAGS="${IMAGE_BASE}:v${CLEAN_VER},${IMAGE_BASE}:${CLEAN_VER},${IMAGE_BASE}:latest"
+            else
+              TAGS="${IMAGE_BASE}:${CLEAN_VER},${IMAGE_BASE}:latest"
+            fi
           else
             APP_VER="${SHORT_SHA}"
             TAGS="${IMAGE_BASE}:sha-${SHORT_SHA},${IMAGE_BASE}:latest"

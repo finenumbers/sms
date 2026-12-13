@@ -66,12 +66,14 @@ export interface ParsedXlsxSession extends ParsedXlsxResponse {
   clientId: number;
   createdAtMs: number;
   sourceFileBuffer: Buffer;
+  estimatedBytes: number;
   inFlight?: boolean;
 }
 
 // Bounded live PSTN enrichment for list endpoints (cache hits are unlimited)
 const LIST_MAX_LIVE_PSTN_LOOKUPS = 10;
 const LIST_PSTN_TIME_BUDGET_MS = 2_000;
+const MAX_INT4 = 2_147_483_647;
 
 const UPLOAD_TTL_MS = 30 * 60 * 1000;
 const UPLOAD_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
@@ -79,6 +81,11 @@ const MAX_UPLOADS_PER_CLIENT = 5;
 const MAX_TOTAL_UPLOADS = 50;
 const MAX_TOTAL_UPLOAD_BYTES = 128 * 1024 * 1024; // 128 MB cap
 const MAX_XLSX_COLUMNS = 200;
+const MAX_XLSX_ZIP_ENTRIES = 2_000;
+const MAX_XLSX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024; // 64 MB total unzipped XML cap
+const MAX_XLSX_COMPRESSION_RATIO = 100;
+const MAX_XLSX_RATIO_MIN_UNCOMPRESSED_BYTES = 4 * 1024 * 1024; // apply ratio check above 4 MB
+const MAX_XLSX_CELL_LENGTH = 4_000;
 
 const uploadStore = new Map<string, ParsedXlsxSession>();
 
@@ -96,7 +103,159 @@ const uploadCleanupTimer = setInterval(pruneExpiredUploads, UPLOAD_CLEANUP_INTER
 uploadCleanupTimer.unref?.();
 
 function estimateUploadBytes(session: ParsedXlsxSession): number {
-  return (session.sourceFileBuffer?.length ?? 0) + session.totalRows * 256;
+  return session.estimatedBytes;
+}
+
+/**
+ * Inspects a ZIP (.xlsx) buffer's Central Directory headers BEFORE ExcelJS inflates it,
+ * blocking ZIP bombs (huge uncompressed size, extreme compression ratios, excessive entries)
+ * without relying on ExcelJS.WorkbookReader.
+ */
+export function inspectXlsxZipSafety(buffer: Buffer): {
+  entryCount: number;
+  totalCompressedBytes: number;
+  totalUncompressedBytes: number;
+} {
+  if (buffer.length < 22) {
+    throw badRequest('Не удалось прочитать файл .xlsx. Убедитесь, что файл не повреждён.');
+  }
+  const sig0 = buffer.readUInt32LE(0);
+  if (sig0 !== 0x04034b50 && sig0 !== 0x06054b50) {
+    throw badRequest('Не удалось прочитать файл .xlsx. Убедитесь, что файл не повреждён.');
+  }
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 within last 65,557 bytes
+  const minEocdOffset = Math.max(0, buffer.length - 65_557);
+  let eocdOffset = -1;
+  for (let pos = buffer.length - 22; pos >= minEocdOffset; pos -= 1) {
+    if (buffer.readUInt32LE(pos) === 0x06054b50) {
+      const commentLen = buffer.readUInt16LE(pos + 20);
+      if (pos + 22 + commentLen === buffer.length) {
+        eocdOffset = pos;
+        break;
+      }
+    }
+  }
+
+  if (eocdOffset < 0) {
+    throw badRequest('Не удалось прочитать файл .xlsx. Убедитесь, что файл не повреждён.');
+  }
+
+  const totalEntries16 = buffer.readUInt16LE(eocdOffset + 10);
+  const cdSize32 = buffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset32 = buffer.readUInt32LE(eocdOffset + 16);
+
+  // Reject ZIP64 archives with huge/sentinel directory counts or sizes
+  if (
+    totalEntries16 === 0xffff ||
+    cdSize32 === 0xffffffff ||
+    cdOffset32 === 0xffffffff
+  ) {
+    throw badRequest(
+      'Файл .xlsx превышает допустимые ограничения архива',
+      'XLSX_UNSAFE_ARCHIVE',
+    );
+  }
+
+  if (totalEntries16 > MAX_XLSX_ZIP_ENTRIES) {
+    throw badRequest(
+      'Файл .xlsx содержит слишком много внутренних элементов архива',
+      'XLSX_UNSAFE_ARCHIVE',
+    );
+  }
+
+  if (cdOffset32 + cdSize32 > eocdOffset) {
+    throw badRequest('Не удалось прочитать файл .xlsx. Убедитесь, что файл не повреждён.');
+  }
+
+  let cursor = cdOffset32;
+  const cdEnd = cdOffset32 + cdSize32;
+  let entryCount = 0;
+  let totalCompressedBytes = 0;
+  let totalUncompressedBytes = 0;
+
+  while (cursor < cdEnd) {
+    if (cursor + 46 > cdEnd || buffer.readUInt32LE(cursor) !== 0x02014b50) {
+      throw badRequest('Не удалось прочитать файл .xlsx. Убедитесь, что файл не повреждён.');
+    }
+
+    let compSize = buffer.readUInt32LE(cursor + 20);
+    let uncompSize = buffer.readUInt32LE(cursor + 24);
+    const nameLen = buffer.readUInt16LE(cursor + 28);
+    const extraLen = buffer.readUInt16LE(cursor + 30);
+    const commentLen = buffer.readUInt16LE(cursor + 32);
+    const nextCursor = cursor + 46 + nameLen + extraLen + commentLen;
+    if (nextCursor > cdEnd) {
+      throw badRequest('Не удалось прочитать файл .xlsx. Убедитесь, что файл не повреждён.');
+    }
+
+    // Handle ZIP64 extra field (header ID 0x0001) if 32-bit size fields are 0xffffffff
+    if (uncompSize === 0xffffffff || compSize === 0xffffffff) {
+      let extraPos = cursor + 46 + nameLen;
+      const extraEnd = extraPos + extraLen;
+      let resolvedZip64 = false;
+      while (extraPos + 4 <= extraEnd) {
+        const headerId = buffer.readUInt16LE(extraPos);
+        const dataSize = buffer.readUInt16LE(extraPos + 2);
+        extraPos += 4;
+        if (extraPos + dataSize > extraEnd) break;
+        if (headerId === 0x0001) {
+          let fieldOffset = extraPos;
+          if (uncompSize === 0xffffffff && fieldOffset + 8 <= extraPos + dataSize) {
+            const v = Number(buffer.readBigUInt64LE(fieldOffset));
+            uncompSize = v;
+            fieldOffset += 8;
+          }
+          if (compSize === 0xffffffff && fieldOffset + 8 <= extraPos + dataSize) {
+            const v = Number(buffer.readBigUInt64LE(fieldOffset));
+            compSize = v;
+          }
+          resolvedZip64 = true;
+          break;
+        }
+        extraPos += dataSize;
+      }
+      if (!resolvedZip64 || !Number.isFinite(uncompSize) || uncompSize > MAX_XLSX_UNCOMPRESSED_BYTES) {
+        throw badRequest(
+          'Распакованный размер файла .xlsx превышает допустимый лимит',
+          'XLSX_UNSAFE_ARCHIVE',
+        );
+      }
+    }
+
+    entryCount += 1;
+    if (entryCount > MAX_XLSX_ZIP_ENTRIES) {
+      throw badRequest(
+        'Файл .xlsx содержит слишком много внутренних элементов архива',
+        'XLSX_UNSAFE_ARCHIVE',
+      );
+    }
+
+    totalCompressedBytes += compSize;
+    totalUncompressedBytes += uncompSize;
+
+    if (totalUncompressedBytes > MAX_XLSX_UNCOMPRESSED_BYTES) {
+      throw badRequest(
+        'Распакованный размер файла .xlsx превышает допустимый лимит (64 МБ)',
+        'XLSX_UNSAFE_ARCHIVE',
+      );
+    }
+
+    cursor = nextCursor;
+  }
+
+  if (
+    totalUncompressedBytes > MAX_XLSX_RATIO_MIN_UNCOMPRESSED_BYTES &&
+    totalCompressedBytes > 0 &&
+    totalUncompressedBytes / totalCompressedBytes > MAX_XLSX_COMPRESSION_RATIO
+  ) {
+    throw badRequest(
+      'Файл .xlsx отклонён из-за аномально высокой степени сжатия',
+      'XLSX_UNSAFE_ARCHIVE',
+    );
+  }
+
+  return { entryCount, totalCompressedBytes, totalUncompressedBytes };
 }
 
 function enforceUploadStoreQuotas(clientId: number, incomingBytes: number): void {
@@ -282,6 +441,8 @@ export async function parseXlsxUpload(
   let emptyRowsRemoved = 0;
   let foundWorksheet = false;
 
+  inspectXlsxZipSafety(params.buffer);
+
   const workbook = new ExcelJS.Workbook();
   try {
     await workbook.xlsx.load(params.buffer as unknown as ArrayBuffer);
@@ -299,6 +460,9 @@ export async function parseXlsxUpload(
     if (rawColumns.length >= MAX_XLSX_COLUMNS) return;
     let name = cellValueToString(cell.value);
     if (!name) return;
+    if (name.length > 255) {
+      name = name.slice(0, 255);
+    }
     if (usedNames.has(name)) {
       let suffix = 2;
       while (usedNames.has(`${name}_${suffix}`)) suffix += 1;
@@ -312,22 +476,46 @@ export async function parseXlsxUpload(
     throw badRequest('Первая строка файла .xlsx должна содержать названия колонок');
   }
 
-  for (let rowNum = 2; rowNum <= worksheet.rowCount; rowNum += 1) {
-    const row = worksheet.getRow(rowNum);
+  const maxVisitedRows = Math.max(maxRows * 3, maxRows + 5_000);
+  let visitedRows = 0;
+  let rowsByteSize = 0;
+  const colNameBytes = rawColumns.reduce((acc, c) => acc + Buffer.byteLength(c.name, 'utf8') + 16, 0);
+
+  worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+    if (rowNumber <= 1) return;
+    visitedRows += 1;
+    if (visitedRows > maxVisitedRows) {
+      throw badRequest(
+        `Превышен максимально допустимый размер файла: максимум ${maxRows} строк`,
+        'MAX_XLSX_ROWS_EXCEEDED',
+      );
+    }
+
     const record: Record<string, string> = {};
     let hasAnyValue = false;
+    let rowBytes = colNameBytes + 64;
 
     for (const col of rawColumns) {
       const value = cellValueToString(row.getCell(col.colIndex).value);
+      if (value.length > MAX_XLSX_CELL_LENGTH) {
+        throw badRequest(
+          `Ячейка в строке ${rowNumber} (колонка «${col.name}») превышает допустимую длину (${MAX_XLSX_CELL_LENGTH} символов)`,
+        );
+      }
       record[col.name] = value;
-      if (value.length > 0) hasAnyValue = true;
+      if (value.length > 0) {
+        hasAnyValue = true;
+        rowBytes += Buffer.byteLength(value, 'utf8');
+      }
     }
 
     if (!hasAnyValue) {
       emptyRowsRemoved += 1;
-      continue;
+      return;
     }
+
     rows.push(record);
+    rowsByteSize += rowBytes;
 
     if (rows.length > maxRows) {
       throw badRequest(
@@ -335,7 +523,7 @@ export async function parseXlsxUpload(
         'MAX_XLSX_ROWS_EXCEEDED',
       );
     }
-  }
+  });
 
   if (!foundWorksheet) {
     throw badRequest('Файл .xlsx не содержит листов');
@@ -352,7 +540,7 @@ export async function parseXlsxUpload(
   const columns = rawColumns.map((c) => c.name);
   const detectedPhoneColumn = detectPhoneColumn(columns);
   const uploadId = crypto.randomUUID();
-  const estimatedBytes = params.buffer.length + rows.length * 256;
+  const estimatedBytes = params.buffer.length + rowsByteSize;
 
   enforceUploadStoreQuotas(params.clientId, estimatedBytes);
 
@@ -367,6 +555,7 @@ export async function parseXlsxUpload(
     rows,
     createdAtMs: Date.now(),
     sourceFileBuffer: params.buffer,
+    estimatedBytes,
   });
 
   return {
@@ -1934,7 +2123,7 @@ export async function queryClientOutgoing(
       conditions.push(sql`${outgoingMessages.campaignId} IS NULL`);
     } else {
       const parsedId = Number(filters.campaignId);
-      if (Number.isInteger(parsedId) && parsedId > 0) {
+      if (Number.isInteger(parsedId) && parsedId > 0 && parsedId <= MAX_INT4) {
         conditions.push(eq(outgoingMessages.campaignId, parsedId));
       }
     }
@@ -1948,10 +2137,14 @@ export async function queryClientOutgoing(
       ]
     : conditions;
 
-  const [countRes] = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(outgoingMessages)
-    .where(whereClause);
+  const total: number | null = cursor
+    ? null
+    : (
+        await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(outgoingMessages)
+          .where(whereClause)
+      )[0]?.count ?? 0;
 
   const rawRows = await db
     .select({
@@ -1999,7 +2192,7 @@ export async function queryClientOutgoing(
 
   return {
     items,
-    total: countRes?.count ?? 0,
+    total,
     page: cursor ? 1 : page,
     limit,
     nextCursor,
@@ -2068,10 +2261,14 @@ export async function queryClientIncoming(
       ]
     : conditions;
 
-  const [countRes] = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(incomingMessages)
-    .where(whereClause);
+  const total: number | null = cursor
+    ? null
+    : (
+        await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(incomingMessages)
+          .where(whereClause)
+      )[0]?.count ?? 0;
 
   const rawRows = await db
     .select({
@@ -2116,7 +2313,7 @@ export async function queryClientIncoming(
         receivedAt: r.receivedAt.toISOString(),
       };
     }),
-    total: countRes?.count ?? 0,
+    total,
     page: cursor ? 1 : page,
     limit,
     nextCursor,
@@ -2335,8 +2532,6 @@ export async function queryAdminSmsTasks(
 ): Promise<PaginatedResponse<AdminSmsTaskDto>> {
   const page = Math.max(1, filters.page ?? 1);
   const limit = Math.min(200, Math.max(1, filters.limit ?? 30));
-  const cursor = decodeTimeTextIdCursor(filters.cursor);
-  const offset = cursor ? 0 : (page - 1) * limit;
 
   const validStatus =
     filters.status &&
@@ -2350,11 +2545,20 @@ export async function queryAdminSmsTasks(
   const includeIncoming =
     filters.direction !== 'outgoing' && (!validStatus || validStatus === 'received');
 
+  const isUnionMode = includeOutgoing && includeIncoming;
+  const outgoingCursor =
+    includeOutgoing && !includeIncoming ? decodeTimeUuidCursor(filters.cursor) : null;
+  const incomingCursor =
+    includeIncoming && !includeOutgoing ? decodeTimeIntIdCursor(filters.cursor) : null;
+  const unionCursor = isUnionMode ? decodeTimeTextIdCursor(filters.cursor) : null;
+  const hasCursor = Boolean(outgoingCursor || incomingCursor || unionCursor);
+  const offset = hasCursor ? 0 : (page - 1) * limit;
+
   if (!includeOutgoing && !includeIncoming) {
     return {
       items: [],
-      total: 0,
-      page: cursor ? 1 : page,
+      total: filters.cursor ? null : 0,
+      page: filters.cursor ? 1 : page,
       limit,
       nextCursor: null,
       hasMore: false,
@@ -2362,7 +2566,10 @@ export async function queryAdminSmsTasks(
   }
 
   const clientIdFilter =
-    filters.clientId && Number.isInteger(filters.clientId) && filters.clientId > 0
+    filters.clientId &&
+    Number.isInteger(filters.clientId) &&
+    filters.clientId > 0 &&
+    filters.clientId <= MAX_INT4
       ? filters.clientId
       : undefined;
   const fromDate = parseDateFilterBound(filters.from, false);
@@ -2426,8 +2633,8 @@ export async function queryAdminSmsTasks(
     imBaseParts.length > 0 ? sql`WHERE ${sql.join(imBaseParts, sql` AND `)}` : sql``;
 
   // Skip COUNT(*) on cursor pagination pages to avoid repeated full scans during infinite scroll
-  let total = 0;
-  if (!cursor) {
+  let total: number | null = hasCursor ? null : 0;
+  if (!hasCursor) {
     const countPromises: Array<Promise<number>> = [];
     if (includeOutgoing) {
       countPromises.push(
@@ -2473,20 +2680,30 @@ export async function queryAdminSmsTasks(
     total = counts.reduce((acc, n) => acc + n, 0);
   }
 
-  const omDataParts = cursor
+  const omDataParts = outgoingCursor
     ? [
         ...omBaseParts,
-        sql`om.created_at <= ${cursor.ts}::timestamptz`,
-        sql`(om.created_at, om.id::text) < (${cursor.ts}::timestamptz, ${cursor.id}::text)`,
+        sql`(om.created_at, om.id) < (${outgoingCursor.ts}::timestamptz, ${outgoingCursor.id}::uuid)`,
       ]
-    : omBaseParts;
-  const imDataParts = cursor
+    : unionCursor
+      ? [
+          ...omBaseParts,
+          sql`om.created_at <= ${unionCursor.ts}::timestamptz`,
+          sql`(om.created_at, ('o:' || om.id::text)) < (${unionCursor.ts}::timestamptz, ${unionCursor.id}::text)`,
+        ]
+      : omBaseParts;
+  const imDataParts = incomingCursor
     ? [
         ...imBaseParts,
-        sql`im.received_at <= ${cursor.ts}::timestamptz`,
-        sql`(im.received_at, im.id::text) < (${cursor.ts}::timestamptz, ${cursor.id}::text)`,
+        sql`(im.received_at, im.id) < (${incomingCursor.ts}::timestamptz, ${incomingCursor.id}::integer)`,
       ]
-    : imBaseParts;
+    : unionCursor
+      ? [
+          ...imBaseParts,
+          sql`im.received_at <= ${unionCursor.ts}::timestamptz`,
+          sql`(im.received_at, ('i:' || lpad(im.id::text, 10, '0'))) < (${unionCursor.ts}::timestamptz, ${unionCursor.id}::text)`,
+        ]
+      : imBaseParts;
 
   const omDataWhereSql =
     omDataParts.length > 0 ? sql`WHERE ${sql.join(omDataParts, sql` AND `)}` : sql``;
@@ -2499,6 +2716,7 @@ export async function queryAdminSmsTasks(
     SELECT
       'outgoing'::text AS kind,
       om.id::text AS id,
+      ('o:' || om.id::text) AS sort_key,
       om.client_id,
       cl.company_name AS client_company_name,
       om.campaign_id,
@@ -2521,7 +2739,7 @@ export async function queryAdminSmsTasks(
     INNER JOIN clients cl ON cl.id = om.client_id
     LEFT JOIN campaigns cp ON cp.id = om.campaign_id
     ${omDataWhereSql}
-    ORDER BY om.created_at DESC, om.id::text DESC
+    ORDER BY om.created_at DESC, om.id DESC
     LIMIT ${branchLimit}
   `;
 
@@ -2529,6 +2747,7 @@ export async function queryAdminSmsTasks(
     SELECT
       'incoming'::text AS kind,
       im.id::text AS id,
+      ('i:' || lpad(im.id::text, 10, '0')) AS sort_key,
       im.client_id,
       cl.company_name AS client_company_name,
       NULL::integer AS campaign_id,
@@ -2550,19 +2769,19 @@ export async function queryAdminSmsTasks(
     FROM incoming_messages im
     INNER JOIN clients cl ON cl.id = im.client_id
     ${imDataWhereSql}
-    ORDER BY im.received_at DESC, im.id::text DESC
+    ORDER BY im.received_at DESC, im.id DESC
     LIMIT ${branchLimit}
   `;
 
   let dataQuery: SQL;
-  if (includeOutgoing && includeIncoming) {
+  if (isUnionMode) {
     dataQuery = sql`
       SELECT * FROM (
         (${outgoingBranchSql})
         UNION ALL
         (${incomingBranchSql})
       ) t
-      ORDER BY t.created_at DESC, t.id DESC
+      ORDER BY t.created_at DESC, t.sort_key DESC
       LIMIT ${limit + 1}
       OFFSET ${offset}
     `;
@@ -2585,6 +2804,7 @@ export async function queryAdminSmsTasks(
   const rawRows = dataRes.rows as Array<{
     kind: AdminSmsTaskKind;
     id: string;
+    sort_key: string;
     client_id: number | string;
     client_company_name: string;
     campaign_id: number | string | null;
@@ -2608,7 +2828,10 @@ export async function queryAdminSmsTasks(
   const hasMore = rawRows.length > limit;
   const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
   const lastRow = pageRows[pageRows.length - 1];
-  const nextCursor = hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursor_ts, lastRow.id) : null;
+  const nextCursor =
+    hasMore && lastRow
+      ? encodeTimeIdCursor(lastRow.cursor_ts, isUnionMode ? lastRow.sort_key : lastRow.id)
+      : null;
 
   // Compute events_count and has_undocumented_data ONLY for the limited page rows (<= 200 rows)
   const pageOutgoingIds = pageRows.filter((r) => r.kind === 'outgoing').map((r) => r.id);
@@ -2770,7 +2993,7 @@ export async function queryAdminSmsTasks(
   return {
     items,
     total,
-    page: cursor ? 1 : page,
+    page: hasCursor ? 1 : page,
     limit,
     nextCursor,
     hasMore,
@@ -3031,7 +3254,7 @@ export async function getAdminSmsTaskDetail(
 
   // Incoming SMS detail
   const numId = Number(id);
-  if (!Number.isInteger(numId) || numId <= 0) {
+  if (!Number.isInteger(numId) || numId <= 0 || numId > MAX_INT4) {
     throw badRequest('Некорректный ID входящего сообщения');
   }
 

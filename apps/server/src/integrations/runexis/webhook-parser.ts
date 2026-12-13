@@ -137,6 +137,9 @@ function extractItems(body: unknown): Record<string, unknown>[] {
   if (obj.data && typeof obj.data === 'object') {
     return [obj.data as Record<string, unknown>];
   }
+  if (Array.isArray(obj.payload)) {
+    return obj.payload.map(asRecord).filter((x): x is Record<string, unknown> => x !== null);
+  }
   if (obj.payload && typeof obj.payload === 'object') {
     return [obj.payload as Record<string, unknown>];
   }
@@ -176,6 +179,19 @@ export function parseProviderDate(raw: string | null): Date | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
+
+  // Handle numeric Unix timestamps (10-digit seconds or 13-digit milliseconds)
+  if (/^\d{10,13}$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) {
+      const ms = trimmed.length <= 10 ? num * 1000 : num;
+      const unixDate = new Date(ms);
+      if (!Number.isNaN(unixDate.getTime())) {
+        return unixDate;
+      }
+    }
+  }
+
   // ISO with timezone (e.g. 2026-08-14T18:01:41+03:00 or ...Z) parses directly;
   // bare "YYYY-MM-DD HH:mm:ss" from Runexis statistic is UTC.
   const hasExplicitTz = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed);
@@ -247,8 +263,13 @@ export function parseDlrWebhook(body: unknown): ParsedDlrEvent[] {
       }
     }
 
+    const rawErrField = pickString(item, ['err']);
+    // SMPP DLR uses err="000" (or "0") to denote no error
+    const normalizedErrField =
+      rawErrField && !/^0+$/.test(rawErrField) ? rawErrField : undefined;
     const explicitError =
-      pickString(item, ['err', 'substatus', 'error', 'error_message', 'reason', 'description']) ??
+      normalizedErrField ??
+      pickString(item, ['substatus', 'error', 'error_message', 'reason', 'description']) ??
       undefined;
     const errorRaw =
       explicitError ??

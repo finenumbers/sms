@@ -14,7 +14,11 @@ export { isPrivateOrReservedIp };
 
 export async function validateRunexisBaseUrl(
   rawUrl: string,
-  options: { strict?: boolean; resolveDns?: boolean } = {},
+  options: {
+    strict?: boolean;
+    resolveDns?: boolean;
+    lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>;
+  } = {},
 ): Promise<{ normalized: string; origin: string }> {
   const strict = options.strict ?? getConfig().NODE_ENV !== 'test';
   const resolveDns = options.resolveDns ?? strict;
@@ -29,6 +33,10 @@ export async function validateRunexisBaseUrl(
 
   if (parsed.username || parsed.password) {
     throw badRequest('Base URL не должен содержать учётные данные');
+  }
+
+  if (parsed.search || parsed.hash) {
+    throw badRequest('Base URL не должен содержать query-параметры или фрагмент (#)');
   }
 
   if (strict) {
@@ -70,20 +78,28 @@ export async function validateRunexisBaseUrl(
       }
 
       if (resolveDns) {
+        const lookup =
+          options.lookupFn ??
+          ((hostname: string) => dns.lookup(hostname, { all: true }));
+        let resolved: Array<{ address: string }>;
         try {
-          const resolved = await dns.lookup(unbracketedHost, { all: true });
-          for (const entry of resolved) {
-            if (isPrivateOrReservedIp(entry.address)) {
-              throw badRequest(
-                'Домен Runexis Base URL указывает на приватный или локальный IP-адрес',
-              );
-            }
+          resolved = await lookup(unbracketedHost);
+        } catch {
+          throw badRequest(
+            'Не удалось разрешить DNS для указанного домена Runexis Base URL',
+          );
+        }
+        if (!Array.isArray(resolved) || resolved.length === 0) {
+          throw badRequest(
+            'Не удалось разрешить DNS для указанного домена Runexis Base URL',
+          );
+        }
+        for (const entry of resolved) {
+          if (isPrivateOrReservedIp(entry.address)) {
+            throw badRequest(
+              'Домен Runexis Base URL указывает на приватный или локальный IP-адрес',
+            );
           }
-        } catch (err) {
-          if (err instanceof Error && 'statusCode' in err) {
-            throw err;
-          }
-          // Ignore transient DNS lookup failures (e.g. offline env) when hostname syntax is valid
         }
       }
     }

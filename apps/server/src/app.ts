@@ -10,6 +10,7 @@ import { getConfig } from './config.js';
 import type { Database } from './db/client.js';
 import type { PstnLookupProvider } from './integrations/pstn/pstn-client.js';
 import { getProviderRegistry, type ProviderRegistry } from './integrations/runexis/factory.js';
+import { RunexisApiError } from './integrations/runexis/live-client.js';
 import { AppError } from './lib/errors.js';
 import { isPrivateOrReservedIp } from './lib/ip.js';
 import { redactWebhookPath } from './lib/redact.js';
@@ -28,6 +29,7 @@ export interface BuildAppOptions {
   registry?: ProviderRegistry;
   pstnProvider?: PstnLookupProvider;
   enableWorkers?: boolean;
+  autoStartWorkers?: boolean;
   databaseUrl?: string;
   logger?: boolean;
   webDistDir?: string;
@@ -37,6 +39,7 @@ export interface AppInstance {
   app: FastifyInstance;
   workers: WorkerRuntime;
   registry: ProviderRegistry;
+  startWorkers: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -73,6 +76,31 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
 
   await app.register(fastifyCookie);
 
+  // Support application/x-www-form-urlencoded payloads (e.g. form-encoded provider webhooks)
+  app.addContentTypeParser(
+    'application/x-www-form-urlencoded',
+    { parseAs: 'string' },
+    (_request, body, done) => {
+      try {
+        const params = new URLSearchParams(typeof body === 'string' ? body : '');
+        const parsed: Record<string, string | string[]> = {};
+        for (const [key, value] of params.entries()) {
+          const existing = parsed[key];
+          if (existing === undefined) {
+            parsed[key] = value;
+          } else if (Array.isArray(existing)) {
+            existing.push(value);
+          } else {
+            parsed[key] = [existing, value];
+          }
+        }
+        done(null, parsed);
+      } catch (err) {
+        done(err as Error);
+      }
+    },
+  );
+
   await app.register(fastifyMultipart, {
     limits: {
       fileSize: 25 * 1024 * 1024, // 25 MB
@@ -80,18 +108,79 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
     },
   });
 
-  const workers = await startWorkerRuntime({
-    db: options.db,
-    pool: options.pool,
-    registry,
-    pstnProvider: options.pstnProvider,
-    enableWorkers: options.enableWorkers ?? cfg.ENABLE_WORKERS,
-    databaseUrl: options.databaseUrl ?? cfg.DATABASE_URL,
-    logger: {
-      info: (msg) => app.log.info(msg),
-      error: (err, msg) => app.log.error(err, msg),
+  let activeWorkers: WorkerRuntime | null = null;
+  let startingWorkers: Promise<WorkerRuntime> | null = null;
+
+  const startWorkers = async (): Promise<void> => {
+    if (activeWorkers) return;
+    if (!startingWorkers) {
+      startingWorkers = startWorkerRuntime({
+        db: options.db,
+        pool: options.pool,
+        registry,
+        pstnProvider: options.pstnProvider,
+        enableWorkers: options.enableWorkers ?? cfg.ENABLE_WORKERS,
+        databaseUrl: options.databaseUrl ?? cfg.DATABASE_URL,
+        logger: {
+          info: (msg) => app.log.info(msg),
+          error: (err, msg) => app.log.error(err, msg),
+        },
+      });
+    }
+    try {
+      activeWorkers = await startingWorkers;
+    } finally {
+      startingWorkers = null;
+    }
+  };
+
+  const workers: WorkerRuntime = {
+    get boss() {
+      return activeWorkers?.boss ?? null;
     },
-  });
+    enqueueSend: async (messageId: string) => {
+      if (!activeWorkers) {
+        throw new Error('Worker runtime is not started yet');
+      }
+      return activeWorkers.enqueueSend(messageId);
+    },
+    enqueueSendBatch: async (messageIds: string[]) => {
+      if (!activeWorkers) {
+        throw new Error('Worker runtime is not started yet');
+      }
+      return activeWorkers.enqueueSendBatch(messageIds);
+    },
+    enqueueReconcileSent: async (payload) => {
+      if (!activeWorkers) {
+        throw new Error('Worker runtime is not started yet');
+      }
+      return activeWorkers.enqueueReconcileSent(payload);
+    },
+    getQueueHealth: async () => {
+      if (!activeWorkers) {
+        return { queues: [] };
+      }
+      return activeWorkers.getQueueHealth();
+    },
+    stop: async () => {
+      if (startingWorkers) {
+        try {
+          activeWorkers = await startingWorkers;
+        } catch {
+          // Ignore startup error during shutdown
+        }
+      }
+      if (activeWorkers) {
+        const w = activeWorkers;
+        activeWorkers = null;
+        await w.stop();
+      }
+    },
+  };
+
+  if (options.autoStartWorkers !== false) {
+    await startWorkers();
+  }
 
   // Baseline HTTP security headers
   app.addHook('onSend', async (_request, reply, payload) => {
@@ -120,6 +209,19 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
       return;
     }
 
+    if (err instanceof RunexisApiError) {
+      request.log.error(err, 'Upstream SMS provider API error');
+      const isClientApi =
+        request.url.startsWith('/api/client') || request.url.startsWith('/api/auth');
+      reply.code(502).send({
+        error: isClientApi
+          ? 'Временная ошибка оператора связи. Повторите попытку позже.'
+          : err.message,
+        code: 'UPSTREAM_PROVIDER_ERROR',
+      });
+      return;
+    }
+
     const pgCode =
       (typeof (err as { code?: unknown })?.code === 'string'
         ? (err as { code: string }).code
@@ -132,6 +234,14 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
       reply.code(409).send({
         error: 'Конфликт данных: такая запись уже существует',
         code: 'CONFLICT',
+      });
+      return;
+    }
+
+    if (pgCode === '22003') {
+      reply.code(400).send({
+        error: 'Числовой параметр выходит за допустимые пределы',
+        code: 'INVALID_PARAMETER',
       });
       return;
     }
@@ -204,10 +314,29 @@ export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
     app,
     workers,
     registry,
+    startWorkers,
     close: async () => {
       // Stop accepting new HTTP requests first so no request can commit a hold
       // and then fail to enqueue into a stopping pg-boss runtime.
-      await app.close();
+      // Bound app.close() so lingering keep-alive sockets cannot starve worker shutdown before SIGKILL.
+      const CLOSE_HTTP_TIMEOUT_MS = 10_000;
+      let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          app.close(),
+          new Promise<void>((resolve) => {
+            closeTimer = setTimeout(() => {
+              app.log.warn(
+                `HTTP server close exceeded ${CLOSE_HTTP_TIMEOUT_MS}ms; proceeding to stop workers`,
+              );
+              resolve();
+            }, CLOSE_HTTP_TIMEOUT_MS);
+            closeTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (closeTimer) clearTimeout(closeTimer);
+      }
       await workers.stop();
       registry.dispose();
     },

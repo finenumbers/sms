@@ -72,18 +72,22 @@ declare module 'fastify' {
   }
 }
 
+const MAX_INT4 = 2_147_483_647;
+const MAX_PAGE = 10_000;
+const MAX_SAFE_BIGINT_KOPEKS = 9_000_000_000_000_000;
+
 const createTariffSchema = z.object({
   name: z.string().trim().min(1, 'Введите название тарифа').max(255),
-  priceRuKopeks: z.number().int().min(0, 'Цена должна быть >= 0'),
-  priceIntlKopeks: z.number().int().min(0).nullable().optional(),
+  priceRuKopeks: z.number().int().min(0, 'Цена должна быть >= 0').max(MAX_INT4),
+  priceIntlKopeks: z.number().int().min(0).max(MAX_INT4).nullable().optional(),
   allowIntl: z.boolean().optional().default(false),
   isActive: z.boolean().optional().default(true),
 });
 
 const updateTariffSchema = z.object({
   name: z.string().trim().min(1).max(255).optional(),
-  priceRuKopeks: z.number().int().min(0).optional(),
-  priceIntlKopeks: z.number().int().min(0).nullable().optional(),
+  priceRuKopeks: z.number().int().min(0).max(MAX_INT4).optional(),
+  priceIntlKopeks: z.number().int().min(0).max(MAX_INT4).nullable().optional(),
   allowIntl: z.boolean().optional(),
   isActive: z.boolean().optional(),
 });
@@ -91,7 +95,7 @@ const updateTariffSchema = z.object({
 const createClientSchema = z.object({
   companyName: z.string().trim().min(1, 'Введите название компании').max(255),
   contactName: z.string().trim().min(1, 'Введите контактное лицо').max(255),
-  tariffId: z.coerce.number().int().positive('Выберите тариф'),
+  tariffId: z.coerce.number().int().positive('Выберите тариф').max(MAX_INT4),
   email: z.string().trim().email('Введите корректный email').max(255),
   password: z
     .string()
@@ -99,19 +103,19 @@ const createClientSchema = z.object({
     .max(128, 'Пароль слишком длинный (максимум 128 символов)'),
   fullName: z.string().trim().max(255).optional(),
   numbers: z.array(z.string()).optional(),
-  initialBalanceKopeks: z.number().int().min(0).optional().default(0),
+  initialBalanceKopeks: z.number().int().min(0).max(MAX_SAFE_BIGINT_KOPEKS).optional().default(0),
   initialBalanceComment: z.string().trim().max(500).optional(),
 });
 
 const updateClientSchema = z.object({
   companyName: z.string().trim().min(1).max(255).optional(),
   contactName: z.string().trim().min(1).max(255).optional(),
-  tariffId: z.coerce.number().int().positive().optional(),
+  tariffId: z.coerce.number().int().positive().max(MAX_INT4).optional(),
   isActive: z.boolean().optional(),
 });
 
 const resetPasswordSchema = z.object({
-  userId: z.coerce.number().int().positive().optional(),
+  userId: z.coerce.number().int().positive().max(MAX_INT4).optional(),
   password: z
     .string()
     .min(8, 'Пароль должен содержать минимум 8 символов')
@@ -124,15 +128,19 @@ const resetPasswordSchema = z.object({
     .optional(),
 });
 
-const assignNumbersSchema = z.object({
-  numbers: z.array(z.string()).optional(),
-  phoneNumbers: z.array(z.string()).optional(),
-});
+const assignNumbersSchema = z
+  .object({
+    numbers: z.array(z.string()).optional(),
+    phoneNumbers: z.array(z.string()).optional(),
+  })
+  .refine((d) => d.numbers !== undefined || d.phoneNumbers !== undefined, {
+    message: 'Передайте поле numbers со списком номеров',
+  });
 
 const billingAdjustSchema = z.object({
-  clientId: z.coerce.number().int().positive('Выберите клиента'),
+  clientId: z.coerce.number().int().positive('Выберите клиента').max(MAX_INT4),
   txType: z.enum(['topup', 'adjustment']),
-  amountKopeks: z.number().int(),
+  amountKopeks: z.number().int().min(-MAX_SAFE_BIGINT_KOPEKS).max(MAX_SAFE_BIGINT_KOPEKS),
   comment: z.string().trim().min(1, 'Комментарий обязателен').max(500),
 });
 
@@ -152,15 +160,15 @@ const updateSettingsSchema = z.object({
 
 function parseIdParam(raw: string, label = 'ID'): number {
   const n = Number(raw);
-  if (!Number.isInteger(n) || n <= 0) {
+  if (!Number.isInteger(n) || n <= 0 || n > MAX_INT4) {
     throw badRequest(`Некорректный ${label}`);
   }
   return n;
 }
 
-function parsePositiveInt(val: unknown, fallback: number): number {
+function parsePositiveInt(val: unknown, fallback: number, maxVal = MAX_INT4): number {
   const n = Number(val);
-  return Number.isInteger(n) && n > 0 ? n : fallback;
+  return Number.isInteger(n) && n > 0 ? Math.min(n, maxVal) : fallback;
 }
 
 async function buildAdminClientList(db: Database, singleClientId?: number): Promise<AdminClientDto[]> {
@@ -441,9 +449,9 @@ export function registerAdminRoutes(
 
       const parsed = assignNumbersSchema.safeParse(request.body);
       if (!parsed.success) {
-        throw badRequest('Некорректный список номеров');
+        throw badRequest(parsed.error.issues[0]?.message ?? 'Некорректный список номеров');
       }
-      const list = parsed.data.numbers ?? parsed.data.phoneNumbers ?? [];
+      const list = parsed.data.numbers ?? parsed.data.phoneNumbers!;
       const assigned = await setClientNumbers(db, clientId, list);
       return { ok: true, numbers: assigned };
     });
@@ -703,15 +711,15 @@ export function registerAdminRoutes(
       '/api/admin/billing/transactions',
       async (request): Promise<PaginatedResponse<AdminLedgerTransactionDto>> => {
         const q = request.query as Record<string, string | undefined>;
-        const page = parsePositiveInt(q.page, 1);
-        const limit = Math.min(200, parsePositiveInt(q.limit, 30));
+        const page = parsePositiveInt(q.page, 1, MAX_PAGE);
+        const limit = parsePositiveInt(q.limit, 30, 200);
         const cursor = decodeTimeIntIdCursor(q.cursor);
         const offset = cursor ? 0 : (page - 1) * limit;
 
         const conditions = [];
         if (q.clientId) {
           const cid = Number(q.clientId);
-          if (Number.isInteger(cid) && cid > 0) {
+          if (Number.isInteger(cid) && cid > 0 && cid <= MAX_INT4) {
             conditions.push(eq(balanceTransactions.clientId, cid));
           }
         }
@@ -736,10 +744,14 @@ export function registerAdminRoutes(
           : conditions;
         const dataWhereClause = dataConditions.length > 0 ? and(...dataConditions) : undefined;
 
-        const [countRes] = await db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(balanceTransactions)
-          .where(whereClause);
+        const total: number | null = cursor
+          ? null
+          : (
+              await db
+                .select({ count: sql<number>`count(*)::int` })
+                .from(balanceTransactions)
+                .where(whereClause)
+            )[0]?.count ?? 0;
 
         const rawRows = await db
           .select({
@@ -777,7 +789,7 @@ export function registerAdminRoutes(
             createdByAdminName: r.adminName ?? null,
             createdAt: r.tx.createdAt.toISOString(),
           })),
-          total: countRes?.count ?? 0,
+          total,
           page: cursor ? 1 : page,
           limit,
           nextCursor,
@@ -808,7 +820,9 @@ export function registerAdminRoutes(
         q.direction === 'outgoing' || q.direction === 'incoming' ? q.direction : 'all';
       const clientIdRaw = q.clientId ? Number(q.clientId) : undefined;
       const clientId =
-        clientIdRaw && Number.isInteger(clientIdRaw) && clientIdRaw > 0 ? clientIdRaw : undefined;
+        clientIdRaw && Number.isInteger(clientIdRaw) && clientIdRaw > 0 && clientIdRaw <= MAX_INT4
+          ? clientIdRaw
+          : undefined;
 
       return queryAdminSmsTasks(db, {
         direction,
@@ -817,8 +831,8 @@ export function registerAdminRoutes(
         from: q.from,
         to: q.to,
         search: q.search,
-        page: parsePositiveInt(q.page, 1),
-        limit: Math.min(200, parsePositiveInt(q.limit, 30)),
+        page: parsePositiveInt(q.page, 1, MAX_PAGE),
+        limit: parsePositiveInt(q.limit, 30, 200),
         cursor: q.cursor,
         pstnProvider,
       });
@@ -848,9 +862,9 @@ export function registerAdminRoutes(
     adminScope.post(
       '/api/admin/settings/test-connection',
       async (): Promise<TestConnectionResponse> => {
-        const settings = await getRawSettings(db);
-        const provider = registry.getClient(settings);
         try {
+          const settings = await getRawSettings(db);
+          const provider = registry.getClient(settings);
           const info = await provider.testConnection();
           return {
             ok: true,
@@ -911,8 +925,8 @@ export function registerAdminRoutes(
       '/api/admin/settings/webhook-logs',
       async (request): Promise<PaginatedResponse<ProviderWebhookLogDto>> => {
         const q = request.query as Record<string, string | undefined>;
-        const page = parsePositiveInt(q.page, 1);
-        const limit = Math.min(200, parsePositiveInt(q.limit, 30));
+        const page = parsePositiveInt(q.page, 1, MAX_PAGE);
+        const limit = parsePositiveInt(q.limit, 30, 200);
         const cursor = decodeTimeIntIdCursor(q.cursor);
         const offset = cursor ? 0 : (page - 1) * limit;
 
@@ -920,9 +934,13 @@ export function registerAdminRoutes(
           ? sql`(${providerWebhookLogs.receivedAt}, ${providerWebhookLogs.id}) < (${cursor.ts}::timestamptz, ${cursor.id}::int)`
           : undefined;
 
-        const [countRes] = await db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(providerWebhookLogs);
+        const total: number | null = cursor
+          ? null
+          : (
+              await db
+                .select({ count: sql<number>`count(*)::int` })
+                .from(providerWebhookLogs)
+            )[0]?.count ?? 0;
 
         const rawRows = await db
           .select({
@@ -952,7 +970,7 @@ export function registerAdminRoutes(
             processingError: r.processNote,
             createdAt: r.receivedAt.toISOString(),
           })),
-          total: countRes?.count ?? 0,
+          total,
           page: cursor ? 1 : page,
           limit,
           nextCursor,

@@ -29,7 +29,7 @@ services:
     ports:
       - "${PORT:-3000}:3000"
     environment:
-      NODE_ENV: ${NODE_ENV:-production}
+      NODE_ENV: ${NODE_ENV:-development}
       HOST: 0.0.0.0
       PORT: 3000
       DATABASE_URL: postgres://${POSTGRES_USER:-finenumbers}:${POSTGRES_PASSWORD:-finenumbers}@postgres:5432/${POSTGRES_DB:-finenumbers_sms}

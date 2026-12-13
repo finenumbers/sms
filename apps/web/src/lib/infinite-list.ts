@@ -364,7 +364,7 @@ export function createCursorInfiniteTable<T>(
         tbody.insertAdjacentHTML('beforeend', rowsHtml);
       }
 
-      total = Math.max(total, res.total, items.length);
+      total = Math.max(total, typeof res.total === 'number' ? res.total : 0, items.length);
       const serverHasMore = Boolean(res.hasMore && res.nextCursor);
       const prevCursor = nextCursor;
       // Guard against infinite loop if server returned a cursor with 0 new unique rows or identical cursor
@@ -413,8 +413,9 @@ export function createCursorInfiniteTable<T>(
       if (destroyed || gen !== generation) return;
 
       items = res.items;
-      total = res.total;
-      headBaselineTotal = res.total;
+      const initialTotal = typeof res.total === 'number' ? res.total : res.items.length;
+      total = initialTotal;
+      headBaselineTotal = initialTotal;
       const serverHasMore = Boolean(res.hasMore && res.nextCursor);
       nextCursor = serverHasMore ? (res.nextCursor ?? null) : null;
       hasMore = Boolean(nextCursor);
@@ -470,7 +471,8 @@ export function createCursorInfiniteTable<T>(
         if (destroyed || gen !== generation || mut !== mutationSeq || isLoadingMore) return false;
 
         const serverHasMore = Boolean(res.hasMore && res.nextCursor);
-        const nextSig = computeListSig(res.items, res.total, serverHasMore);
+        const refreshedTotal = typeof res.total === 'number' ? res.total : total;
+        const nextSig = computeListSig(res.items, refreshedTotal, serverHasMore);
         if (nextSig === lastWindowSig) {
           return false;
         }
@@ -491,8 +493,8 @@ export function createCursorInfiniteTable<T>(
         }
 
         items = res.items;
-        total = res.total;
-        headBaselineTotal = res.total;
+        total = refreshedTotal;
+        headBaselineTotal = refreshedTotal;
         nextCursor = serverHasMore ? (res.nextCursor ?? null) : null;
         hasMore = Boolean(nextCursor);
         pendingNewCount = 0;
@@ -544,11 +546,12 @@ export function createCursorInfiniteTable<T>(
       }
 
       const inPlaceChanged = changedIndices.length > 0;
-      const totalDelta = Math.max(0, res.total - headBaselineTotal);
+      const headTotal = typeof res.total === 'number' ? res.total : headBaselineTotal;
+      const totalDelta = Math.max(0, headTotal - headBaselineTotal);
       const nextPending = Math.max(freshHeadNewCount, totalDelta);
       let anythingChanged = inPlaceChanged;
 
-      if (res.total > total) {
+      if (typeof res.total === 'number' && res.total > total) {
         total = res.total;
         anythingChanged = true;
       }

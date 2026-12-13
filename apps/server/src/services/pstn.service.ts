@@ -410,25 +410,40 @@ export async function lookupPhoneCarriersBatch(
     }
   }
 
-  // Upstream PSTN live lookup with bounded count (slice), circuit-breaker, and time budget
-  const toLookup =
-    allowLive && unresolved.length > 0 && !isCircuitOpen()
-      ? Number.isFinite(maxLiveLookups)
-        ? unresolved.slice(0, Math.max(0, Math.floor(maxLiveLookups)))
-        : unresolved
-      : [];
-  const skipped = toLookup.length < unresolved.length ? unresolved.slice(toLookup.length) : [];
+  // Upstream PSTN live lookup with L1 range cache re-check across all unresolved items,
+  // accurate live-call counting, circuit-breaker, and time budget (H13).
+  const maxLiveCap = Number.isFinite(maxLiveLookups)
+    ? Math.max(0, Math.floor(maxLiveLookups))
+    : Infinity;
+  const deferredForL1Pass: ParsedRuNational10[] = [];
 
-  if (toLookup.length > 0) {
+  if (allowLive && unresolved.length > 0) {
     const timeBudgetMs = Math.max(100, options.timeBudgetMs ?? DEFAULT_BATCH_TIME_BUDGET_MS);
     const deadlineMs = Date.now() + timeBudgetMs;
     let cursor = 0;
-    const workers = Array.from({ length: Math.min(concurrency, toLookup.length) }, async () => {
+    let liveCallsStarted = 0;
+
+    const workers = Array.from({ length: Math.min(concurrency, unresolved.length) }, async () => {
       while (true) {
         const idx = cursor++;
-        if (idx >= toLookup.length) break;
-        const item = toLookup[idx];
-        if (Date.now() >= deadlineMs || isCircuitOpen()) {
+        if (idx >= unresolved.length) break;
+        const item = unresolved[idx];
+        const checkNowMs = Date.now();
+
+        // Re-check L1 memory range cache first (free — a prior live call may have cached this entire range)
+        const memHit = getFromMemoryCache(item.abc, item.localNum, checkNowMs);
+        if (memHit) {
+          result.set(item.normalized, {
+            phone: item.normalized,
+            direction: 'ru',
+            operator: memHit.operator,
+            garTerritory: memHit.garTerritory || null,
+            found: true,
+          });
+          continue;
+        }
+
+        if (isNegativelyCached(item.phone10, checkNowMs)) {
           result.set(item.normalized, {
             phone: item.normalized,
             direction: 'ru',
@@ -438,6 +453,27 @@ export async function lookupPhoneCarriersBatch(
           });
           continue;
         }
+
+        // Reuse an already in-flight lookup for the exact same phone without consuming live quota
+        const existingInFlight = inFlightByPhone10.get(item.phone10);
+        if (existingInFlight) {
+          const match = await existingInFlight;
+          result.set(item.normalized, {
+            phone: item.normalized,
+            direction: 'ru',
+            operator: match?.operator ?? null,
+            garTerritory: match?.garTerritory || null,
+            found: Boolean(match),
+          });
+          continue;
+        }
+
+        if (liveCallsStarted >= maxLiveCap || checkNowMs >= deadlineMs || isCircuitOpen(checkNowMs)) {
+          deferredForL1Pass.push(item);
+          continue;
+        }
+
+        liveCallsStarted += 1;
         const match = await fetchUpstreamDeduplicated(db, item, provider);
         result.set(item.normalized, {
           phone: item.normalized,
@@ -449,16 +485,23 @@ export async function lookupPhoneCarriersBatch(
       }
     });
     await Promise.all(workers);
+  } else {
+    deferredForL1Pass.push(...unresolved);
   }
 
-  for (const item of skipped) {
-    result.set(item.normalized, {
-      phone: item.normalized,
-      direction: 'ru',
-      operator: null,
-      garTerritory: null,
-      found: false,
-    });
+  // Final free L1 pass for deferred items whose ranges may have been populated by concurrent workers
+  if (deferredForL1Pass.length > 0) {
+    const postNowMs = Date.now();
+    for (const item of deferredForL1Pass) {
+      const memHit = getFromMemoryCache(item.abc, item.localNum, postNowMs);
+      result.set(item.normalized, {
+        phone: item.normalized,
+        direction: 'ru',
+        operator: memHit?.operator ?? null,
+        garTerritory: memHit?.garTerritory || null,
+        found: Boolean(memHit),
+      });
+    }
   }
 
   return result;

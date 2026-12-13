@@ -1,3 +1,4 @@
+import { getConfig } from '../../config.js';
 import { decryptSecret } from '../../lib/crypto.js';
 import type { SystemSettingsRow } from '../../db/schema.js';
 import { LiveRunexisClient } from './live-client.js';
@@ -17,17 +18,18 @@ export class ProviderRegistry {
       return this.overrideClient;
     }
 
-    const password = settings.runexisPasswordEncrypted
-      ? decryptSecret(settings.runexisPasswordEncrypted)
-      : '';
     const sig = `${settings.runexisBaseUrl}|${settings.runexisEmail}|${settings.runexisPasswordEncrypted ?? ''}`;
 
     if (!this.liveClient || this.liveSignature !== sig) {
+      const password = settings.runexisPasswordEncrypted
+        ? decryptSecret(settings.runexisPasswordEncrypted)
+        : '';
       this.liveClient?.clearAuthCache();
       this.liveClient = new LiveRunexisClient({
         baseUrl: settings.runexisBaseUrl,
         email: settings.runexisEmail,
         password,
+        enforcePublicHost: getConfig().NODE_ENV !== 'test',
       });
       this.liveSignature = sig;
     }

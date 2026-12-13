@@ -307,9 +307,23 @@ export async function setClientNumbersInTx(
   clientId: number,
   phoneNumbers: string[],
 ): Promise<string[]> {
-  const uniquePhones = Array.from(
-    new Set(phoneNumbers.map((p) => p.replace(/\D/g, '')).filter((p) => p.length >= 10)),
-  );
+  const uniquePhones: string[] = [];
+  const seenPhones = new Set<string>();
+  for (const raw of phoneNumbers) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    const digits = trimmed.replace(/\D/g, '');
+    const normalized =
+      digits.length === 11 && digits.startsWith('8') && !trimmed.startsWith('+')
+        ? `7${digits.slice(1)}`
+        : digits;
+    if (!normalized || normalized.length < 10 || normalized.length > 15) {
+      throw badRequest(`Некорректный формат номера: ${trimmed || '(пусто)'}`);
+    }
+    if (!seenPhones.has(normalized)) {
+      seenPhones.add(normalized);
+      uniquePhones.push(normalized);
+    }
+  }
 
   if (uniquePhones.length > 0) {
     const existingNums = await tx

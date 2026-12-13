@@ -13,6 +13,7 @@ import {
   extractUndocumentedFields,
   parseDlrWebhook,
   parseInboundWebhook,
+  parseProviderDate,
 } from '../src/integrations/runexis/webhook-parser.js';
 import {
   decryptSecret,
@@ -28,7 +29,13 @@ import {
 } from '../src/lib/cursor.js';
 import { sanitizeClientError } from '../src/lib/errors.js';
 import { isPrivateOrReservedIp } from '../src/lib/ip.js';
-import { SlidingWindowRateLimiter, consumeLoginAttempt, resetAllLoginRateLimits } from '../src/lib/rate-limit.js';
+import {
+  SlidingWindowRateLimiter,
+  clearLoginPairLimit,
+  consumeLoginAttempt,
+  consumePstnLookupAttempt,
+  resetAllLoginRateLimits,
+} from '../src/lib/rate-limit.js';
 import { redactWebhookPath } from '../src/lib/redact.js';
 import { validateRunexisBaseUrl } from '../src/services/settings.service.js';
 import {
@@ -43,7 +50,7 @@ import {
 } from '../src/services/export.service.js';
 import { canSendSms } from '../src/services/numbers.service.js';
 import { extractRuNational10 } from '../src/services/pstn.service.js';
-import { isTransientSendError } from '../src/services/sms.service.js';
+import { inspectXlsxZipSafety, isTransientSendError } from '../src/services/sms.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1055,5 +1062,348 @@ describe('Wave 3 hardening: Runexis token refresh, XLSX injection & truncation, 
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+});
+
+function buildSyntheticZipBuffer(entries: Array<{ name: string; compSize: number; uncompSize: number; zip64?: boolean }>): Buffer {
+  const localChunks: Buffer[] = [];
+  const cdChunks: Buffer[] = [];
+  let offset = 0;
+
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    // Minimal local file header (30 bytes + name)
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(lfh, 30);
+    localChunks.push(lfh);
+
+    const extraBuf = e.zip64 ? Buffer.alloc(20) : Buffer.alloc(0);
+    if (e.zip64) {
+      extraBuf.writeUInt16LE(0x0001, 0);
+      extraBuf.writeUInt16LE(16, 2);
+      extraBuf.writeBigUInt64LE(BigInt(e.uncompSize), 4);
+      extraBuf.writeBigUInt64LE(BigInt(e.compSize), 12);
+    }
+
+    const cdfh = Buffer.alloc(46 + nameBuf.length + extraBuf.length);
+    cdfh.writeUInt32LE(0x02014b50, 0);
+    cdfh.writeUInt16LE(20, 4);
+    cdfh.writeUInt16LE(20, 6);
+    cdfh.writeUInt32LE(e.zip64 ? 0xffffffff : e.compSize, 20);
+    cdfh.writeUInt32LE(e.zip64 ? 0xffffffff : e.uncompSize, 24);
+    cdfh.writeUInt16LE(nameBuf.length, 28);
+    cdfh.writeUInt16LE(extraBuf.length, 30);
+    cdfh.writeUInt32LE(offset, 42);
+    nameBuf.copy(cdfh, 46);
+    extraBuf.copy(cdfh, 46 + nameBuf.length);
+    cdChunks.push(cdfh);
+
+    offset += lfh.length;
+  }
+
+  const cdBuf = Buffer.concat(cdChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localChunks, cdBuf, eocd]);
+}
+
+describe('Packet B hardening: SSRF IPv6/redirects, Runexis client, XLSX ZIP safety, webhook parser, rate limits & config', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetAllLoginRateLimits();
+    loadConfig(process.env);
+  });
+
+  it('blocks all IPv6 bypass encodings, query/hash URLs, and fails closed on DNS lookup failure (H9)', async () => {
+    for (const ip of [
+      '0::1',
+      '::0:1',
+      '0:0:0:0:0:ffff:127.0.0.1',
+      '::ffff:0:127.0.0.1',
+      '64:ff9b::169.254.169.254',
+      '64:ff9b:1::1',
+      '::127.0.0.1',
+      'fec0::1',
+      '100::1',
+      '2001:db8::1',
+      '2002:7f00:1::1',
+      '2002:a9fe:a9fe::1',
+    ]) {
+      expect(isPrivateOrReservedIp(ip), `expected private/reserved: ${ip}`).toBe(true);
+    }
+
+    for (const ip of ['2606:4700:4700::1111', '2001:4860:4860::8888', '64:ff9b::8.8.8.8']) {
+      expect(isPrivateOrReservedIp(ip), `expected public: ${ip}`).toBe(false);
+    }
+
+    await expect(
+      validateRunexisBaseUrl('https://didapi.runexis.ru?foo=1', { strict: true, resolveDns: false }),
+    ).rejects.toThrow(/query/);
+    await expect(
+      validateRunexisBaseUrl('https://didapi.runexis.ru#frag', { strict: true, resolveDns: false }),
+    ).rejects.toThrow(/фрагмент/);
+
+    // Strict DNS mode fails closed when lookup throws or returns empty
+    await expect(
+      validateRunexisBaseUrl('https://nonexistent.invalid', {
+        strict: true,
+        resolveDns: true,
+        lookupFn: async () => {
+          throw new Error('ENOTFOUND');
+        },
+      }),
+    ).rejects.toThrow(/DNS/);
+
+    await expect(
+      validateRunexisBaseUrl('https://rebind.example', {
+        strict: true,
+        resolveDns: true,
+        lookupFn: async () => [{ address: '64:ff9b::169.254.169.254' }],
+      }),
+    ).rejects.toThrow(/приватный/);
+  });
+
+  it('LiveRunexisClient uses redirect:error, blocks DNS rebinding, maps HTTP 200 success:false to 502, paginates without meta.total, and isolates testConnection (H8/H9/M10)', async () => {
+    let observedRedirect: string | undefined;
+    let loginCount = 0;
+    const seenMeAuth: string[] = [];
+    const seenSettingsAuth: string[] = [];
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      observedRedirect = init?.redirect;
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+
+      if (url.endsWith('/api/v1/login')) {
+        loginCount += 1;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              token: `tok-${loginCount}`,
+              refresh_token: `ref-${loginCount}`,
+              token_expire: '2099-01-01 00:00:00',
+              refresh_token_expire: '2099-01-02 00:00:00',
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith('/api/v1/me')) {
+        seenMeAuth.push(headers.Authorization ?? '');
+        return new Response(
+          JSON.stringify({ success: true, data: { name: 'Partner', email: 'p@test.local', type: 'org' } }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith('/api/v1/sms/settings')) {
+        seenSettingsAuth.push(headers.Authorization ?? '');
+        return new Response(JSON.stringify({ success: true, data: { hook_url: 'https://ok.example/hook' } }), {
+          status: 200,
+        });
+      }
+
+      if (url.endsWith('/api/v1/sms/send')) {
+        // HTTP 200 OK with success: false must map to RunexisApiError(502), NOT 200!
+        return new Response(JSON.stringify({ success: false, message: 'Provider rejected payload' }), {
+          status: 200,
+        });
+      }
+
+      if (url.includes('/api/v1/numbers?')) {
+        const page = new URL(url).searchParams.get('page');
+        if (page === '1') {
+          const items = Array.from({ length: 50 }, (_, i) => ({
+            region_code: '939',
+            phone_number: String(1000000 + i),
+          }));
+          // Intentionally omit meta.total to verify pagination continues to page 2
+          return new Response(JSON.stringify({ success: true, data: items }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: [{ region_code: '939', phone_number: '2000001' }],
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(JSON.stringify({ success: true, data: {} }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new LiveRunexisClient({
+      baseUrl: 'https://didapi.runexis.ru',
+      email: 'p@test.local',
+      password: 'secret',
+    });
+
+    // Warm singleton token (tok-1)
+    await client.getSmsSettings();
+    // testConnection performs isolated login (tok-2) WITHOUT clearing tok-1 for workers
+    const account = await client.testConnection();
+    expect(account.email).toBe('p@test.local');
+    expect(seenMeAuth).toEqual(['Bearer tok-2']);
+    // Subsequent worker call still reuses tok-1 without extra login!
+    await client.getSmsSettings();
+    expect(seenSettingsAuth).toEqual(['Bearer tok-1', 'Bearer tok-1']);
+    expect(observedRedirect).toBe('error');
+
+    // HTTP 200 + success:false -> statusCode 502
+    try {
+      await client.sendSms({ fromNumber: '79391000000', toNumber: '79991112233', text: 'hi' });
+      expect.unreachable('expected sendSms to throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(RunexisApiError);
+      expect((err as RunexisApiError).statusCode).toBe(502);
+    }
+
+    // listActiveNumbers paginates past page 1 when meta.total is absent
+    const nums = await client.listActiveNumbers();
+    expect(nums).toHaveLength(51);
+
+    // DNS rebinding guard blocks private IP when enforcePublicHost is true
+    const strictClient = new LiveRunexisClient({
+      baseUrl: 'https://rebind.example',
+      email: 'p@test.local',
+      password: 'secret',
+      enforcePublicHost: true,
+      lookupFn: async () => [{ address: '127.0.0.1' }],
+    });
+    await expect(strictClient.getSmsSettings()).rejects.toThrow(/запрещённый IP/);
+  });
+
+  it('inspectXlsxZipSafety accepts valid XLSX and rejects ZIP bombs before inflation (H11)', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Sheet1');
+    ws.addRow(['phone', 'name']);
+    ws.addRow(['79991112233', 'Анна']);
+    const realXlsx = Buffer.from(await wb.xlsx.writeBuffer());
+    const info = inspectXlsxZipSafety(realXlsx);
+    expect(info.entryCount).toBeGreaterThan(0);
+    expect(info.totalUncompressedBytes).toBeLessThan(64 * 1024 * 1024);
+
+    // Uncompressed size > 64 MB
+    const oversized = buildSyntheticZipBuffer([
+      { name: 'xl/worksheets/sheet1.xml', compSize: 100_000, uncompSize: 70 * 1024 * 1024 },
+    ]);
+    expect(() => inspectXlsxZipSafety(oversized)).toThrow(/64 МБ|лимит/);
+
+    // Extreme compression ratio (> 100x above 4 MB)
+    const highRatio = buildSyntheticZipBuffer([
+      { name: 'xl/worksheets/sheet1.xml', compSize: 10_000, uncompSize: 10 * 1024 * 1024 },
+    ]);
+    expect(() => inspectXlsxZipSafety(highRatio)).toThrow(/степени сжатия/);
+
+    // ZIP64 oversized entry
+    const zip64Bomb = buildSyntheticZipBuffer([
+      { name: 'xl/worksheets/sheet1.xml', compSize: 1000, uncompSize: 100 * 1024 * 1024, zip64: true },
+    ]);
+    expect(() => inspectXlsxZipSafety(zip64Bomb)).toThrow(/лимит/);
+
+    // Excessive entries (> 2000)
+    const manyEntries = buildSyntheticZipBuffer(
+      Array.from({ length: 2005 }, (_, i) => ({ name: `f${i}.xml`, compSize: 10, uncompSize: 10 })),
+    );
+    expect(() => inspectXlsxZipSafety(manyEntries)).toThrow(/слишком много/);
+  });
+
+  it('enforces production config secret lengths and WEBHOOK_SECRET placeholders as fatal (H19)', () => {
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        APP_ENCRYPTION_KEY: 'short-key-under-32-chars',
+        ADMIN_PASSWORD: 'StrongProdAdminPassword!2026',
+      }),
+    ).toThrow(/at least 32 characters/);
+
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        APP_ENCRYPTION_KEY: 'a-very-strong-random-prod-encryption-key-11223344',
+        ADMIN_PASSWORD: 'StrongProdAdminPassword!2026',
+        WEBHOOK_SECRET: 'REPLACE_WITH_OPENSSL_RAND_HEX_24',
+      }),
+    ).toThrow(/WEBHOOK_SECRET/);
+
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        APP_ENCRYPTION_KEY: 'a-very-strong-random-prod-encryption-key-11223344',
+        ADMIN_PASSWORD: 'StrongProdAdminPassword!2026',
+        WEBHOOK_SECRET: 'too-short-123',
+      }),
+    ).toThrow(/at least 16 characters/);
+
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'development',
+        ADMIN_PASSWORD: 'A'.repeat(129),
+      }),
+    ).toThrow();
+  });
+
+  it('prevents global email lockout DoS for known login IPs while still blocking distributed brute force and enforces PSTN client rate limit (M6)', () => {
+    resetAllLoginRateLimits();
+    // Legitimate admin logs in from their known IP 10.20.30.40
+    clearLoginPairLimit('admin', '10.20.30.40', 'admin@finenumbers.com', 1_000);
+
+    // Attacker floods from 25 distinct external IPs -> unknown IPs get blocked
+    let externalBlocked = false;
+    for (let i = 0; i < 25; i += 1) {
+      const res = consumeLoginAttempt('admin', `198.51.100.${i}`, 'admin@finenumbers.com', 2_000 + i);
+      if (!res.allowed) externalBlocked = true;
+    }
+    expect(externalBlocked).toBe(true);
+
+    // Legitimate admin on known IP 10.20.30.40 is NOT locked out!
+    expect(consumeLoginAttempt('admin', '10.20.30.40', 'admin@finenumbers.com', 3_000).allowed).toBe(true);
+
+    // Per-client PSTN lookup limiter blocks after 60 requests in 1 minute
+    for (let i = 0; i < 60; i += 1) {
+      expect(consumePstnLookupAttempt(777, 10_000 + i).allowed).toBe(true);
+    }
+    expect(consumePstnLookupAttempt(777, 10_100).allowed).toBe(false);
+  });
+
+  it('parses { payload: [...] } arrays, Unix timestamps, and ignores SMPP err="000" (M9)', () => {
+    const dlrs = parseDlrWebhook({
+      payload: [
+        { id: 'dlr-1', message_status: 2, err: '000', donedate: 1733776601 },
+        { id: 'dlr-2', message_status: 3, err: '045', donedate: '1733776601000' },
+      ],
+    });
+    expect(dlrs).toHaveLength(2);
+    expect(dlrs[0].delivered).toBe(true);
+    expect(dlrs[0].errorRaw).toBeUndefined();
+    expect(dlrs[0].deliveredAt?.getTime()).toBe(1733776601 * 1000);
+    expect(dlrs[1].delivered).toBe(false);
+    expect(dlrs[1].errorRaw).toBe('045');
+
+    const inbounds = parseInboundWebhook({
+      payload: [
+        {
+          smsc_id: 'in-unix-1',
+          src_number: '79991112233',
+          dst_number: '79391125968',
+          content: 'Unix ts test',
+          timestamp: 1733776601,
+        },
+      ],
+    });
+    expect(inbounds).toHaveLength(1);
+    expect(inbounds[0].receivedAt.getTime()).toBe(1733776601 * 1000);
+    expect(parseProviderDate('1733776601000')?.getTime()).toBe(1733776601000);
   });
 });

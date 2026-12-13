@@ -105,10 +105,9 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
             method: request.method.toUpperCase(),
             path: redactedPath,
             headers,
-            body: parsedPayload,
             item: evt.rawItem ?? null,
           },
-          rawText: rawBody,
+          rawText: evt.rawItem ? JSON.stringify(evt.rawItem) : rawBody,
           extraFields: extractUndocumentedFields(evt.rawItem, DOCUMENTED_DLR_KEYS),
         });
         if (res.matched) processedCount += 1;
@@ -199,10 +198,9 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
             method: request.method.toUpperCase(),
             path: redactedPath,
             headers,
-            body: parsedPayload,
             item: evt.rawItem ?? null,
           },
-          rawText: rawBody,
+          rawText: evt.rawItem ? JSON.stringify(evt.rawItem) : rawBody,
           extraFields: extractUndocumentedFields(evt.rawItem, DOCUMENTED_INBOUND_KEYS),
         });
         if (res.stored) storedCount += 1;

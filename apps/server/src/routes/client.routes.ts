@@ -12,7 +12,8 @@ import type { Database } from '../db/client.js';
 import { balanceTransactions, campaigns } from '../db/schema.js';
 import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import { decodeTimeIntIdCursor, encodeTimeIdCursor } from '../lib/cursor.js';
-import { badRequest, unauthorized } from '../lib/errors.js';
+import { badRequest, tooManyRequests, unauthorized } from '../lib/errors.js';
+import { consumePstnLookupAttempt } from '../lib/rate-limit.js';
 import {
   ADMIN_SESSION_COOKIE,
   assertCsrf,
@@ -66,9 +67,20 @@ const batchPhoneInfoSchema = z.object({
   phones: z.array(z.string().trim().min(1).max(32)).min(1).max(100),
 });
 
-function parsePositiveInt(val: unknown, fallback: number): number {
+const MAX_INT4 = 2_147_483_647;
+const MAX_PAGE = 10_000;
+
+function parsePositiveInt(val: unknown, fallback: number, maxVal = MAX_INT4): number {
   const n = Number(val);
-  return Number.isInteger(n) && n > 0 ? n : fallback;
+  return Number.isInteger(n) && n > 0 ? Math.min(n, maxVal) : fallback;
+}
+
+function parseInt4IdParam(raw: string, label = 'идентификатор'): number {
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0 || id > MAX_INT4) {
+    throw badRequest(`Некорректный ${label}`);
+  }
+  return id;
 }
 
 function buildXlsxContentDisposition(filename: string, fallbackName: string): string {
@@ -117,7 +129,16 @@ export function registerClientRoutes(
       };
     });
 
-    clientScope.get('/api/client/phone-info', async (request): Promise<PhoneCarrierInfoDto> => {
+    clientScope.get('/api/client/phone-info', async (request, reply): Promise<PhoneCarrierInfoDto> => {
+      const ctx = request.clientAuth!;
+      const limitRes = consumePstnLookupAttempt(ctx.client.id);
+      if (!limitRes.allowed) {
+        reply.header('Retry-After', String(limitRes.retryAfterSec));
+        throw tooManyRequests(
+          'Слишком много запросов определения оператора. Повторите попытку позже.',
+          limitRes.retryAfterSec,
+        );
+      }
       const q = request.query as Record<string, string | undefined>;
       const phone = (q.phone ?? '').trim();
       if (!phone || phone.length > 32) {
@@ -128,13 +149,24 @@ export function registerClientRoutes(
 
     clientScope.post(
       '/api/client/phone-info/batch',
-      async (request): Promise<{ items: Record<string, PhoneCarrierInfoDto> }> => {
+      async (request, reply): Promise<{ items: Record<string, PhoneCarrierInfoDto> }> => {
+        const ctx = request.clientAuth!;
+        const limitRes = consumePstnLookupAttempt(ctx.client.id);
+        if (!limitRes.allowed) {
+          reply.header('Retry-After', String(limitRes.retryAfterSec));
+          throw tooManyRequests(
+            'Слишком много запросов определения оператора. Повторите попытку позже.',
+            limitRes.retryAfterSec,
+          );
+        }
         const parsed = batchPhoneInfoSchema.safeParse(request.body);
         if (!parsed.success) {
           throw badRequest('Передайте от 1 до 100 номеров для определения оператора');
         }
         const map = await lookupPhoneCarriersBatch(db, parsed.data.phones, {
           provider: pstnProvider,
+          maxLiveLookups: 15,
+          timeBudgetMs: 3_000,
         });
         const items: Record<string, PhoneCarrierInfoDto> = {};
         for (const [key, val] of map.entries()) {
@@ -154,8 +186,8 @@ export function registerClientRoutes(
         recipient: q.recipient,
         status: q.status,
         campaignId: q.campaignId,
-        page: parsePositiveInt(q.page, 1),
-        limit: parsePositiveInt(q.limit, 30),
+        page: parsePositiveInt(q.page, 1, MAX_PAGE),
+        limit: parsePositiveInt(q.limit, 30, 200),
         cursor: q.cursor,
         pstnProvider,
       });
@@ -233,8 +265,8 @@ export function registerClientRoutes(
       async (request): Promise<PaginatedResponse<ClientCampaignDto>> => {
         const ctx = request.clientAuth!;
         const q = request.query as Record<string, string | undefined>;
-        const page = parsePositiveInt(q.page, 1);
-        const limit = Math.min(100, parsePositiveInt(q.limit, 20));
+        const page = parsePositiveInt(q.page, 1, MAX_PAGE);
+        const limit = parsePositiveInt(q.limit, 20, 100);
         const cursor = decodeTimeIntIdCursor(q.cursor);
         const offset = cursor ? 0 : (page - 1) * limit;
 
@@ -246,10 +278,14 @@ export function registerClientRoutes(
             )
           : baseWhere;
 
-        const [countRes] = await db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(campaigns)
-          .where(baseWhere);
+        const total: number | null = cursor
+          ? null
+          : (
+              await db
+                .select({ count: sql<number>`count(*)::int` })
+                .from(campaigns)
+                .where(baseWhere)
+            )[0]?.count ?? 0;
 
         const rawRows = await db
           .select({
@@ -275,7 +311,7 @@ export function registerClientRoutes(
 
         return {
           items,
-          total: countRes?.count ?? 0,
+          total,
           page: cursor ? 1 : page,
           limit,
           nextCursor,
@@ -287,20 +323,14 @@ export function registerClientRoutes(
     clientScope.get('/api/client/campaigns/:id', async (request) => {
       const ctx = request.clientAuth!;
       const params = request.params as { id: string };
-      const id = Number(params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        throw badRequest('Некорректный идентификатор рассылки');
-      }
+      const id = parseInt4IdParam(params.id, 'идентификатор рассылки');
       return getClientCampaignWithProgress(db, ctx.client.id, id);
     });
 
     clientScope.get('/api/client/campaigns/:id/source.xlsx', async (request, reply) => {
       const ctx = request.clientAuth!;
       const params = request.params as { id: string };
-      const id = Number(params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        throw badRequest('Некорректный идентификатор рассылки');
-      }
+      const id = parseInt4IdParam(params.id, 'идентификатор рассылки');
 
       const { filename, data } = await getClientCampaignSourceFile(db, ctx.client.id, id);
       reply
@@ -318,10 +348,7 @@ export function registerClientRoutes(
     clientScope.get('/api/client/campaigns/:id/report.xlsx', async (request, reply) => {
       const ctx = request.clientAuth!;
       const params = request.params as { id: string };
-      const id = Number(params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        throw badRequest('Некорректный идентификатор рассылки');
-      }
+      const id = parseInt4IdParam(params.id, 'идентификатор рассылки');
 
       const { campaign, items } = await getClientCampaignReportData(db, ctx.client.id, id, {
         pstnProvider,
@@ -382,8 +409,8 @@ export function registerClientRoutes(
         to: q.to,
         receiver: q.receiver,
         search: q.search,
-        page: parsePositiveInt(q.page, 1),
-        limit: parsePositiveInt(q.limit, 30),
+        page: parsePositiveInt(q.page, 1, MAX_PAGE),
+        limit: parsePositiveInt(q.limit, 30, 200),
         cursor: q.cursor,
         pstnProvider,
       });
@@ -394,8 +421,8 @@ export function registerClientRoutes(
       async (request): Promise<PaginatedResponse<ClientLedgerTransactionDto>> => {
         const ctx = request.clientAuth!;
         const q = request.query as Record<string, string | undefined>;
-        const page = parsePositiveInt(q.page, 1);
-        const limit = Math.min(200, parsePositiveInt(q.limit, 30));
+        const page = parsePositiveInt(q.page, 1, MAX_PAGE);
+        const limit = parsePositiveInt(q.limit, 30, 200);
         const cursor = decodeTimeIntIdCursor(q.cursor);
         const offset = cursor ? 0 : (page - 1) * limit;
 
@@ -407,10 +434,14 @@ export function registerClientRoutes(
             )
           : baseWhere;
 
-        const [countRes] = await db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(balanceTransactions)
-          .where(baseWhere);
+        const total: number | null = cursor
+          ? null
+          : (
+              await db
+                .select({ count: sql<number>`count(*)::int` })
+                .from(balanceTransactions)
+                .where(baseWhere)
+            )[0]?.count ?? 0;
 
         const rawRows = await db
           .select({
@@ -440,7 +471,7 @@ export function registerClientRoutes(
             comment: r.comment || null,
             createdAt: r.createdAt.toISOString(),
           })),
-          total: countRes?.count ?? 0,
+          total,
           page: cursor ? 1 : page,
           limit,
           nextCursor,
@@ -485,13 +516,14 @@ export function registerClientRoutes(
         errorMessage: item.errorMessage,
       }));
 
-      const truncated = data.total > exportRows.length;
-      const exportMeta = { truncated, totalRows: data.total, exportLimit };
+      const totalRows = data.total ?? exportRows.length;
+      const truncated = totalRows > exportRows.length;
+      const exportMeta = { truncated, totalRows, exportLimit };
       const dateTag = new Date().toISOString().slice(0, 10);
 
       reply
         .header('X-Export-Limit', String(exportLimit))
-        .header('X-Export-Total', String(data.total))
+        .header('X-Export-Total', String(totalRows))
         .header('X-Export-Truncated', truncated ? 'true' : 'false');
 
       if (format === 'csv') {
@@ -540,13 +572,14 @@ export function registerClientRoutes(
         text: item.text,
       }));
 
-      const truncated = data.total > exportRows.length;
-      const exportMeta = { truncated, totalRows: data.total, exportLimit };
+      const totalRows = data.total ?? exportRows.length;
+      const truncated = totalRows > exportRows.length;
+      const exportMeta = { truncated, totalRows, exportLimit };
       const dateTag = new Date().toISOString().slice(0, 10);
 
       reply
         .header('X-Export-Limit', String(exportLimit))
-        .header('X-Export-Total', String(data.total))
+        .header('X-Export-Total', String(totalRows))
         .header('X-Export-Truncated', truncated ? 'true' : 'false');
 
       if (format === 'csv') {

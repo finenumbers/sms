@@ -26,7 +26,7 @@ export type BalanceTxType =
 
 export interface PaginatedResponse<T> {
   items: T[];
-  total: number;
+  total: number | null;
   page: number;
   limit: number;
   nextCursor?: string | null;

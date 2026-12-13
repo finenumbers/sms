@@ -61,7 +61,7 @@ import {
   setClientNumbers,
   syncNumbersFromProvider,
 } from '../src/services/numbers.service.js';
-import { resetPstnMemoryCacheForTests } from '../src/services/pstn.service.js';
+import { lookupPhoneCarriersBatch, resetPstnMemoryCacheForTests } from '../src/services/pstn.service.js';
 import {
   cleanupExpiredSessionsAndOldWebhooks,
   clearUploadStore,
@@ -3844,7 +3844,7 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       });
       expect(nextRes.statusCode).toBe(200);
       const body = nextRes.json();
-      expect(body.total).toBe(8);
+      expect(body.total).toBeNull();
       for (const item of body.items as Array<{ id: string }>) {
         seenOutIds.push(item.id);
       }
@@ -4983,4 +4983,323 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       await adminPool.query(`DROP SCHEMA IF EXISTS "${isolatedBossSchema}" CASCADE`);
     }
   }, 25_000);
+
+  it('32. Packet B hardening: RunexisApiError->502 (H8), sparse XLSX DoS guard (H11), PSTN L1 reuse + circuit-breaker/budget (H13/H21), seed single-admin (H19), cursor total:null & numeric sort (M2), PSTN batch rate-limit (M6), INT4 bounds (M7), numbers validation (M8), form-encoded & isolated webhooks (M9)', async () => {
+    const adminAuth = await loginAsAdmin();
+    const { client } = await seedTestClientFixture(100_000);
+    const clientAuth = await loginAsClient('alpha@test.local', 'ClientPass123!');
+
+    // ---- H8: RunexisApiError(401) maps to 502 UPSTREAM_PROVIDER_ERROR (never 401 admin logout) ----
+    const origListActive = fakeProvider.listActiveNumbers.bind(fakeProvider);
+    fakeProvider.listActiveNumbers = async () => {
+      throw new RunexisApiError(401, 'Upstream token rejected');
+    };
+    try {
+      const syncErrRes = await instance!.app.inject({
+        method: 'POST',
+        url: '/api/admin/numbers/sync',
+        headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+      });
+      expect(syncErrRes.statusCode).toBe(502);
+      expect(syncErrRes.json().code).toBe('UPSTREAM_PROVIDER_ERROR');
+    } finally {
+      fakeProvider.listActiveNumbers = origListActive;
+    }
+
+    // H8: test-connection returns { ok: false } instead of HTTP 500 when registry.getClient throws
+    const origGetClient = instance!.registry.getClient.bind(instance!.registry);
+    instance!.registry.getClient = () => {
+      throw new Error('Decryption failed: wrong APP_ENCRYPTION_KEY');
+    };
+    try {
+      const testConnRes = await instance!.app.inject({
+        method: 'POST',
+        url: '/api/admin/settings/test-connection',
+        headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+      });
+      expect(testConnRes.statusCode).toBe(200);
+      expect(testConnRes.json().ok).toBe(false);
+      expect(testConnRes.json().message).toContain('Decryption failed');
+    } finally {
+      instance!.registry.getClient = origGetClient;
+    }
+
+    // ---- H11: Sparse XLSX with formatted blank cell at row 500,000 parses cleanly without O(rowCount) hang ----
+    const sparseWb = new ExcelJS.Workbook();
+    const sparseWs = sparseWb.addWorksheet('Sparse');
+    sparseWs.getRow(1).values = ['phone', 'name'];
+    sparseWs.getRow(2).values = ['79991112233', 'Иван'];
+    sparseWs.getCell('A500000').value = '';
+    const sparseBuf = Buffer.from(await sparseWb.xlsx.writeBuffer());
+    const sparseStart = Date.now();
+    const parsedSparse = await parseXlsxUpload(db, {
+      clientId: client.id,
+      filename: 'sparse.xlsx',
+      buffer: sparseBuf,
+    });
+    expect(parsedSparse.totalRows).toBe(1);
+    expect(Date.now() - sparseStart).toBeLessThan(3_000);
+
+    // ---- H13 & H21: PSTN batch re-checks L1 range cache across all unresolved phones + circuit breaker ----
+    resetPstnMemoryCacheForTests();
+    await db.delete(pstnRangeCache);
+    let livePstnCalls = 0;
+    const rangePstn: PstnLookupProvider = {
+      async lookupByNational10(phone10: string): Promise<PstnRangeMatch | null> {
+        livePstnCalls += 1;
+        const abc = phone10.slice(0, 3);
+        if (abc === '910') {
+          return { abc: '910', rangeStart: 0, rangeEnd: 9_999_999, operator: 'ПАО "МТС"', garTerritory: 'Москва' };
+        }
+        if (abc === '920') {
+          return { abc: '920', rangeStart: 0, rangeEnd: 9_999_999, operator: 'ПАО "МегаФон"', garTerritory: 'СПб' };
+        }
+        return null;
+      },
+    };
+    const fortyPhones = [
+      ...Array.from({ length: 20 }, (_, i) => `79100000${String(i).padStart(3, '0')}`),
+      ...Array.from({ length: 20 }, (_, i) => `79200000${String(i).padStart(3, '0')}`),
+    ];
+    const batchRes = await lookupPhoneCarriersBatch(db, fortyPhones, {
+      provider: rangePstn,
+      maxLiveLookups: 5,
+      concurrency: 2,
+    });
+    expect(batchRes.size).toBe(40);
+    expect(livePstnCalls).toBeLessThanOrEqual(5);
+    for (const phone of fortyPhones) {
+      expect(batchRes.get(phone)?.found, `expected cached carrier for ${phone}`).toBe(true);
+    }
+
+    // Circuit-breaker opens after 5 consecutive upstream errors
+    resetPstnMemoryCacheForTests();
+    let failCalls = 0;
+    const failingPstn: PstnLookupProvider = {
+      async lookupByNational10(): Promise<PstnRangeMatch | null> {
+        failCalls += 1;
+        throw new Error('PSTN 503');
+      },
+    };
+    const tenPhones = Array.from({ length: 10 }, (_, i) => `7950000000${i}`);
+    await lookupPhoneCarriersBatch(db, tenPhones, {
+      provider: failingPstn,
+      concurrency: 1,
+      maxLiveLookups: 10,
+    });
+    expect(failCalls).toBe(5);
+    resetPstnMemoryCacheForTests();
+
+    // ---- H19: seedDatabase does NOT create a second shadow admin when admins table is non-empty ----
+    const beforeAdmins = await db.select().from(admins);
+    const prevEnvAdmin = process.env.ADMIN_EMAIL;
+    try {
+      loadConfig({ ...process.env, NODE_ENV: 'test', ADMIN_EMAIL: 'shadow-admin@finenumbers.com' });
+      await seedDatabase(db);
+      const afterAdmins = await db.select().from(admins);
+      expect(afterAdmins).toHaveLength(beforeAdmins.length);
+      expect(afterAdmins.some((a) => a.email === 'shadow-admin@finenumbers.com')).toBe(false);
+    } finally {
+      if (prevEnvAdmin === undefined) delete process.env.ADMIN_EMAIL;
+      else process.env.ADMIN_EMAIL = prevEnvAdmin;
+      loadConfig({ ...process.env, NODE_ENV: 'test' });
+    }
+
+    // ---- M7: INT4 overflow IDs return 400 (not 500 PG 22003) ----
+    const overflowAdminClient = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/clients/3000000000/delete-summary',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(overflowAdminClient.statusCode).toBe(400);
+
+    const overflowClientCampaign = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/campaigns/3000000000',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(overflowClientCampaign.statusCode).toBe(400);
+
+    const overflowIncomingDetail = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/details/incoming/3000000000',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(overflowIncomingDetail.statusCode).toBe(400);
+
+    // ---- M8: PUT /api/admin/clients/:id/numbers rejects {}, rejects invalid format, normalizes 8XXXXXXXXXX ----
+    const emptyPut = await instance!.app.inject({
+      method: 'PUT',
+      url: `/api/admin/clients/${client.id}/numbers`,
+      headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+      payload: {},
+    });
+    expect(emptyPut.statusCode).toBe(400);
+
+    const badFormatPut = await instance!.app.inject({
+      method: 'PUT',
+      url: `/api/admin/clients/${client.id}/numbers`,
+      headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+      payload: { numbers: ['not-a-phone'] },
+    });
+    expect(badFormatPut.statusCode).toBe(400);
+
+    const normPut = await instance!.app.inject({
+      method: 'PUT',
+      url: `/api/admin/clients/${client.id}/numbers`,
+      headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+      payload: { numbers: ['89391125968'] },
+    });
+    expect(normPut.statusCode).toBe(200);
+    expect(normPut.json().numbers).toEqual(['79391125968']);
+
+    // ---- M9: form-encoded DLR webhook works (200) and batch webhook isolates per-event rawPayload ----
+    const [settingsRow] = await db.select().from(systemSettings).where(eq(systemSettings.id, 1));
+    const s1 = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79991110001',
+      text: 'Form webhook test',
+      enqueueSend: async (id) => {
+        await dispatchOutgoingMessage(db, id, instance!.registry, { pstnProvider: fakePstn });
+      },
+      pstnProvider: fakePstn,
+    });
+    const [s1Row] = await db.select().from(outgoingMessages).where(eq(outgoingMessages.id, s1.message.id));
+    expect(s1Row?.providerMessageId).toBeTruthy();
+
+    const formDlrRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: `id=${encodeURIComponent(s1Row!.providerMessageId!)}&message_status=2&err=000`,
+    });
+    expect(formDlrRes.statusCode).toBe(200);
+    expect(formDlrRes.json().processed).toBe(1);
+
+    const [s1After] = await db.select().from(outgoingMessages).where(eq(outgoingMessages.id, s1.message.id));
+    expect(s1After?.status).toBe('delivered');
+    expect(s1After?.providerErrorRaw).toBeNull();
+
+    // Batch webhook: procedure event rawPayload must store ONLY item, not the whole batch body
+    const s2 = await sendSingleSms(db, {
+      clientId: client.id,
+      senderNumber: '79391125968',
+      recipientNumber: '79991110002',
+      text: 'Batch isolation test',
+      enqueueSend: async (id) => {
+        await dispatchOutgoingMessage(db, id, instance!.registry, { pstnProvider: fakePstn });
+      },
+      pstnProvider: fakePstn,
+    });
+    const [s2Row] = await db.select().from(outgoingMessages).where(eq(outgoingMessages.id, s2.message.id));
+    const batchHookRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      payload: {
+        payload: [
+          { id: s2Row!.providerMessageId!, message_status: 2, err: '000' },
+          { id: 'other-client-secret-msg-id', message_status: 2, secret_note: 'DO_NOT_LEAK' },
+        ],
+      },
+    });
+    expect(batchHookRes.statusCode).toBe(200);
+    const s2Events = await db
+      .select()
+      .from(smsProcedureEvents)
+      .where(eq(smsProcedureEvents.outgoingMessageId, s2.message.id));
+    const dlrEvt = s2Events.find((e) => e.source === 'webhook');
+    expect(dlrEvt).toBeDefined();
+    expect(JSON.stringify(dlrEvt?.rawPayload)).not.toContain('DO_NOT_LEAK');
+    expect(dlrEvt?.rawText ?? '').not.toContain('DO_NOT_LEAK');
+
+    // ---- M2: cursor pages return total: null & numeric incoming IDs sort 10 > 9 ----
+    const sameTs = new Date('2026-12-13T10:00:00.000Z');
+    for (let i = 1; i <= 11; i += 1) {
+      await db.insert(incomingMessages).values({
+        clientId: client.id,
+        providerMessageId: `m2-num-sort-${i}`,
+        senderNumber: `799955500${String(i).padStart(2, '0')}`,
+        receiverNumber: '79391125968',
+        text: `Incoming #${i}`,
+        pdu: 1,
+        receivedAt: sameTs,
+      });
+    }
+
+    // Verify incoming-only admin details sorts numeric IDs strictly descending (not '9' > '10') and returns total: null on cursor page
+    const inPage1 = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/details?direction=incoming&limit=5',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(inPage1.statusCode).toBe(200);
+    const inP1Body = inPage1.json();
+    expect(typeof inP1Body.total).toBe('number');
+    expect(inP1Body.nextCursor).toBeTruthy();
+
+    const inPage2 = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details?direction=incoming&limit=5&cursor=${encodeURIComponent(inP1Body.nextCursor)}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(inPage2.statusCode).toBe(200);
+    const inP2Body = inPage2.json();
+    expect(inP2Body.total).toBeNull();
+
+    const allPageIds = [...inP1Body.items, ...inP2Body.items].map((it: { id: string }) => Number(it.id));
+    for (let i = 1; i < allPageIds.length; i += 1) {
+      expect(allPageIds[i - 1]).toBeGreaterThan(allPageIds[i]);
+    }
+
+    // Also verify direction=all (UNION ALL) cursor page returns total: null and preserves numeric incoming order
+    const allP1 = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/admin/details?direction=all&limit=4',
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(allP1.statusCode).toBe(200);
+    const allP1Body = allP1.json();
+    expect(typeof allP1Body.total).toBe('number');
+    const allP2 = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/admin/details?direction=all&limit=4&cursor=${encodeURIComponent(allP1Body.nextCursor)}`,
+      headers: { cookie: adminAuth.cookie },
+    });
+    expect(allP2.statusCode).toBe(200);
+    expect(allP2.json().total).toBeNull();
+
+    // Verify client outgoing cursor page returns total: null
+    const cOutP1 = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/client/outgoing?limit=1',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(typeof cOutP1.json().total).toBe('number');
+    const cOutP2 = await instance!.app.inject({
+      method: 'GET',
+      url: `/api/client/outgoing?limit=1&cursor=${encodeURIComponent(cOutP1.json().nextCursor)}`,
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(cOutP2.json().total).toBeNull();
+
+    // ---- M6: PSTN batch endpoint enforces per-client rate limit ----
+    resetAllLoginRateLimits();
+    for (let i = 0; i < 60; i += 1) {
+      const r = await instance!.app.inject({
+        method: 'POST',
+        url: '/api/client/phone-info/batch',
+        headers: { cookie: clientAuth.cookie, 'x-csrf-token': clientAuth.csrfToken },
+        payload: { phones: ['79991112233'] },
+      });
+      expect(r.statusCode).toBe(200);
+    }
+    const throttledPstn = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/client/phone-info/batch',
+      headers: { cookie: clientAuth.cookie, 'x-csrf-token': clientAuth.csrfToken },
+      payload: { phones: ['79991112233'] },
+    });
+    expect(throttledPstn.statusCode).toBe(429);
+  });
 });

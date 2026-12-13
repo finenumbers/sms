@@ -112,6 +112,10 @@ export class SlidingWindowRateLimiter {
 }
 
 const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const KNOWN_LOGIN_IP_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const MAX_KNOWN_LOGIN_ACCOUNTS = 10_000;
+const MAX_KNOWN_IPS_PER_ACCOUNT = 16;
+
 const loginIpEmailLimiter = new SlidingWindowRateLimiter({
   windowMs: LOGIN_WINDOW_MS,
   maxAttempts: 10,
@@ -124,6 +128,63 @@ const loginIpLimiter = new SlidingWindowRateLimiter({
   windowMs: LOGIN_WINDOW_MS,
   maxAttempts: 30,
 });
+
+const pstnClientLookupLimiter = new SlidingWindowRateLimiter({
+  windowMs: 60 * 1000, // 1 minute
+  maxAttempts: 60,
+});
+
+// Tracks IPs that have successfully authenticated for (scope, email) so external
+// brute-force floods from other IPs cannot DoS-lock a legitimate user on their known IP.
+const knownLoginIps = new Map<string, Map<string, number>>();
+
+function isKnownLoginIp(
+  scope: 'client' | 'admin',
+  normIp: string,
+  normEmail: string,
+  now: number,
+): boolean {
+  if (!normEmail || !normIp || normIp === 'unknown') return false;
+  const key = `${scope}:email:${normEmail}`;
+  const ipMap = knownLoginIps.get(key);
+  if (!ipMap) return false;
+  const expiresAt = ipMap.get(normIp);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= now) {
+    ipMap.delete(normIp);
+    if (ipMap.size === 0) knownLoginIps.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function recordKnownLoginIp(
+  scope: 'client' | 'admin',
+  normIp: string,
+  normEmail: string,
+  now: number,
+): void {
+  if (!normEmail || !normIp || normIp === 'unknown') return;
+  const key = `${scope}:email:${normEmail}`;
+  let ipMap = knownLoginIps.get(key);
+  if (!ipMap) {
+    if (knownLoginIps.size >= MAX_KNOWN_LOGIN_ACCOUNTS) {
+      const oldestKey = knownLoginIps.keys().next().value;
+      if (oldestKey !== undefined) knownLoginIps.delete(oldestKey);
+    }
+    ipMap = new Map<string, number>();
+  } else {
+    // Refresh LRU position
+    knownLoginIps.delete(key);
+  }
+  if (ipMap.size >= MAX_KNOWN_IPS_PER_ACCOUNT && !ipMap.has(normIp)) {
+    const oldestIp = ipMap.keys().next().value;
+    if (oldestIp !== undefined) ipMap.delete(oldestIp);
+  }
+  ipMap.delete(normIp);
+  ipMap.set(normIp, now + KNOWN_LOGIN_IP_TTL_MS);
+  knownLoginIps.set(key, ipMap);
+}
 
 export function consumeLoginAttempt(
   scope: 'client' | 'admin',
@@ -144,9 +205,13 @@ export function consumeLoginAttempt(
     return pairRes;
   }
 
-  const emailRes = normEmail
-    ? loginEmailLimiter.consume(`${scope}:email:${normEmail}`, now)
-    : { allowed: true, retryAfterSec: 0, remaining: 20 };
+  // Known/trusted IPs for this account remain protected by per-IP and per-(IP, email)
+  // limits, without being locked out by third-party attackers flooding from other IPs.
+  const bypassGlobalEmail = isKnownLoginIp(scope, normIp, normEmail, now);
+  const emailRes =
+    normEmail && !bypassGlobalEmail
+      ? loginEmailLimiter.consume(`${scope}:email:${normEmail}`, now)
+      : { allowed: true, retryAfterSec: 0, remaining: 20 };
   if (!emailRes.allowed) {
     return emailRes;
   }
@@ -158,14 +223,32 @@ export function consumeLoginAttempt(
   };
 }
 
-export function clearLoginPairLimit(scope: 'client' | 'admin', ip: string, email: string): void {
+export function clearLoginPairLimit(
+  scope: 'client' | 'admin',
+  ip: string,
+  email: string,
+  now: number = Date.now(),
+): void {
   const normIp = (ip || 'unknown').trim().toLowerCase();
   const normEmail = (email || '').trim().toLowerCase();
   loginIpEmailLimiter.resetKey(`${scope}:pair:${normIp}:${normEmail}`);
+  if (normEmail) {
+    loginEmailLimiter.resetKey(`${scope}:email:${normEmail}`);
+    recordKnownLoginIp(scope, normIp, normEmail, now);
+  }
+}
+
+export function consumePstnLookupAttempt(
+  clientId: number,
+  now: number = Date.now(),
+): RateLimitCheckResult {
+  return pstnClientLookupLimiter.consume(`client:${clientId}`, now);
 }
 
 export function resetAllLoginRateLimits(): void {
   loginIpLimiter.clear();
   loginIpEmailLimiter.clear();
   loginEmailLimiter.clear();
+  knownLoginIps.clear();
+  pstnClientLookupLimiter.clear();
 }

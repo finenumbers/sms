@@ -1,3 +1,6 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import { isPrivateOrReservedIp } from '../../lib/ip.js';
 import type {
   ProviderAccountInfo,
   ProviderNumberRecord,
@@ -10,12 +13,15 @@ import type {
   ProviderSmsStatResponse,
   SmsProviderClient,
 } from './types.js';
+import { parseProviderDate } from './webhook-parser.js';
 
 export interface LiveRunexisOptions {
   baseUrl: string;
   email: string;
   password: string;
   timeoutMs?: number;
+  enforcePublicHost?: boolean;
+  lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>;
 }
 
 interface TokenState {
@@ -62,6 +68,8 @@ export class LiveRunexisClient implements SmsProviderClient {
   private readonly email: string;
   private readonly password: string;
   private readonly timeoutMs: number;
+  private readonly enforcePublicHost: boolean;
+  private readonly lookupFn: (hostname: string) => Promise<Array<{ address: string }>>;
 
   private tokenState: TokenState | null = null;
   private refreshInFlight: Promise<string> | null = null;
@@ -72,6 +80,45 @@ export class LiveRunexisClient implements SmsProviderClient {
     this.email = options.email;
     this.password = options.password;
     this.timeoutMs = options.timeoutMs ?? 20000;
+    this.enforcePublicHost = options.enforcePublicHost ?? false;
+    this.lookupFn =
+      options.lookupFn ?? ((hostname: string) => dns.lookup(hostname, { all: true }));
+  }
+
+  private parseExpireMs(raw: string | undefined, fallbackOffsetMs: number): number {
+    const parsed = parseProviderDate(raw ?? null);
+    if (parsed && Number.isFinite(parsed.getTime())) {
+      return parsed.getTime();
+    }
+    return Date.now() + fallbackOffsetMs;
+  }
+
+  private async assertPublicTargetHost(url: URL): Promise<void> {
+    if (!this.enforcePublicHost) return;
+    const host = url.hostname.trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+    if (!host) {
+      throw new RunexisApiError(502, 'Некорректный хост Runexis API');
+    }
+    if (net.isIP(host)) {
+      if (isPrivateOrReservedIp(host)) {
+        throw new RunexisApiError(502, 'Домен Runexis указывает на запрещённый IP-адрес');
+      }
+      return;
+    }
+    let resolved: Array<{ address: string }>;
+    try {
+      resolved = await this.lookupFn(host);
+    } catch {
+      throw new RunexisApiError(502, 'Не удалось разрешить DNS для хоста Runexis API');
+    }
+    if (!Array.isArray(resolved) || resolved.length === 0) {
+      throw new RunexisApiError(502, 'Не удалось разрешить DNS для хоста Runexis API');
+    }
+    for (const entry of resolved) {
+      if (isPrivateOrReservedIp(entry.address)) {
+        throw new RunexisApiError(502, 'Домен Runexis указывает на запрещённый IP-адрес');
+      }
+    }
   }
 
   public clearAuthCache(): void {
@@ -103,9 +150,8 @@ export class LiveRunexisClient implements SmsProviderClient {
     const state: TokenState = {
       token: data.token,
       refreshToken: data.refresh_token,
-      tokenExpireMs: Date.parse(data.token_expire) || Date.now() + 50 * 60 * 1000,
-      refreshTokenExpireMs:
-        Date.parse(data.refresh_token_expire) || Date.now() + 24 * 60 * 60 * 1000,
+      tokenExpireMs: this.parseExpireMs(data.token_expire, 50 * 60 * 1000),
+      refreshTokenExpireMs: this.parseExpireMs(data.refresh_token_expire, 24 * 60 * 60 * 1000),
       tokenExpireIso: data.token_expire,
     };
     if (this.authGeneration === expectedGeneration) {
@@ -136,9 +182,8 @@ export class LiveRunexisClient implements SmsProviderClient {
     const state: TokenState = {
       token: data.token,
       refreshToken: data.refresh_token,
-      tokenExpireMs: Date.parse(data.token_expire) || Date.now() + 50 * 60 * 1000,
-      refreshTokenExpireMs:
-        Date.parse(data.refresh_token_expire) || Date.now() + 24 * 60 * 60 * 1000,
+      tokenExpireMs: this.parseExpireMs(data.token_expire, 50 * 60 * 1000),
+      refreshTokenExpireMs: this.parseExpireMs(data.refresh_token_expire, 24 * 60 * 60 * 1000),
       tokenExpireIso: data.token_expire,
     };
     if (this.authGeneration === expectedGeneration) {
@@ -225,6 +270,7 @@ export class LiveRunexisClient implements SmsProviderClient {
       body?: unknown;
       auth?: boolean;
       retried?: boolean;
+      overrideToken?: string;
     } = {},
   ): Promise<RunexisApiEnvelope<T>> {
     const useAuth = opts.auth ?? true;
@@ -233,6 +279,8 @@ export class LiveRunexisClient implements SmsProviderClient {
       url.search = opts.query.toString();
     }
 
+    await this.assertPublicTargetHost(url);
+
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -240,7 +288,7 @@ export class LiveRunexisClient implements SmsProviderClient {
 
     let usedToken: string | undefined;
     if (useAuth) {
-      usedToken = await this.getValidToken(false);
+      usedToken = opts.overrideToken ?? (await this.getValidToken(false));
       headers.Authorization = `Bearer ${usedToken}`;
     }
 
@@ -253,6 +301,7 @@ export class LiveRunexisClient implements SmsProviderClient {
         headers,
         body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
         signal: controller.signal,
+        redirect: 'error',
       });
 
       const rawText = await response.text();
@@ -265,14 +314,18 @@ export class LiveRunexisClient implements SmsProviderClient {
         }
       }
 
-      if (response.status === 401 && useAuth && !opts.retried) {
-        await this.reloginIfStale(usedToken);
-        return this.rawFetch<T>(method, path, { ...opts, retried: true });
+      if (response.status === 401 && useAuth && !opts.retried && !opts.overrideToken) {
+        const freshToken = await this.reloginIfStale(usedToken);
+        return this.rawFetch<T>(method, path, {
+          ...opts,
+          retried: true,
+          overrideToken: freshToken,
+        });
       }
 
       if (!response.ok || parsed.success === false) {
         throw new RunexisApiError(
-          response.status,
+          response.ok ? 502 : response.status,
           parsed.message ?? `Runexis HTTP ${response.status}`,
           parsed.request_id,
           rawText,
@@ -286,8 +339,24 @@ export class LiveRunexisClient implements SmsProviderClient {
   }
 
   public async testConnection(): Promise<ProviderAccountInfo> {
-    this.clearAuthCache();
-    await this.getValidToken(true);
+    // Perform an isolated login + /me check so active background workers keep their cached token undisturbed
+    if (!this.email || !this.password) {
+      throw new RunexisApiError(400, 'Не заданы email или пароль для Runexis DIDAPI');
+    }
+    const loginRes = await this.rawFetch<{
+      token: string;
+      refresh_token: string;
+      token_expire: string;
+      refresh_token_expire: string;
+    }>('POST', '/api/v1/login', {
+      body: { email: this.email, password: this.password },
+      auth: false,
+    });
+    const loginData = loginRes.data;
+    if (!loginData?.token) {
+      throw new RunexisApiError(502, 'Runexis login did not return a token');
+    }
+
     const res = await this.rawFetch<{
       name: string;
       email: string;
@@ -296,7 +365,9 @@ export class LiveRunexisClient implements SmsProviderClient {
       last_name?: string;
       mid_name?: string;
       created_at?: string;
-    }>('GET', '/api/v1/me');
+    }>('GET', '/api/v1/me', {
+      overrideToken: loginData.token,
+    });
 
     const d = res.data;
     return {
@@ -307,7 +378,7 @@ export class LiveRunexisClient implements SmsProviderClient {
       lastName: d?.last_name,
       midName: d?.mid_name,
       createdAt: d?.created_at,
-      tokenExpire: this.tokenState?.tokenExpireIso ?? null,
+      tokenExpire: loginData.token_expire ?? null,
     };
   }
 
@@ -357,8 +428,10 @@ export class LiveRunexisClient implements SmsProviderClient {
         }
       }
 
-      total = res.meta?.total ?? all.length;
-      if (items.length < limit) break;
+      if (typeof res.meta?.total === 'number' && Number.isFinite(res.meta.total)) {
+        total = res.meta.total;
+      }
+      if (items.length === 0 || items.length < limit) break;
       page += 1;
     }
 

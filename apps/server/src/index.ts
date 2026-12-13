@@ -16,6 +16,7 @@ async function main() {
     db,
     pool,
     enableWorkers: cfg.ENABLE_WORKERS,
+    autoStartWorkers: false,
     databaseUrl: cfg.DATABASE_URL,
   });
 
@@ -27,11 +28,20 @@ async function main() {
     }
     shuttingDown = true;
     instance.app.log.info(`Received ${signal}, shutting down gracefully...`);
+
+    const hardExitTimer = setTimeout(() => {
+      instance.app.log.error('Graceful shutdown exceeded 22s hard limit; forcing exit');
+      process.exit(1);
+    }, 22_000);
+    hardExitTimer.unref?.();
+
     try {
       await instance.close();
       await closeDb();
+      clearTimeout(hardExitTimer);
       process.exit(0);
     } catch (err) {
+      clearTimeout(hardExitTimer);
       instance.app.log.error(err, 'Error during shutdown');
       process.exit(1);
     }
@@ -42,6 +52,15 @@ async function main() {
 
   await instance.app.listen({ port: cfg.PORT, host: cfg.HOST });
   instance.app.log.info(`Finenumbers SMS Server listening on http://${cfg.HOST}:${cfg.PORT}`);
+
+  try {
+    await instance.startWorkers();
+  } catch (err) {
+    instance.app.log.error(err, 'Failed to start worker runtime after HTTP listen; shutting down');
+    await instance.close().catch(() => {});
+    await closeDb().catch(() => {});
+    throw err;
+  }
 }
 
 main().catch((err) => {

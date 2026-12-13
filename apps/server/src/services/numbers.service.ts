@@ -21,6 +21,7 @@ export function canSendSms(flags: { smsDomOut: boolean; smsIntOut: boolean }): b
 export async function syncNumbersFromProvider(
   db: Database,
   registry: ProviderRegistry = getProviderRegistry(),
+  options: { pstnProvider?: PstnLookupProvider } = {},
 ): Promise<{ syncedCount: number; totalScanned: number; smsEnabledCount: number }> {
   const settings = await getRawSettings(db);
   const provider = registry.getClient(settings);
@@ -28,6 +29,7 @@ export async function syncNumbersFromProvider(
   const remoteNumbers = await provider.listActiveNumbers();
   const now = new Date();
   let smsEnabledCount = 0;
+  const sendablePhones: string[] = [];
 
   const referencedRows = await db
     .select({ phoneNumber: clientNumbers.phoneNumber })
@@ -37,8 +39,11 @@ export async function syncNumbersFromProvider(
   const existingRows = await db
     .select({
       phoneNumber: runexisNumbers.phoneNumber,
+      smsIn: runexisNumbers.smsIn,
       smsDomOut: runexisNumbers.smsDomOut,
       smsIntOut: runexisNumbers.smsIntOut,
+      smsInMass: runexisNumbers.smsInMass,
+      blockStatus: runexisNumbers.blockStatus,
     })
     .from(runexisNumbers);
   const existingMap = new Map(existingRows.map((r) => [r.phoneNumber, r]));
@@ -49,10 +54,35 @@ export async function syncNumbersFromProvider(
     await Promise.all(
       chunk.map(async (item) => {
         let smsAccount = null;
+        let accountFetchFailed = false;
         try {
           smsAccount = await provider.getNumberSmsAccount(item.phoneNumber);
         } catch {
-          smsAccount = null;
+          accountFetchFailed = true;
+        }
+
+        const existing = existingMap.get(item.phoneNumber);
+
+        // Preserve existing SMS flags on transient 5xx/network errors instead of disabling working numbers
+        if (accountFetchFailed) {
+          if (existing) {
+            if (canSendSms(existing)) {
+              smsEnabledCount += 1;
+              sendablePhones.push(item.phoneNumber);
+            }
+            await db
+              .update(runexisNumbers)
+              .set({
+                regionCode: item.regionCode,
+                regionName: item.regionName,
+                cityName: item.cityName,
+                blockStatus: item.blockStatus,
+                dataStatus: item.dataStatus,
+                lastSyncedAt: now,
+              })
+              .where(eq(runexisNumbers.phoneNumber, item.phoneNumber));
+          }
+          return;
         }
 
         const smsIn = smsAccount?.in ?? false;
@@ -63,6 +93,7 @@ export async function syncNumbersFromProvider(
 
         if (sendable) {
           smsEnabledCount += 1;
+          sendablePhones.push(item.phoneNumber);
           await db
             .insert(runexisNumbers)
             .values({
@@ -104,7 +135,6 @@ export async function syncNumbersFromProvider(
           return;
         }
 
-        const existing = existingMap.get(item.phoneNumber);
         if (existing && (referencedPhones.has(item.phoneNumber) || canSendSms(existing))) {
           await db
             .update(runexisNumbers)
@@ -130,6 +160,32 @@ export async function syncNumbersFromProvider(
     );
   }
 
+  // After a full sync (below pagination cap of 200*50=10000), disable numbers that vanished from Runexis
+  if (remoteNumbers.length < 10_000) {
+    const remotePhoneSet = new Set(remoteNumbers.map((r) => r.phoneNumber));
+    const missingPhones = existingRows
+      .filter(
+        (r) =>
+          !remotePhoneSet.has(r.phoneNumber) &&
+          (r.smsIn || r.smsDomOut || r.smsIntOut || r.smsInMass || r.blockStatus === 'active'),
+      )
+      .map((r) => r.phoneNumber);
+
+    if (missingPhones.length > 0) {
+      await db
+        .update(runexisNumbers)
+        .set({
+          blockStatus: 'inactive',
+          smsIn: false,
+          smsDomOut: false,
+          smsIntOut: false,
+          smsInMass: false,
+          lastSyncedAt: now,
+        })
+        .where(inArray(runexisNumbers.phoneNumber, missingPhones));
+    }
+  }
+
   await db
     .delete(runexisNumbers)
     .where(
@@ -139,6 +195,19 @@ export async function syncNumbersFromProvider(
         sql`NOT EXISTS (SELECT 1 FROM ${clientNumbers} WHERE ${clientNumbers.phoneNumber} = ${runexisNumbers.phoneNumber})`,
       ),
     );
+
+  // Best-effort warm PSTN cache for sendable numbers during background/manual sync so list endpoints stay cacheOnly
+  if (sendablePhones.length > 0) {
+    try {
+      await lookupPhoneCarriersBatch(db, sendablePhones, {
+        provider: options.pstnProvider,
+        maxLiveLookups: 50,
+        timeBudgetMs: 10_000,
+      });
+    } catch {
+      // Non-fatal cache warm-up
+    }
+  }
 
   await touchSyncTimestamp(db, 'lastNumbersSyncAt');
 
@@ -177,7 +246,7 @@ export async function listAdminNumbers(
   const carrierMap = await lookupPhoneCarriersBatch(
     db,
     sendableNums.map((n) => n.phoneNumber),
-    { provider: filters.pstnProvider },
+    { provider: filters.pstnProvider, maxLiveLookups: 20, timeBudgetMs: 3_000 },
   );
 
   let result: AdminNumberDto[] = sendableNums.map((n) => {
@@ -328,7 +397,7 @@ export async function setClientNumbers(
 }
 
 export async function getClientActiveNumber(
-  db: Database,
+  db: Pick<Database, 'select'>,
   clientId: number,
   phoneNumber: string,
 ) {

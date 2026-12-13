@@ -340,7 +340,7 @@ export function createCursorInfiniteTable<T>(
         tbody.insertAdjacentHTML('beforeend', rowsHtml);
       }
 
-      total = Math.max(res.total, items.length);
+      total = Math.max(total, res.total, items.length);
       const serverHasMore = Boolean(res.hasMore && res.nextCursor);
       // Guard against infinite loop if server returned a cursor with 0 new unique rows
       nextCursor = serverHasMore && res.items.length > 0 ? (res.nextCursor ?? null) : null;

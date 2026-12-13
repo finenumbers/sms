@@ -50,12 +50,15 @@ export function analyzeSmsText(text: string): SmsAnalysis {
 
   let isGsm7 = true;
   let septets = 0;
+  const gsmWidths: number[] = [];
 
   for (const ch of text) {
     if (GSM7_BASIC_CHARS.has(ch)) {
       septets += 1;
+      gsmWidths.push(1);
     } else if (GSM7_EXTENDED_CHARS.has(ch)) {
       septets += 2;
+      gsmWidths.push(2);
     } else {
       isGsm7 = false;
       break;
@@ -73,17 +76,30 @@ export function analyzeSmsText(text: string): SmsAnalysis {
       };
     }
 
-    const pduCount = Math.ceil(septets / GSM7_MULTI_LIMIT);
+    // Per GSM 03.38 / 3GPP TS 23.040, an extended 2-septet character (ESC + char)
+    // cannot be split across segment boundaries; if only 1 septet remains, it moves to the next segment.
+    let pduCount = 1;
+    let usedInCurrent = 0;
+    for (const width of gsmWidths) {
+      if (usedInCurrent + width > GSM7_MULTI_LIMIT) {
+        pduCount += 1;
+        usedInCurrent = width;
+      } else {
+        usedInCurrent += width;
+      }
+    }
+
     return {
       encoding: 'GSM-7',
       charCount: septets,
       pduCount,
       maxPerSegment: GSM7_MULTI_LIMIT,
-      remainingInSegment: pduCount * GSM7_MULTI_LIMIT - septets,
+      remainingInSegment: GSM7_MULTI_LIMIT - usedInCurrent,
     };
   }
 
-  // UCS-2 uses UTF-16 code units; JS string.length accurately accounts for surrogate pairs (e.g. emojis = 2).
+  // UCS-2 uses UTF-16 code units; surrogate pairs (e.g. emojis = 2 code units) cannot be split
+  // across multipart SMS segment boundaries.
   const codeUnits = text.length;
   if (codeUnits <= UCS2_SINGLE_LIMIT) {
     return {
@@ -95,12 +111,23 @@ export function analyzeSmsText(text: string): SmsAnalysis {
     };
   }
 
-  const pduCount = Math.ceil(codeUnits / UCS2_MULTI_LIMIT);
+  let pduCount = 1;
+  let usedInCurrent = 0;
+  for (const ch of text) {
+    const width = ch.length; // 1 for BMP code point, 2 for UTF-16 surrogate pair
+    if (usedInCurrent + width > UCS2_MULTI_LIMIT) {
+      pduCount += 1;
+      usedInCurrent = width;
+    } else {
+      usedInCurrent += width;
+    }
+  }
+
   return {
     encoding: 'UCS-2',
     charCount: codeUnits,
     pduCount,
     maxPerSegment: UCS2_MULTI_LIMIT,
-    remainingInSegment: pduCount * UCS2_MULTI_LIMIT - codeUnits,
+    remainingInSegment: UCS2_MULTI_LIMIT - usedInCurrent,
   };
 }

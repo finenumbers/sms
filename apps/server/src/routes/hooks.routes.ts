@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Database } from '../db/client.js';
+import { redactWebhookPath } from '../lib/redact.js';
 import { providerWebhookLogs } from '../db/schema.js';
 import {
   DOCUMENTED_DLR_KEYS,
@@ -9,15 +10,22 @@ import {
   parseInboundWebhook,
 } from '../integrations/runexis/webhook-parser.js';
 import { timingSafeStringEqual } from '../lib/crypto.js';
-import { forbidden } from '../lib/errors.js';
+import { AppError, forbidden } from '../lib/errors.js';
 import { getRawSettings } from '../services/settings.service.js';
 import { processDlrEvent, recordIncomingSms } from '../services/sms.service.js';
 
 function sanitizeHeaders(headers: FastifyRequest['headers']): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === 'cookie' || k.toLowerCase() === 'authorization') continue;
-    out[k] = v;
+    const lower = k.toLowerCase();
+    if (lower === 'cookie' || lower === 'authorization' || lower === 'x-api-key') continue;
+    if (typeof v === 'string') {
+      out[k] = redactWebhookPath(v);
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) => (typeof item === 'string' ? redactWebhookPath(item) : item));
+    } else {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -81,19 +89,21 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       }
     }
 
+    const redactedPath = redactWebhookPath(request.url);
     const headers = sanitizeHeaders(request.headers);
     const events = parseDlrWebhook(parsedPayload);
     let processedCount = 0;
-    let processNote: string | null = null;
+    const eventErrors: string[] = [];
 
-    try {
-      for (const evt of events) {
+    for (let idx = 0; idx < events.length; idx += 1) {
+      const evt = events[idx];
+      try {
         const res = await processDlrEvent(db, {
           ...evt,
           source: 'webhook',
           rawPayload: {
             method: request.method.toUpperCase(),
-            path: request.url,
+            path: redactedPath,
             headers,
             body: parsedPayload,
             item: evt.rawItem ?? null,
@@ -102,13 +112,19 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
           extraFields: extractUndocumentedFields(evt.rawItem, DOCUMENTED_DLR_KEYS),
         });
         if (res.matched) processedCount += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'DLR processing error';
+        eventErrors.push(`event[${idx}]: ${msg}`);
+        request.log.error(err, 'Failed to process DLR webhook event');
       }
-      if (events.length === 0) {
-        processNote = 'No DLR events extracted from payload';
-      }
-    } catch (err) {
-      processNote = err instanceof Error ? err.message : 'DLR processing error';
     }
+
+    const processNote =
+      eventErrors.length > 0
+        ? eventErrors.join('; ').slice(0, 1000)
+        : events.length === 0
+          ? 'No DLR events extracted from payload'
+          : null;
 
     const providerMsgIds = new Set<string>();
     for (const evt of events) {
@@ -121,17 +137,28 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       }
     }
 
-    await db.insert(providerWebhookLogs).values({
-      hookType: 'delivery',
-      method: request.method.toUpperCase(),
-      path: request.url,
-      headers,
-      rawBody,
-      parsedPayload,
-      providerMessageIds: Array.from(providerMsgIds),
-      processed: events.length > 0 && processNote === null,
-      processNote,
-    });
+    try {
+      await db.insert(providerWebhookLogs).values({
+        hookType: 'delivery',
+        method: request.method.toUpperCase(),
+        path: redactedPath,
+        headers,
+        rawBody,
+        parsedPayload,
+        providerMessageIds: Array.from(providerMsgIds),
+        processed: events.length > 0 && eventErrors.length === 0,
+        processNote,
+      });
+    } catch (logErr) {
+      request.log.error(logErr, 'Failed to persist delivery webhook log');
+      if (eventErrors.length === 0) {
+        throw new AppError(500, 'WEBHOOK_DB_ERROR', 'Failed to persist webhook log');
+      }
+    }
+
+    if (eventErrors.length > 0) {
+      throw new AppError(500, 'WEBHOOK_PROCESSING_ERROR', 'Failed to process one or more DLR events');
+    }
 
     return { ok: true, received: events.length, processed: processedCount };
   };
@@ -156,19 +183,21 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       }
     }
 
+    const redactedPath = redactWebhookPath(request.url);
     const headers = sanitizeHeaders(request.headers);
     const events = parseInboundWebhook(parsedPayload);
     let storedCount = 0;
-    let processNote: string | null = null;
+    const eventErrors: string[] = [];
 
-    try {
-      for (const evt of events) {
+    for (let idx = 0; idx < events.length; idx += 1) {
+      const evt = events[idx];
+      try {
         const res = await recordIncomingSms(db, {
           ...evt,
           source: 'webhook',
           rawPayload: {
             method: request.method.toUpperCase(),
-            path: request.url,
+            path: redactedPath,
             headers,
             body: parsedPayload,
             item: evt.rawItem ?? null,
@@ -177,13 +206,19 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
           extraFields: extractUndocumentedFields(evt.rawItem, DOCUMENTED_INBOUND_KEYS),
         });
         if (res.stored) storedCount += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Inbound processing error';
+        eventErrors.push(`event[${idx}]: ${msg}`);
+        request.log.error(err, 'Failed to process inbound webhook event');
       }
-      if (events.length === 0) {
-        processNote = 'No inbound SMS events extracted from payload';
-      }
-    } catch (err) {
-      processNote = err instanceof Error ? err.message : 'Inbound processing error';
     }
+
+    const processNote =
+      eventErrors.length > 0
+        ? eventErrors.join('; ').slice(0, 1000)
+        : events.length === 0
+          ? 'No inbound SMS events extracted from payload'
+          : null;
 
     const providerMsgIds = new Set<string>();
     for (const evt of events) {
@@ -195,17 +230,32 @@ export function registerHookRoutes(app: FastifyInstance, db: Database): void {
       }
     }
 
-    await db.insert(providerWebhookLogs).values({
-      hookType: 'inbound',
-      method: request.method.toUpperCase(),
-      path: request.url,
-      headers,
-      rawBody,
-      parsedPayload,
-      providerMessageIds: Array.from(providerMsgIds),
-      processed: events.length > 0 && processNote === null,
-      processNote,
-    });
+    try {
+      await db.insert(providerWebhookLogs).values({
+        hookType: 'inbound',
+        method: request.method.toUpperCase(),
+        path: redactedPath,
+        headers,
+        rawBody,
+        parsedPayload,
+        providerMessageIds: Array.from(providerMsgIds),
+        processed: events.length > 0 && eventErrors.length === 0,
+        processNote,
+      });
+    } catch (logErr) {
+      request.log.error(logErr, 'Failed to persist inbound webhook log');
+      if (eventErrors.length === 0) {
+        throw new AppError(500, 'WEBHOOK_DB_ERROR', 'Failed to persist webhook log');
+      }
+    }
+
+    if (eventErrors.length > 0) {
+      throw new AppError(
+        500,
+        'WEBHOOK_PROCESSING_ERROR',
+        'Failed to process one or more inbound SMS events',
+      );
+    }
 
     return { ok: true, received: events.length, stored: storedCount };
   };

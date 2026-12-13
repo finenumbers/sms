@@ -1,3 +1,4 @@
+import { PassThrough } from 'node:stream';
 import { formatPhoneDisplay } from '@finenumbers/shared';
 import ExcelJS from 'exceljs';
 
@@ -79,156 +80,201 @@ export function formatDateRu(iso: string): string {
   return `${get('day')}.${get('month')}.${get('year')} ${get('hour')}:${get('minute')}:${get('second')}`;
 }
 
-export async function generateCampaignTemplateXlsx(): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook();
+const FORMULA_INJECTION_REGEX = /^(?:[\t\r]|[ \t\r\n]*[=+\-@])/;
+
+/**
+ * Neutralizes spreadsheet formula injection (Excel / Calc / Sheets) for both CSV and XLSX text cells.
+ */
+export function sanitizeSpreadsheetCell(value: string): string {
+  if (!value) return value;
+  return FORMULA_INJECTION_REGEX.test(value) ? `'${value}` : value;
+}
+
+async function writeStreamingWorkbook(
+  build: (wb: ExcelJS.stream.xlsx.WorkbookWriter) => void | Promise<void>,
+): Promise<Buffer> {
+  const stream = new PassThrough();
+  const chunks: Buffer[] = [];
+  const done = new Promise<Buffer>((resolve, reject) => {
+    stream.on('data', (chunk: Buffer | Uint8Array) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+  });
+
+  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({
+    stream,
+    useStyles: true,
+    useSharedStrings: false,
+  });
   wb.creator = 'Finenumbers SMS';
-  const ws = wb.addWorksheet('Рассылка');
 
-  ws.columns = [
-    { header: 'phone', key: 'phone', width: 18 },
-    { header: 'name', key: 'name', width: 22 },
-    { header: 'order_id', key: 'order_id', width: 16 },
-    { header: 'code', key: 'code', width: 12 },
-  ];
+  try {
+    await build(wb);
+    await wb.commit();
+  } catch (err) {
+    stream.destroy(err instanceof Error ? err : new Error(String(err)));
+    throw err;
+  }
 
-  ws.getRow(1).font = { bold: true };
-  ws.addRows([
-    { phone: '79991112233', name: 'Алексей', order_id: 'FN-1042', code: '4821' },
-    { phone: '+7 (999) 222-33-44', name: 'Мария', order_id: 'FN-1043', code: '7390' },
-    { phone: '89993334455', name: 'Дмитрий', order_id: 'FN-1044', code: '1594' },
-  ]);
+  return done;
+}
 
-  const raw = await wb.xlsx.writeBuffer();
-  return Buffer.from(raw);
+export async function generateCampaignTemplateXlsx(): Promise<Buffer> {
+  return writeStreamingWorkbook((wb) => {
+    const ws = wb.addWorksheet('Рассылка');
+    ws.columns = [
+      { header: 'phone', key: 'phone', width: 18 },
+      { header: 'name', key: 'name', width: 22 },
+      { header: 'order_id', key: 'order_id', width: 16 },
+      { header: 'code', key: 'code', width: 12 },
+    ];
+    ws.getRow(1).font = { bold: true };
+    ws.getRow(1).commit();
+
+    const sampleRows = [
+      { phone: '79991112233', name: 'Алексей', order_id: 'FN-1042', code: '4821' },
+      { phone: '+7 (999) 222-33-44', name: 'Мария', order_id: 'FN-1043', code: '7390' },
+      { phone: '89993334455', name: 'Дмитрий', order_id: 'FN-1044', code: '1594' },
+    ];
+    for (const r of sampleRows) {
+      ws.addRow(r).commit();
+    }
+    ws.commit();
+  });
 }
 
 export async function exportOutgoingDetailsXlsx(rows: ExportOutgoingRow[]): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook();
-  wb.creator = 'Finenumbers SMS';
-  const ws = wb.addWorksheet('Детализация SMS');
+  return writeStreamingWorkbook((wb) => {
+    const ws = wb.addWorksheet('Детализация SMS');
+    ws.columns = [
+      { header: 'Дата и время', key: 'createdAt', width: 20 },
+      { header: 'Тип / Рассылка', key: 'campaign', width: 26 },
+      { header: 'Отправитель', key: 'sender', width: 20 },
+      { header: 'Получатель', key: 'recipient', width: 20 },
+      { header: 'Оператор связи', key: 'recipientOperator', width: 28 },
+      { header: 'Территория ГАР', key: 'recipientGar', width: 28 },
+      { header: 'Текст', key: 'text', width: 48 },
+      { header: 'PDU', key: 'pdu', width: 8 },
+      { header: 'Статус доставки', key: 'status', width: 18 },
+      { header: 'Финансовый статус', key: 'billingStatus', width: 18 },
+      { header: 'Сумма (₽)', key: 'amountRub', width: 14 },
+      { header: 'Примечание', key: 'error', width: 32 },
+    ];
 
-  ws.columns = [
-    { header: 'Дата и время', key: 'createdAt', width: 20 },
-    { header: 'Тип / Рассылка', key: 'campaign', width: 26 },
-    { header: 'Отправитель', key: 'sender', width: 20 },
-    { header: 'Получатель', key: 'recipient', width: 20 },
-    { header: 'Оператор связи', key: 'recipientOperator', width: 28 },
-    { header: 'Территория ГАР', key: 'recipientGar', width: 28 },
-    { header: 'Текст', key: 'text', width: 48 },
-    { header: 'PDU', key: 'pdu', width: 8 },
-    { header: 'Статус доставки', key: 'status', width: 18 },
-    { header: 'Финансовый статус', key: 'billingStatus', width: 18 },
-    { header: 'Сумма (₽)', key: 'amountRub', width: 14 },
-    { header: 'Примечание', key: 'error', width: 32 },
-  ];
+    ws.getRow(1).font = { bold: true };
+    ws.getRow(1).commit();
 
-  ws.getRow(1).font = { bold: true };
+    for (const r of rows) {
+      const amountKopeks =
+        r.billingStatus === 'captured'
+          ? r.chargedKopeks
+          : r.billingStatus === 'held'
+            ? r.heldKopeks
+            : 0;
+      ws.addRow({
+        createdAt: formatDateRu(r.createdAt),
+        campaign: sanitizeSpreadsheetCell(r.campaignName ?? 'Одиночное SMS'),
+        sender: sanitizeSpreadsheetCell(formatPhoneDisplay(r.senderNumber)),
+        recipient: sanitizeSpreadsheetCell(formatPhoneDisplay(r.recipientNumber)),
+        recipientOperator: sanitizeSpreadsheetCell(r.recipientOperator ?? ''),
+        recipientGar: sanitizeSpreadsheetCell(r.recipientGar ?? ''),
+        text: sanitizeSpreadsheetCell(r.text),
+        pdu: r.pdu,
+        status: STATUS_LABELS[r.status] ?? r.status,
+        billingStatus: BILLING_LABELS[r.billingStatus] ?? r.billingStatus,
+        amountRub: Number((amountKopeks / 100).toFixed(2)),
+        error: sanitizeSpreadsheetCell(r.errorMessage ?? ''),
+      }).commit();
+    }
 
-  for (const r of rows) {
-    const amountKopeks =
-      r.billingStatus === 'captured'
-        ? r.chargedKopeks
-        : r.billingStatus === 'held'
-          ? r.heldKopeks
-          : 0;
-    ws.addRow({
-      createdAt: formatDateRu(r.createdAt),
-      campaign: r.campaignName ?? 'Одиночное SMS',
-      sender: formatPhoneDisplay(r.senderNumber),
-      recipient: formatPhoneDisplay(r.recipientNumber),
-      recipientOperator: r.recipientOperator ?? '',
-      recipientGar: r.recipientGar ?? '',
-      text: r.text,
-      pdu: r.pdu,
-      status: STATUS_LABELS[r.status] ?? r.status,
-      billingStatus: BILLING_LABELS[r.billingStatus] ?? r.billingStatus,
-      amountRub: Number((amountKopeks / 100).toFixed(2)),
-      error: r.errorMessage ?? '',
-    });
-  }
-
-  const raw = await wb.xlsx.writeBuffer();
-  return Buffer.from(raw);
+    ws.commit();
+  });
 }
 
 export async function exportCampaignReportXlsx(
   summary: ExportCampaignReportSummary,
   rows: ExportOutgoingRow[],
 ): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook();
-  wb.creator = 'Finenumbers SMS';
+  return writeStreamingWorkbook((wb) => {
+    const ws = wb.addWorksheet('Результаты рассылки');
+    ws.columns = [
+      { header: 'Время отправки', key: 'createdAt', width: 20 },
+      { header: 'Отправитель', key: 'sender', width: 20 },
+      { header: 'Получатель', key: 'recipient', width: 20 },
+      { header: 'Оператор связи', key: 'recipientOperator', width: 28 },
+      { header: 'Территория ГАР', key: 'recipientGar', width: 28 },
+      { header: 'Текст', key: 'text', width: 48 },
+      { header: 'PDU', key: 'pdu', width: 8 },
+      { header: 'Статус доставки', key: 'status', width: 18 },
+      { header: 'Финансовый статус', key: 'billingStatus', width: 18 },
+      { header: 'Сумма (₽)', key: 'amountRub', width: 14 },
+      { header: 'Время доставки', key: 'deliveredAt', width: 20 },
+      { header: 'Примечание', key: 'error', width: 32 },
+    ];
 
-  const ws = wb.addWorksheet('Результаты рассылки');
-  ws.columns = [
-    { header: 'Время отправки', key: 'createdAt', width: 20 },
-    { header: 'Отправитель', key: 'sender', width: 20 },
-    { header: 'Получатель', key: 'recipient', width: 20 },
-    { header: 'Оператор связи', key: 'recipientOperator', width: 28 },
-    { header: 'Территория ГАР', key: 'recipientGar', width: 28 },
-    { header: 'Текст', key: 'text', width: 48 },
-    { header: 'PDU', key: 'pdu', width: 8 },
-    { header: 'Статус доставки', key: 'status', width: 18 },
-    { header: 'Финансовый статус', key: 'billingStatus', width: 18 },
-    { header: 'Сумма (₽)', key: 'amountRub', width: 14 },
-    { header: 'Время доставки', key: 'deliveredAt', width: 20 },
-    { header: 'Примечание', key: 'error', width: 32 },
-  ];
+    ws.getRow(1).font = { bold: true };
+    ws.getRow(1).commit();
 
-  ws.getRow(1).font = { bold: true };
+    let totalPdu = 0;
+    let totalChargedKopeks = 0;
 
-  let totalPdu = 0;
-  let totalChargedKopeks = 0;
+    for (const r of rows) {
+      totalPdu += r.pdu;
+      const chargedKopeks = r.billingStatus === 'captured' ? r.chargedKopeks : 0;
+      totalChargedKopeks += chargedKopeks;
+      ws.addRow({
+        createdAt: formatDateRu(r.createdAt),
+        sender: sanitizeSpreadsheetCell(formatPhoneDisplay(r.senderNumber)),
+        recipient: sanitizeSpreadsheetCell(formatPhoneDisplay(r.recipientNumber)),
+        recipientOperator: sanitizeSpreadsheetCell(r.recipientOperator ?? ''),
+        recipientGar: sanitizeSpreadsheetCell(r.recipientGar ?? ''),
+        text: sanitizeSpreadsheetCell(r.text),
+        pdu: r.pdu,
+        status: STATUS_LABELS[r.status] ?? r.status,
+        billingStatus: BILLING_LABELS[r.billingStatus] ?? r.billingStatus,
+        amountRub: Number((chargedKopeks / 100).toFixed(2)),
+        deliveredAt: r.deliveredAt ? formatDateRu(r.deliveredAt) : '',
+        error: sanitizeSpreadsheetCell(r.errorMessage ?? ''),
+      }).commit();
+    }
+    ws.commit();
 
-  for (const r of rows) {
-    totalPdu += r.pdu;
-    const chargedKopeks = r.billingStatus === 'captured' ? r.chargedKopeks : 0;
-    totalChargedKopeks += chargedKopeks;
-    ws.addRow({
-      createdAt: formatDateRu(r.createdAt),
-      sender: formatPhoneDisplay(r.senderNumber),
-      recipient: formatPhoneDisplay(r.recipientNumber),
-      recipientOperator: r.recipientOperator ?? '',
-      recipientGar: r.recipientGar ?? '',
-      text: r.text,
-      pdu: r.pdu,
-      status: STATUS_LABELS[r.status] ?? r.status,
-      billingStatus: BILLING_LABELS[r.billingStatus] ?? r.billingStatus,
-      amountRub: Number((chargedKopeks / 100).toFixed(2)),
-      deliveredAt: r.deliveredAt ? formatDateRu(r.deliveredAt) : '',
-      error: r.errorMessage ?? '',
-    });
-  }
+    const summarySheet = wb.addWorksheet('Сводка');
+    summarySheet.columns = [
+      { header: 'Показатель', key: 'label', width: 26 },
+      { header: 'Значение', key: 'value', width: 40 },
+    ];
+    summarySheet.getRow(1).font = { bold: true };
+    summarySheet.getRow(1).commit();
 
-  const summarySheet = wb.addWorksheet('Сводка');
-  summarySheet.columns = [
-    { header: 'Показатель', key: 'label', width: 26 },
-    { header: 'Значение', key: 'value', width: 40 },
-  ];
-  summarySheet.getRow(1).font = { bold: true };
-  summarySheet.addRows([
-    { label: 'ID рассылки', value: summary.campaignId },
-    { label: 'Название рассылки', value: summary.campaignName },
-    { label: 'Исходный файл', value: summary.sourceFilename },
-    { label: 'Отправитель', value: formatPhoneDisplay(summary.senderNumber) },
-    { label: 'Дата запуска', value: formatDateRu(summary.createdAt) },
-    {
-      label: 'Дата завершения',
-      value: summary.completedAt ? formatDateRu(summary.completedAt) : '',
-    },
-    { label: 'Получатели', value: summary.totalRecipients },
-    { label: 'Доставлено', value: summary.deliveredCount },
-    { label: 'Ошибка', value: summary.failedCount },
-    { label: 'Истёк срок', value: summary.expiredCount },
-    { label: 'Всего PDU', value: totalPdu },
-    { label: 'Списано (₽)', value: Number((totalChargedKopeks / 100).toFixed(2)) },
-  ]);
-
-  const raw = await wb.xlsx.writeBuffer();
-  return Buffer.from(raw);
+    const summaryRows: Array<{ label: string; value: string | number }> = [
+      { label: 'ID рассылки', value: summary.campaignId },
+      { label: 'Название рассылки', value: sanitizeSpreadsheetCell(summary.campaignName) },
+      { label: 'Исходный файл', value: sanitizeSpreadsheetCell(summary.sourceFilename) },
+      { label: 'Отправитель', value: sanitizeSpreadsheetCell(formatPhoneDisplay(summary.senderNumber)) },
+      { label: 'Дата запуска', value: formatDateRu(summary.createdAt) },
+      {
+        label: 'Дата завершения',
+        value: summary.completedAt ? formatDateRu(summary.completedAt) : '',
+      },
+      { label: 'Получатели', value: summary.totalRecipients },
+      { label: 'Доставлено', value: summary.deliveredCount },
+      { label: 'Ошибка', value: summary.failedCount },
+      { label: 'Истёк срок', value: summary.expiredCount },
+      { label: 'Всего PDU', value: totalPdu },
+      { label: 'Списано (₽)', value: Number((totalChargedKopeks / 100).toFixed(2)) },
+    ];
+    for (const sr of summaryRows) {
+      summarySheet.addRow(sr).commit();
+    }
+    summarySheet.commit();
+  });
 }
 
 export function escapeCsvField(value: string): string {
-  const sanitized = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  const sanitized = sanitizeSpreadsheetCell(value);
   const needsQuotes = /[;"\r\n]/.test(sanitized);
   const escaped = sanitized.replace(/"/g, '""');
   return needsQuotes ? `"${escaped}"` : escaped;
@@ -284,34 +330,33 @@ export function exportOutgoingDetailsCsv(rows: ExportOutgoingRow[]): string {
 }
 
 export async function exportIncomingDetailsXlsx(rows: ExportIncomingRow[]): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook();
-  wb.creator = 'Finenumbers SMS';
-  const ws = wb.addWorksheet('Входящие SMS');
+  return writeStreamingWorkbook((wb) => {
+    const ws = wb.addWorksheet('Входящие SMS');
+    ws.columns = [
+      { header: 'Дата и время', key: 'receivedAt', width: 20 },
+      { header: 'Отправитель', key: 'sender', width: 20 },
+      { header: 'Оператор связи', key: 'senderOperator', width: 28 },
+      { header: 'Территория ГАР', key: 'senderGar', width: 28 },
+      { header: 'Получатель', key: 'receiver', width: 20 },
+      { header: 'Текст сообщения', key: 'text', width: 48 },
+    ];
 
-  ws.columns = [
-    { header: 'Дата и время', key: 'receivedAt', width: 20 },
-    { header: 'Отправитель', key: 'sender', width: 20 },
-    { header: 'Оператор связи', key: 'senderOperator', width: 28 },
-    { header: 'Территория ГАР', key: 'senderGar', width: 28 },
-    { header: 'Получатель', key: 'receiver', width: 20 },
-    { header: 'Текст сообщения', key: 'text', width: 48 },
-  ];
+    ws.getRow(1).font = { bold: true };
+    ws.getRow(1).commit();
 
-  ws.getRow(1).font = { bold: true };
+    for (const r of rows) {
+      ws.addRow({
+        receivedAt: formatDateRu(r.receivedAt),
+        sender: sanitizeSpreadsheetCell(formatPhoneDisplay(r.senderNumber)),
+        senderOperator: sanitizeSpreadsheetCell(r.senderOperator ?? ''),
+        senderGar: sanitizeSpreadsheetCell(r.senderGar ?? ''),
+        receiver: sanitizeSpreadsheetCell(formatPhoneDisplay(r.receiverNumber)),
+        text: sanitizeSpreadsheetCell(r.text),
+      }).commit();
+    }
 
-  for (const r of rows) {
-    ws.addRow({
-      receivedAt: formatDateRu(r.receivedAt),
-      sender: formatPhoneDisplay(r.senderNumber),
-      senderOperator: r.senderOperator ?? '',
-      senderGar: r.senderGar ?? '',
-      receiver: formatPhoneDisplay(r.receiverNumber),
-      text: r.text,
-    });
-  }
-
-  const raw = await wb.xlsx.writeBuffer();
-  return Buffer.from(raw);
+    ws.commit();
+  });
 }
 
 export function exportIncomingDetailsCsv(rows: ExportIncomingRow[]): string {

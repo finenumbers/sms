@@ -16,12 +16,15 @@ export async function seedDatabase(db: Database = getDb()): Promise<void> {
 
   if (existingAdmin.length === 0) {
     const passwordHash = await hashPassword(cfg.ADMIN_PASSWORD);
-    await db.insert(admins).values({
-      email: cfg.ADMIN_EMAIL.toLowerCase(),
-      passwordHash,
-      fullName: cfg.ADMIN_FULL_NAME,
-      isActive: true,
-    });
+    await db
+      .insert(admins)
+      .values({
+        email: cfg.ADMIN_EMAIL.toLowerCase(),
+        passwordHash,
+        fullName: cfg.ADMIN_FULL_NAME,
+        isActive: true,
+      })
+      .onConflictDoNothing({ target: admins.email });
   }
 
   // 2. System settings singleton (idempotent — preserves existing credentials)
@@ -34,20 +37,23 @@ export async function seedDatabase(db: Database = getDb()): Promise<void> {
   if (existingSettings.length === 0) {
     const encryptedPass = cfg.RUNEXIS_PASSWORD ? encryptSecret(cfg.RUNEXIS_PASSWORD) : null;
     const webhookSecret = cfg.WEBHOOK_SECRET || generateRandomToken(24);
-    await db.insert(systemSettings).values({
-      id: 1,
-      runexisBaseUrl: cfg.RUNEXIS_BASE_URL,
-      runexisEmail: cfg.RUNEXIS_EMAIL,
-      runexisPasswordEncrypted: encryptedPass,
-      dlrTtlHours: cfg.DLR_TTL_HOURS,
-      sendRatePerSec: cfg.SEND_RATE_PER_SEC,
-      maxXlsxRows: cfg.MAX_XLSX_ROWS,
-      maxSmsPdu: cfg.MAX_SMS_PDU,
-      pollIntervalSec: cfg.POLL_INTERVAL_SEC,
-      numbersSyncIntervalMin: cfg.NUMBERS_SYNC_INTERVAL_MIN,
-      publicBaseUrl: cfg.PUBLIC_BASE_URL,
-      webhookSecret,
-    });
+    await db
+      .insert(systemSettings)
+      .values({
+        id: 1,
+        runexisBaseUrl: cfg.RUNEXIS_BASE_URL,
+        runexisEmail: cfg.RUNEXIS_EMAIL,
+        runexisPasswordEncrypted: encryptedPass,
+        dlrTtlHours: cfg.DLR_TTL_HOURS,
+        sendRatePerSec: cfg.SEND_RATE_PER_SEC,
+        maxXlsxRows: cfg.MAX_XLSX_ROWS,
+        maxSmsPdu: cfg.MAX_SMS_PDU,
+        pollIntervalSec: cfg.POLL_INTERVAL_SEC,
+        numbersSyncIntervalMin: cfg.NUMBERS_SYNC_INTERVAL_MIN,
+        publicBaseUrl: cfg.PUBLIC_BASE_URL,
+        webhookSecret,
+      })
+      .onConflictDoNothing({ target: systemSettings.id });
   }
 }
 

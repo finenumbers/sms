@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
   completed_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_campaigns_client_created ON campaigns(client_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_campaigns_client_created_id ON campaigns(client_id, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS outgoing_messages (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -135,6 +136,8 @@ CREATE TABLE IF NOT EXISTS outgoing_messages (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_outgoing_client_created ON outgoing_messages(client_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_outgoing_client_created_id ON outgoing_messages(client_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_outgoing_created_id ON outgoing_messages(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_outgoing_campaign_id ON outgoing_messages(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_outgoing_status_expires ON outgoing_messages(status, billing_status, expires_at);
 
@@ -150,6 +153,8 @@ CREATE TABLE IF NOT EXISTS incoming_messages (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_incoming_client_received ON incoming_messages(client_id, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_incoming_client_received_id ON incoming_messages(client_id, received_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_incoming_received_id ON incoming_messages(received_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_incoming_receiver ON incoming_messages(receiver_number);
 
 CREATE TABLE IF NOT EXISTS balance_transactions (
@@ -169,6 +174,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_balance_tx_msg_type
   WHERE outgoing_message_id IS NOT NULL AND tx_type IN ('hold', 'capture', 'release');
 CREATE INDEX IF NOT EXISTS idx_balance_tx_outgoing_msg_id ON balance_transactions(outgoing_message_id);
 CREATE INDEX IF NOT EXISTS idx_balance_tx_client_created ON balance_transactions(client_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_balance_tx_client_created_id ON balance_transactions(client_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_balance_tx_created_id ON balance_transactions(created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS system_settings (
   id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -203,6 +210,7 @@ CREATE TABLE IF NOT EXISTS provider_webhook_logs (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_logs_received_at ON provider_webhook_logs(received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_webhook_logs_received_id ON provider_webhook_logs(received_at DESC, id DESC);
 
 ALTER TABLE system_settings DROP COLUMN IF EXISTS runexis_mode;
 
@@ -266,33 +274,79 @@ CREATE TABLE IF NOT EXISTS campaign_source_files (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-WITH numbered AS (
-  SELECT
-    id,
-    ROW_NUMBER() OVER (PARTITION BY client_id ORDER BY created_at ASC, id ASC) AS seq_num
-  FROM campaigns
-)
-UPDATE campaigns c
-SET name = numbered.seq_num::text
-FROM numbered
-WHERE c.id = numbered.id
-  AND (
-    trim(c.name) = ''
-    OR (
-      c.source_filename <> ''
-      AND (
-        c.name = c.source_filename
-        OR c.name = 'Рассылка ' || c.source_filename
-      )
-    )
-  );
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id VARCHAR(128) PRIMARY KEY,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 `;
+
+const ONE_TIME_MIGRATIONS: Array<{ id: string; sql: string }> = [
+  {
+    id: '20261210_number_unnamed_campaigns',
+    sql: `
+      WITH numbered AS (
+        SELECT
+          id,
+          ROW_NUMBER() OVER (PARTITION BY client_id ORDER BY created_at ASC, id ASC) AS seq_num
+        FROM campaigns
+      )
+      UPDATE campaigns c
+      SET name = numbered.seq_num::text
+      FROM numbered
+      WHERE c.id = numbered.id
+        AND (
+          trim(c.name) = ''
+          OR (
+            c.source_filename <> ''
+            AND (
+              c.name = c.source_filename
+              OR c.name = 'Рассылка ' || c.source_filename
+            )
+          )
+        );
+    `,
+  },
+];
+
+const MIGRATION_ADVISORY_LOCK_KEY = 728391045;
 
 export async function runMigrations(pool: Pool = getPool()): Promise<void> {
   const client = await pool.connect();
+  let lockAcquired = false;
   try {
+    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
+    lockAcquired = true;
+
     await client.query(SCHEMA_SQL);
+
+    for (const migration of ONE_TIME_MIGRATIONS) {
+      const existing = await client.query(
+        'SELECT 1 FROM schema_migrations WHERE id = $1 LIMIT 1',
+        [migration.id],
+      );
+      if ((existing.rowCount ?? 0) > 0) continue;
+
+      await client.query('BEGIN');
+      try {
+        await client.query(migration.sql);
+        await client.query(
+          'INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING',
+          [migration.id],
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
+    }
   } finally {
+    if (lockAcquired) {
+      try {
+        await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
+      } catch {
+        // Connection teardown will automatically release session-level advisory lock
+      }
+    }
     client.release();
   }
 }

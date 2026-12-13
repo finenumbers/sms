@@ -6,7 +6,10 @@ import type { Database } from '../db/client.js';
 import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import type { ProviderRegistry } from '../integrations/runexis/factory.js';
 import { getRawSettings } from '../services/settings.service.js';
-import { dispatchOutgoingMessage } from '../services/sms.service.js';
+import {
+  dispatchOutgoingMessage,
+  requeueOrphanedQueuedMessages,
+} from '../services/sms.service.js';
 import { registerPollSmsWorker, SMS_POLL_QUEUE } from './poll-sms.worker.js';
 import { registerSendSmsWorker, SMS_SEND_QUEUE } from './send-sms.worker.js';
 import { NUMBERS_SYNC_QUEUE, registerSyncNumbersWorker } from './sync-numbers.worker.js';
@@ -79,12 +82,27 @@ export async function startWorkerRuntime(options: {
   await registerSendSmsWorker(boss, db, registry, pstnProvider);
   await registerPollSmsWorker(boss, db, registry);
   await registerTtlExpireWorker(boss, db);
-  await registerSyncNumbersWorker(boss, db, registry);
+  await registerSyncNumbersWorker(boss, db, registry, pstnProvider);
+
+  const enqueueSend = async (messageId: string) => {
+    await boss.send(SMS_SEND_QUEUE, { messageId }, { singletonKey: messageId });
+  };
+
+  const enqueueSendBatch = async (messageIds: string[]) => {
+    if (messageIds.length === 0) return;
+    const jobs = messageIds.map((messageId) => ({
+      name: SMS_SEND_QUEUE,
+      data: { messageId },
+      singletonKey: messageId,
+    }));
+    await boss.insert(jobs);
+  };
 
   let stopped = false;
   let pollTimer: NodeJS.Timeout | null = null;
   let ttlTimer: NodeJS.Timeout | null = null;
   let numSyncTimer: NodeJS.Timeout | null = null;
+  let orphanTimer: NodeJS.Timeout | null = null;
 
   const schedulePollLoop = async () => {
     if (stopped) return;
@@ -137,6 +155,24 @@ export async function startWorkerRuntime(options: {
     }
   };
 
+  const scheduleOrphanSweepLoop = async () => {
+    if (stopped) return;
+    try {
+      const { requeuedCount } = await requeueOrphanedQueuedMessages(db, enqueueSendBatch);
+      if (requeuedCount > 0) {
+        logger?.info(`Re-enqueued ${requeuedCount} orphaned queued SMS messages`);
+      }
+    } catch (err) {
+      logger?.error(err, 'Failed to sweep orphaned queued SMS messages');
+    }
+    if (!stopped) {
+      orphanTimer = setTimeout(() => {
+        void scheduleOrphanSweepLoop();
+      }, 60 * 1000);
+      orphanTimer.unref?.();
+    }
+  };
+
   // Start background scheduling loops after a short delay
   pollTimer = setTimeout(() => void schedulePollLoop(), 5000);
   pollTimer.unref?.();
@@ -144,22 +180,15 @@ export async function startWorkerRuntime(options: {
   ttlTimer.unref?.();
   numSyncTimer = setTimeout(() => void scheduleNumbersSyncLoop(), 30000);
   numSyncTimer.unref?.();
+  orphanTimer = setTimeout(() => void scheduleOrphanSweepLoop(), 10000);
+  orphanTimer.unref?.();
 
   logger?.info('pg-boss worker runtime started');
 
   return {
     boss,
-    enqueueSend: async (messageId: string) => {
-      await boss.send(SMS_SEND_QUEUE, { messageId });
-    },
-    enqueueSendBatch: async (messageIds: string[]) => {
-      if (messageIds.length === 0) return;
-      const jobs = messageIds.map((messageId) => ({
-        name: SMS_SEND_QUEUE,
-        data: { messageId },
-      }));
-      await boss.insert(jobs);
-    },
+    enqueueSend,
+    enqueueSendBatch,
     getQueueHealth: async (): Promise<QueueHealthDto> => {
       try {
         const res = await pool.query<{
@@ -209,6 +238,7 @@ export async function startWorkerRuntime(options: {
       if (pollTimer) clearTimeout(pollTimer);
       if (ttlTimer) clearTimeout(ttlTimer);
       if (numSyncTimer) clearTimeout(numSyncTimer);
+      if (orphanTimer) clearTimeout(orphanTimer);
       await boss.stop({ graceful: true, timeout: 10000 });
     },
   };

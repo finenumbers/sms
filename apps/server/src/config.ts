@@ -1,29 +1,45 @@
 import { z } from 'zod';
 
-const envSchema = z.object({
+function parseTrustProxy(raw?: string): boolean | number | string | string[] {
+  if (raw === undefined || raw.trim() === '') return 1;
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'false' || lower === '0') return false;
+  if (lower === 'true') return true;
+  if (/^\d+$/.test(trimmed)) {
+    const hops = Number(trimmed);
+    return Number.isSafeInteger(hops) && hops > 0 ? hops : false;
+  }
+  if (trimmed.includes(',')) {
+    return trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return trimmed;
+}
+
+const rawEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   HOST: z.string().default('0.0.0.0'),
   APP_VERSION: z.string().default('1.0.0'),
+  TRUST_PROXY: z
+    .string()
+    .optional()
+    .transform((v) => parseTrustProxy(v)),
 
   DATABASE_URL: z
     .string()
     .min(1)
     .default('postgresql://finenumbers:finenumbers@localhost:5432/finenumbers_sms'),
 
-  SESSION_SECRET: z
-    .string()
-    .min(8)
-    .default('dev-session-secret-change-in-production-finenumbers'),
   APP_ENCRYPTION_KEY: z
     .string()
     .min(8)
     .default('dev-encryption-key-change-in-production-finenumbers'),
 
-  COOKIE_SECURE: z
-    .string()
-    .optional()
-    .transform((v) => v === 'true' || v === '1'),
+  COOKIE_SECURE: z.string().optional(),
 
   ADMIN_EMAIL: z.string().email().default('admin@finenumbers.com'),
   ADMIN_PASSWORD: z.string().min(6).default('Admin12345!'),
@@ -56,32 +72,49 @@ const envSchema = z.object({
     .transform((v) => v !== 'false' && v !== '0'),
 });
 
+const envSchema = rawEnvSchema.transform((data) => {
+  const cookieSecureRaw = data.COOKIE_SECURE?.trim().toLowerCase();
+  const cookieSecure =
+    cookieSecureRaw === undefined || cookieSecureRaw === ''
+      ? data.NODE_ENV === 'production'
+      : cookieSecureRaw === 'true' || cookieSecureRaw === '1';
+
+  return {
+    ...data,
+    COOKIE_SECURE: cookieSecure,
+  };
+});
+
 export type AppConfig = z.infer<typeof envSchema>;
 
-const DEFAULT_SESSION_SECRET = 'dev-session-secret-change-in-production-finenumbers';
 const DEFAULT_ENCRYPTION_KEY = 'dev-encryption-key-change-in-production-finenumbers';
 const DEFAULT_ADMIN_PASSWORD = 'Admin12345!';
 
-export function getInsecureProductionConfigWarnings(cfg: AppConfig): string[] {
+export function getFatalProductionConfigErrors(cfg: AppConfig): string[] {
   if (cfg.NODE_ENV !== 'production') return [];
-  const warnings: string[] = [];
+  const errors: string[] = [];
 
   if (
-    cfg.SESSION_SECRET === DEFAULT_SESSION_SECRET ||
-    /dev-|change-in-production/i.test(cfg.SESSION_SECRET)
+    cfg.APP_ENCRYPTION_KEY === DEFAULT_ENCRYPTION_KEY ||
+    /dev-|change-in-production|change-me|replace_with/i.test(cfg.APP_ENCRYPTION_KEY)
   ) {
-    warnings.push('SESSION_SECRET uses a default/development value');
+    errors.push('APP_ENCRYPTION_KEY uses a default/development value');
   }
   if (
-    cfg.APP_ENCRYPTION_KEY === DEFAULT_ENCRYPTION_KEY ||
-    /dev-|change-in-production/i.test(cfg.APP_ENCRYPTION_KEY)
+    cfg.ADMIN_PASSWORD === DEFAULT_ADMIN_PASSWORD ||
+    /change-me|replace_with/i.test(cfg.ADMIN_PASSWORD)
   ) {
-    warnings.push('APP_ENCRYPTION_KEY uses a default/development value');
+    errors.push('ADMIN_PASSWORD uses the default development password');
   }
-  if (cfg.ADMIN_PASSWORD === DEFAULT_ADMIN_PASSWORD) {
-    warnings.push('ADMIN_PASSWORD uses the default development password');
-  }
-  if (cfg.WEBHOOK_SECRET && /dev-/i.test(cfg.WEBHOOK_SECRET)) {
+
+  return errors;
+}
+
+export function getInsecureProductionConfigWarnings(cfg: AppConfig): string[] {
+  if (cfg.NODE_ENV !== 'production') return [];
+  const warnings: string[] = [...getFatalProductionConfigErrors(cfg)];
+
+  if (cfg.WEBHOOK_SECRET && /dev-|change-me|replace_with/i.test(cfg.WEBHOOK_SECRET)) {
     warnings.push('WEBHOOK_SECRET uses a default/development value');
   }
   if (!cfg.COOKIE_SECURE) {
@@ -95,6 +128,14 @@ let cachedConfig: AppConfig | null = null;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = envSchema.parse(env);
+
+  const fatalErrors = getFatalProductionConfigErrors(parsed);
+  if (fatalErrors.length > 0) {
+    throw new Error(
+      `[FATAL CONFIG ERROR] Refusing to start in production with default/insecure secrets:\n - ${fatalErrors.join('\n - ')}`,
+    );
+  }
+
   cachedConfig = parsed;
 
   const warnings = getInsecureProductionConfigWarnings(parsed);

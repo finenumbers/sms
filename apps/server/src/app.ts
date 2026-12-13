@@ -11,6 +11,8 @@ import type { Database } from './db/client.js';
 import type { PstnLookupProvider } from './integrations/pstn/pstn-client.js';
 import { getProviderRegistry, type ProviderRegistry } from './integrations/runexis/factory.js';
 import { AppError } from './lib/errors.js';
+import { isPrivateOrReservedIp } from './lib/ip.js';
+import { redactWebhookPath } from './lib/redact.js';
 import { registerAdminRoutes } from './routes/admin.routes.js';
 import { registerAuthRoutes } from './routes/auth.routes.js';
 import { registerClientRoutes } from './routes/client.routes.js';
@@ -38,17 +40,38 @@ export interface AppInstance {
   close: () => Promise<void>;
 }
 
+export { redactWebhookPath };
+
 export async function buildApp(options: BuildAppOptions): Promise<AppInstance> {
   const cfg = getConfig();
   const registry = options.registry ?? getProviderRegistry();
+  const enableLogger = options.logger ?? cfg.NODE_ENV !== 'test';
+  const trustProxy =
+    typeof cfg.TRUST_PROXY === 'number'
+      ? (address: string, hop: number) =>
+          hop < (cfg.TRUST_PROXY as number) && isPrivateOrReservedIp(address)
+      : cfg.TRUST_PROXY;
+
   const app = Fastify({
-    logger: options.logger ?? cfg.NODE_ENV !== 'test',
-    trustProxy: true,
+    logger: enableLogger
+      ? {
+          serializers: {
+            req(request) {
+              return {
+                method: request.method,
+                url: redactWebhookPath(request.url),
+                hostname: request.hostname,
+                remoteAddress: request.ip,
+                remotePort: request.socket?.remotePort,
+              };
+            },
+          },
+        }
+      : false,
+    trustProxy,
   });
 
-  await app.register(fastifyCookie, {
-    secret: cfg.SESSION_SECRET,
-  });
+  await app.register(fastifyCookie);
 
   await app.register(fastifyMultipart, {
     limits: {

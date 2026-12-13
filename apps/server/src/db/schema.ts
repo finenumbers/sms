@@ -185,7 +185,10 @@ export const campaigns = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     completedAt: timestamp('completed_at', { withTimezone: true }),
   },
-  (table) => [index('idx_campaigns_client_created').on(table.clientId, table.createdAt)],
+  (table) => [
+    index('idx_campaigns_client_created').on(table.clientId, table.createdAt),
+    index('idx_campaigns_client_created_id').on(table.clientId, table.createdAt, table.id),
+  ],
 );
 
 export const campaignSourceFiles = pgTable('campaign_source_files', {
@@ -237,6 +240,8 @@ export const outgoingMessages = pgTable(
   },
   (table) => [
     index('idx_outgoing_client_created').on(table.clientId, table.createdAt),
+    index('idx_outgoing_client_created_id').on(table.clientId, table.createdAt, table.id),
+    index('idx_outgoing_created_id').on(table.createdAt, table.id),
     index('idx_outgoing_campaign_id').on(table.campaignId),
     index('idx_outgoing_status_expires').on(table.status, table.billingStatus, table.expiresAt),
   ],
@@ -259,6 +264,8 @@ export const incomingMessages = pgTable(
   },
   (table) => [
     index('idx_incoming_client_received').on(table.clientId, table.receivedAt),
+    index('idx_incoming_client_received_id').on(table.clientId, table.receivedAt, table.id),
+    index('idx_incoming_received_id').on(table.receivedAt, table.id),
     index('idx_incoming_receiver').on(table.receiverNumber),
   ],
 );
@@ -293,6 +300,8 @@ export const balanceTransactions = pgTable(
       ),
     index('idx_balance_tx_outgoing_msg_id').on(table.outgoingMessageId),
     index('idx_balance_tx_client_created').on(table.clientId, table.createdAt),
+    index('idx_balance_tx_client_created_id').on(table.clientId, table.createdAt, table.id),
+    index('idx_balance_tx_created_id').on(table.createdAt, table.id),
   ],
 );
 
@@ -333,7 +342,10 @@ export const providerWebhookLogs = pgTable(
     processNote: text('process_note'),
     receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index('idx_webhook_logs_received_at').on(table.receivedAt)],
+  (table) => [
+    index('idx_webhook_logs_received_at').on(table.receivedAt),
+    index('idx_webhook_logs_received_id').on(table.receivedAt, table.id),
+  ],
 );
 
 export const smsProcedureEvents = pgTable(

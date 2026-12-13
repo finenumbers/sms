@@ -30,7 +30,7 @@
 Выполните на локальной машине или сервере, чтобы сгенерировать криптостойкие значения (hex-строки безопасны для URL в `DATABASE_URL`):
 
 ```bash
-printf "POSTGRES_PASSWORD=%s\nSESSION_SECRET=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_SECRET=%s\n" \
+printf "POSTGRES_PASSWORD=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_SECRET=%s\n" \
   "$(openssl rand -hex 24)" \
   "$(openssl rand -hex 32)" \
   "$(openssl rand -hex 32)" \
@@ -54,7 +54,7 @@ printf "POSTGRES_PASSWORD=%s\nSESSION_SECRET=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_
    - `PROXY_NETWORK=proxy` (имя существующей внешней Docker-сети, в которой работает Nginx Proxy Manager)
    - `COOKIE_SECURE=true`
    - `PUBLIC_BASE_URL=https://sms.finenumbers.com`
-   - сгенерированные `POSTGRES_PASSWORD`, `SESSION_SECRET`, `APP_ENCRYPTION_KEY`, `WEBHOOK_SECRET`, `ADMIN_PASSWORD`
+   - сгенерированные `POSTGRES_PASSWORD`, `APP_ENCRYPTION_KEY`, `WEBHOOK_SECRET`, `ADMIN_PASSWORD`
 4. Нажмите **Deploy the stack** и дождитесь статуса `healthy` у сервисов `postgres` и `app`.
 5. **Подключение автодеплоя через Stack Webhook**:
    - В настройках созданного стека включите **Stack webhook** (если доступно в вашей версии Portainer, включите опцию *Re-pull image* / *Update stack* — в Portainer BE/CE 2.19+ webhook автоматически перетягивает тег `latest`).

@@ -1,5 +1,6 @@
 import PgBoss from 'pg-boss';
 import type { Database } from '../db/client.js';
+import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
 import type { ProviderRegistry } from '../integrations/runexis/factory.js';
 import { syncNumbersFromProvider } from '../services/numbers.service.js';
 
@@ -9,6 +10,7 @@ export async function registerSyncNumbersWorker(
   boss: PgBoss,
   db: Database,
   registry: ProviderRegistry,
+  pstnProvider?: PstnLookupProvider,
 ): Promise<void> {
   await boss.createQueue(NUMBERS_SYNC_QUEUE, {
     name: NUMBERS_SYNC_QUEUE,
@@ -18,6 +20,6 @@ export async function registerSyncNumbersWorker(
   });
 
   await boss.work(NUMBERS_SYNC_QUEUE, { batchSize: 1, pollingIntervalSeconds: 5 }, async () => {
-    await syncNumbersFromProvider(db, registry);
+    await syncNumbersFromProvider(db, registry, { pstnProvider });
   });
 }

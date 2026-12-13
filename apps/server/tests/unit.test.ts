@@ -25,9 +25,13 @@ import {
   encodeTimeIdCursor,
 } from '../src/lib/cursor.js';
 import { sanitizeClientError } from '../src/lib/errors.js';
-import { SlidingWindowRateLimiter } from '../src/lib/rate-limit.js';
+import { isPrivateOrReservedIp } from '../src/lib/ip.js';
+import { SlidingWindowRateLimiter, consumeLoginAttempt, resetAllLoginRateLimits } from '../src/lib/rate-limit.js';
+import { redactWebhookPath } from '../src/lib/redact.js';
+import { validateRunexisBaseUrl } from '../src/services/settings.service.js';
 import {
   escapeCsvField,
+  sanitizeSpreadsheetCell,
   exportIncomingDetailsCsv,
   exportIncomingDetailsXlsx,
   exportOutgoingDetailsCsv,
@@ -430,21 +434,42 @@ describe('SlidingWindowRateLimiter & Production config warnings', () => {
     const devCfg = loadConfig({ NODE_ENV: 'development' });
     expect(getInsecureProductionConfigWarnings(devCfg)).toHaveLength(0);
 
+    // Default encryption key / admin password in production is now fatal (fail-closed)
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        APP_ENCRYPTION_KEY: 'finenumbers-dev-encryption-key-change-in-production',
+        ADMIN_PASSWORD: 'Admin12345!',
+        COOKIE_SECURE: 'false',
+      }),
+    ).toThrow(/FATAL CONFIG ERROR/);
+    expect(() => loadConfig({ NODE_ENV: 'production' })).toThrow(/APP_ENCRYPTION_KEY/);
+
+    // Non-fatal warning: insecure cookies with strong secrets
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const insecureProd = loadConfig({
+    const cookieInsecure = loadConfig({
       NODE_ENV: 'production',
-      SESSION_SECRET: 'finenumbers-dev-session-secret-change-in-production',
-      APP_ENCRYPTION_KEY: 'finenumbers-dev-encryption-key-change-in-production',
-      ADMIN_PASSWORD: 'Admin12345!',
+      APP_ENCRYPTION_KEY: 'a-very-strong-random-prod-encryption-key-11223344',
+      ADMIN_PASSWORD: 'StrongProdAdminPassword!2026',
       COOKIE_SECURE: 'false',
     });
-    expect(getInsecureProductionConfigWarnings(insecureProd).length).toBeGreaterThanOrEqual(4);
+    expect(getInsecureProductionConfigWarnings(cookieInsecure).length).toBeGreaterThanOrEqual(1);
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
 
+    // COOKIE_SECURE defaults to true in production, false elsewhere; TRUST_PROXY defaults to 1 hop
+    const prodDefaults = loadConfig({
+      NODE_ENV: 'production',
+      APP_ENCRYPTION_KEY: 'a-very-strong-random-prod-encryption-key-11223344',
+      ADMIN_PASSWORD: 'StrongProdAdminPassword!2026',
+    });
+    expect(prodDefaults.COOKIE_SECURE).toBe(true);
+    expect(prodDefaults.TRUST_PROXY).toBe(1);
+    expect(loadConfig({ NODE_ENV: 'development' }).COOKIE_SECURE).toBe(false);
+    expect(loadConfig({ NODE_ENV: 'development', TRUST_PROXY: 'false' }).TRUST_PROXY).toBe(false);
+
     const safeProd = loadConfig({
       NODE_ENV: 'production',
-      SESSION_SECRET: 'a-very-strong-random-prod-session-secret-99887766',
       APP_ENCRYPTION_KEY: 'a-very-strong-random-prod-encryption-key-11223344',
       ADMIN_PASSWORD: 'StrongProdAdminPassword!2026',
       WEBHOOK_SECRET: 'random-prod-webhook-secret-55667788',
@@ -642,5 +667,67 @@ describe('Keyset cursor codec', () => {
     expect(() => decodeTimeUuidCursor(badUuid)).toThrow(/Некорректный курсор/);
     const badInt = encodeTimeIdCursor('2026-12-10T14:00:00.000Z', '0');
     expect(() => decodeTimeIntIdCursor(badInt)).toThrow(/Некорректный курсор/);
+  });
+});
+
+
+describe('Wave 2 security helpers', () => {
+  it('redacts webhook secret in paths', () => {
+    expect(redactWebhookPath('/api/hooks/delivery/abc123?x=1')).toBe(
+      '/api/hooks/delivery/[REDACTED]?x=1',
+    );
+    expect(redactWebhookPath('/api/hooks/inbound/secret')).toBe('/api/hooks/inbound/[REDACTED]');
+    expect(redactWebhookPath('/api/client/outgoing')).toBe('/api/client/outgoing');
+  });
+
+  it('classifies private/reserved IPs', () => {
+    for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1']) {
+      expect(isPrivateOrReservedIp(ip), ip).toBe(true);
+    }
+    for (const ip of ['8.8.8.8', '93.184.216.34', '2606:4700:4700::1111']) {
+      expect(isPrivateOrReservedIp(ip), ip).toBe(false);
+    }
+  });
+
+  it('validates runexisBaseUrl strictly outside test mode', async () => {
+    const strict = { strict: true, resolveDns: false };
+    await expect(validateRunexisBaseUrl('http://didapi.runexis.ru', strict)).rejects.toThrow(/https/);
+    await expect(validateRunexisBaseUrl('https://127.0.0.1', strict)).rejects.toThrow();
+    await expect(validateRunexisBaseUrl('https://169.254.169.254/latest', strict)).rejects.toThrow();
+    await expect(validateRunexisBaseUrl('https://localhost', strict)).rejects.toThrow();
+    await expect(validateRunexisBaseUrl('https://postgres', strict)).rejects.toThrow();
+    await expect(validateRunexisBaseUrl('https://user:pw@didapi.runexis.ru', strict)).rejects.toThrow();
+    await expect(validateRunexisBaseUrl('https://didapi.runexis.ru/', strict)).resolves.toMatchObject({
+      normalized: 'https://didapi.runexis.ru',
+    });
+    await expect(validateRunexisBaseUrl('http://localhost:9999', { strict: false })).resolves.toBeDefined();
+  });
+
+  it('rate limiter evicts LRU keys and limits per-email across IPs', () => {
+    const limiter = new SlidingWindowRateLimiter({ windowMs: 60_000, maxAttempts: 2, maxBuckets: 10 });
+    for (let i = 0; i < 50; i += 1) limiter.consume(`k${i}`, 1000 + i);
+    expect(limiter.size).toBeLessThanOrEqual(10);
+
+    resetAllLoginRateLimits();
+    let blocked = false;
+    for (let i = 0; i < 25; i += 1) {
+      const res = consumeLoginAttempt('client', `1.1.1.${i}`, 'victim@test.local', 5000 + i);
+      if (!res.allowed) blocked = true;
+    }
+    expect(blocked).toBe(true);
+    resetAllLoginRateLimits();
+  });
+
+  it('neutralizes formula injection incl. leading whitespace', () => {
+    expect(sanitizeSpreadsheetCell('=1+1')).toBe("'=1+1");
+    expect(sanitizeSpreadsheetCell('  @SUM(A1)')).toBe("'  @SUM(A1)");
+    expect(sanitizeSpreadsheetCell('Привет')).toBe('Привет');
+  });
+
+  it('rejects calendar rollover and INT4 overflow cursors', () => {
+    const rollover = encodeTimeIdCursor('2026-02-31T00:00:00.000Z', '1');
+    expect(() => decodeTimeIntIdCursor(rollover)).toThrow(/Некорректный курсор/);
+    const big = encodeTimeIdCursor('2026-12-10T14:00:00.000Z', '3000000000');
+    expect(() => decodeTimeIntIdCursor(big)).toThrow(/Некорректный курсор/);
   });
 });

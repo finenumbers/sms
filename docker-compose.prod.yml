@@ -8,7 +8,7 @@
 #   network so Nginx Proxy Manager forwards directly to `finenumbers-sms-app-1:3000`.
 #
 # Required environment variables (configure in Portainer Stack -> Environment variables):
-#   POSTGRES_PASSWORD, SESSION_SECRET, APP_ENCRYPTION_KEY,
+#   POSTGRES_PASSWORD, APP_ENCRYPTION_KEY,
 #   ADMIN_PASSWORD, WEBHOOK_SECRET
 # Optional overrides: APP_IMAGE (default ghcr.io/finenumbers/sms:latest), PROXY_NETWORK (default proxy)
 # See `.env.production.example` and `docs/DEPLOY.md` for full setup details.
@@ -51,9 +51,9 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 3000
+      TRUST_PROXY: ${TRUST_PROXY:-1}
       TZ: ${TZ:-Europe/Moscow}
       DATABASE_URL: postgres://${POSTGRES_USER:-finenumbers}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-finenumbers_sms}
-      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?APP_ENCRYPTION_KEY is required}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@finenumbers.com}

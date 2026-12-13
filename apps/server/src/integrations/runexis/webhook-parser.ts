@@ -172,7 +172,7 @@ function pickBool(obj: Record<string, unknown>, keys: string[]): boolean | null 
   return null;
 }
 
-function parseProviderDate(raw: string | null): Date | undefined {
+export function parseProviderDate(raw: string | null): Date | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
@@ -327,9 +327,13 @@ export function parseInboundWebhook(body: unknown): ParsedInboundEvent[] {
         ? Math.floor(pduVal)
         : Math.max(1, analyzeSmsText(text).pduCount);
 
+    const cleanSender =
+      senderNumber.replace(/[^\d+a-zA-Zа-яА-ЯёЁ._ -]/g, '').trim().slice(0, 32) ||
+      senderNumber.trim().slice(0, 32);
+
     events.push({
       providerMessageId,
-      senderNumber: senderNumber.replace(/[^\d+a-zA-Z]/g, ''),
+      senderNumber: cleanSender,
       receiverNumber: receiverNumber.replace(/\D/g, ''),
       text,
       pdu,

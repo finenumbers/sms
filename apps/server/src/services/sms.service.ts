@@ -41,6 +41,7 @@ import {
   DOCUMENTED_SEND_KEYS,
   DOCUMENTED_STAT_KEYS,
   extractUndocumentedFields,
+  parseProviderDate,
 } from '../integrations/runexis/webhook-parser.js';
 import {
   decodeTimeIntIdCursor,
@@ -48,12 +49,13 @@ import {
   decodeTimeUuidCursor,
   encodeTimeIdCursor,
 } from '../lib/cursor.js';
-import { badRequest, conflict, forbidden, notFound, sanitizeClientError } from '../lib/errors.js';
+import { AppError, badRequest, conflict, forbidden, notFound, sanitizeClientError } from '../lib/errors.js';
 import {
   captureHold,
   createHoldInTx,
   lockClientForUpdate,
   markOutgoingSentAndAdjustHold,
+  refreshCampaignStatus,
   releaseHold,
 } from './billing.service.js';
 import { findActiveClientIdByPhoneNumber, getClientActiveNumber } from './numbers.service.js';
@@ -67,15 +69,84 @@ export interface ParsedXlsxSession extends ParsedXlsxResponse {
   inFlight?: boolean;
 }
 
+// Bounded live PSTN enrichment for list endpoints (cache hits are unlimited)
+const LIST_MAX_LIVE_PSTN_LOOKUPS = 10;
+const LIST_PSTN_TIME_BUDGET_MS = 2_000;
+
 const UPLOAD_TTL_MS = 30 * 60 * 1000;
+const UPLOAD_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+const MAX_UPLOADS_PER_CLIENT = 5;
+const MAX_TOTAL_UPLOADS = 50;
+const MAX_TOTAL_UPLOAD_BYTES = 128 * 1024 * 1024; // 128 MB cap
+const MAX_XLSX_COLUMNS = 200;
+
 const uploadStore = new Map<string, ParsedXlsxSession>();
 
 function pruneExpiredUploads(): void {
   const now = Date.now();
   for (const [id, session] of uploadStore.entries()) {
-    if (now - session.createdAtMs > UPLOAD_TTL_MS) {
+    const ttl = session.inFlight ? UPLOAD_TTL_MS * 2 : UPLOAD_TTL_MS;
+    if (now - session.createdAtMs > ttl) {
       uploadStore.delete(id);
     }
+  }
+}
+
+const uploadCleanupTimer = setInterval(pruneExpiredUploads, UPLOAD_CLEANUP_INTERVAL_MS);
+uploadCleanupTimer.unref?.();
+
+function estimateUploadBytes(session: ParsedXlsxSession): number {
+  return (session.sourceFileBuffer?.length ?? 0) + session.totalRows * 256;
+}
+
+function enforceUploadStoreQuotas(clientId: number, incomingBytes: number): void {
+  pruneExpiredUploads();
+
+  // 1. Per-client quota: evict oldest non-inFlight uploads for this client if at limit
+  const clientEntries = Array.from(uploadStore.entries())
+    .filter(([, s]) => s.clientId === clientId)
+    .sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);
+
+  let clientCount = clientEntries.length;
+  for (const [id, session] of clientEntries) {
+    if (clientCount < MAX_UPLOADS_PER_CLIENT) break;
+    if (session.inFlight) continue;
+    uploadStore.delete(id);
+    clientCount -= 1;
+  }
+  if (clientCount >= MAX_UPLOADS_PER_CLIENT) {
+    throw conflict('Слишком много активных загрузок. Дождитесь завершения запущенных рассылок.');
+  }
+
+  // 2. Global count & memory cap: evict oldest non-inFlight entries
+  let totalBytes = 0;
+  for (const s of uploadStore.values()) {
+    totalBytes += estimateUploadBytes(s);
+  }
+
+  if (uploadStore.size >= MAX_TOTAL_UPLOADS || totalBytes + incomingBytes > MAX_TOTAL_UPLOAD_BYTES) {
+    const allOldest = Array.from(uploadStore.entries()).sort(
+      (a, b) => a[1].createdAtMs - b[1].createdAtMs,
+    );
+    for (const [id, session] of allOldest) {
+      if (
+        uploadStore.size < MAX_TOTAL_UPLOADS &&
+        totalBytes + incomingBytes <= MAX_TOTAL_UPLOAD_BYTES
+      ) {
+        break;
+      }
+      if (session.inFlight) continue;
+      totalBytes -= estimateUploadBytes(session);
+      uploadStore.delete(id);
+    }
+  }
+
+  if (uploadStore.size >= MAX_TOTAL_UPLOADS || totalBytes + incomingBytes > MAX_TOTAL_UPLOAD_BYTES) {
+    throw new AppError(
+      429,
+      'UPLOAD_STORE_FULL',
+      'Сервер временно занят обработкой других рассылок. Повторите загрузку через минуту.',
+    );
   }
 }
 
@@ -203,6 +274,14 @@ export async function parseXlsxUpload(
   pruneExpiredUploads();
 
   const settings = await getRawSettings(db);
+  const maxRows = settings.maxXlsxRows;
+
+  const rawColumns: Array<{ colIndex: number; name: string }> = [];
+  const usedNames = new Set<string>();
+  const rows: Record<string, string>[] = [];
+  let emptyRowsRemoved = 0;
+  let foundWorksheet = false;
+
   const workbook = new ExcelJS.Workbook();
   try {
     await workbook.xlsx.load(params.buffer as unknown as ArrayBuffer);
@@ -214,12 +293,10 @@ export async function parseXlsxUpload(
   if (!worksheet) {
     throw badRequest('Файл .xlsx не содержит листов');
   }
+  foundWorksheet = true;
 
-  const headerRow = worksheet.getRow(1);
-  const rawColumns: Array<{ colIndex: number; name: string }> = [];
-  const usedNames = new Set<string>();
-
-  headerRow.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+  worksheet.getRow(1).eachCell({ includeEmpty: false }, (cell, colNumber) => {
+    if (rawColumns.length >= MAX_XLSX_COLUMNS) return;
     let name = cellValueToString(cell.value);
     if (!name) return;
     if (usedNames.has(name)) {
@@ -234,10 +311,6 @@ export async function parseXlsxUpload(
   if (rawColumns.length === 0) {
     throw badRequest('Первая строка файла .xlsx должна содержать названия колонок');
   }
-
-  const rows: Record<string, string>[] = [];
-  let emptyRowsRemoved = 0;
-  const maxRows = settings.maxXlsxRows;
 
   for (let rowNum = 2; rowNum <= worksheet.rowCount; rowNum += 1) {
     const row = worksheet.getRow(rowNum);
@@ -264,6 +337,14 @@ export async function parseXlsxUpload(
     }
   }
 
+  if (!foundWorksheet) {
+    throw badRequest('Файл .xlsx не содержит листов');
+  }
+
+  if (rawColumns.length === 0) {
+    throw badRequest('Первая строка файла .xlsx должна содержать названия колонок');
+  }
+
   if (rows.length === 0) {
     throw badRequest('Файл .xlsx не содержит строк с данными');
   }
@@ -271,6 +352,9 @@ export async function parseXlsxUpload(
   const columns = rawColumns.map((c) => c.name);
   const detectedPhoneColumn = detectPhoneColumn(columns);
   const uploadId = crypto.randomUUID();
+  const estimatedBytes = params.buffer.length + rows.length * 256;
+
+  enforceUploadStoreQuotas(params.clientId, estimatedBytes);
 
   uploadStore.set(uploadId, {
     uploadId,
@@ -312,19 +396,23 @@ async function backfillOutgoingCarriers(
 ): Promise<void> {
   if (updates.length === 0) return;
   try {
-    await Promise.all(
-      updates.map((u) =>
-        db
-          .update(outgoingMessages)
-          .set({
-            recipientOperator: u.operator,
-            recipientGar: u.gar,
-          })
-          .where(
-            and(eq(outgoingMessages.id, u.id), sql`${outgoingMessages.recipientOperator} IS NULL`),
-          ),
-      ),
-    );
+    const CHUNK_SIZE = 200;
+    for (let i = 0; i < updates.length; i += CHUNK_SIZE) {
+      const slice = updates.slice(i, i + CHUNK_SIZE);
+      const valuesSql = sql.join(
+        slice.map((u) => sql`(${u.id}::uuid, ${u.operator}::text, ${u.gar}::text)`),
+        sql`, `,
+      );
+      await db.execute(sql`
+        UPDATE outgoing_messages AS om
+        SET
+          recipient_operator = v.operator,
+          recipient_gar = v.gar
+        FROM (VALUES ${valuesSql}) AS v(id, operator, gar)
+        WHERE om.id = v.id
+          AND om.recipient_operator IS NULL
+      `);
+    }
   } catch {
     // Non-fatal background cache backfill
   }
@@ -422,6 +510,15 @@ export async function sendSingleSms(
       throw forbidden('Аккаунт заблокирован');
     }
 
+    // Re-verify sender assignment and capability inside the transaction (prevents TOCTOU)
+    const txSender = await getClientActiveNumber(tx, params.clientId, params.senderNumber);
+    if (!txSender) {
+      throw forbidden('Выбранный номер отправителя не закреплён за вашим аккаунтом');
+    }
+    if (!txSender.smsDomOut) {
+      throw badRequest('На выбранном номере не подключена отправка SMS по РФ');
+    }
+
     const [tariff] = await tx
       .select()
       .from(tariffs)
@@ -444,7 +541,7 @@ export async function sendSingleSms(
       .values({
         clientId: params.clientId,
         campaignId: null,
-        senderNumber: sender.phoneNumber,
+        senderNumber: txSender.phoneNumber,
         recipientNumber: phone.normalized!,
         recipientOperator,
         recipientGar,
@@ -476,22 +573,26 @@ export async function sendSingleSms(
     };
   });
 
-  await recordProcedureEvent(db, {
-    direction: 'outgoing',
-    outgoingMessageId: created.message.id,
-    eventType: 'queued',
-    source: 'system',
-    statusSummary: `Поставлено в очередь (${created.message.estimatedPdu} PDU, резерв ${created.message.heldKopeks} коп.)`,
-    rawPayload: {
-      senderNumber: created.message.senderNumber,
-      recipientNumber: created.message.recipientNumber,
-      direction: created.message.direction,
-      estimatedPdu: created.message.estimatedPdu,
-      pricePerPduKopeks: created.message.pricePerPduKopeks,
-      heldKopeks: Number(created.message.heldKopeks),
-      expiresAt: created.message.expiresAt.toISOString(),
-    },
-  });
+  try {
+    await recordProcedureEvent(db, {
+      direction: 'outgoing',
+      outgoingMessageId: created.message.id,
+      eventType: 'queued',
+      source: 'system',
+      statusSummary: `Поставлено в очередь (${created.message.estimatedPdu} PDU, резерв ${created.message.heldKopeks} коп.)`,
+      rawPayload: {
+        senderNumber: created.message.senderNumber,
+        recipientNumber: created.message.recipientNumber,
+        direction: created.message.direction,
+        estimatedPdu: created.message.estimatedPdu,
+        pricePerPduKopeks: created.message.pricePerPduKopeks,
+        heldKopeks: Number(created.message.heldKopeks),
+        expiresAt: created.message.expiresAt.toISOString(),
+      },
+    });
+  } catch (eventErr) {
+    console.error('Failed to record queued procedure event:', eventErr);
+  }
 
   if (params.enqueueSend) {
     await params.enqueueSend(created.message.id);
@@ -657,12 +758,47 @@ export async function launchCampaign(
       throw forbidden('Аккаунт заблокирован');
     }
 
-    if (lockedClient.availableKopeks < totalEstimatedCost) {
+    // Re-verify sender assignment, capability, and current tariff inside the transaction (prevents TOCTOU)
+    const txSender = await getClientActiveNumber(tx, params.clientId, params.senderNumber);
+    if (!txSender) {
+      throw forbidden('Выбранный номер отправителя не закреплён за вашим аккаунтом');
+    }
+    if (!txSender.smsDomOut) {
+      throw badRequest(
+        'На выбранном номере отправителя не подключена отправка SMS по РФ',
+        'DIRECTION_NOT_ALLOWED',
+      );
+    }
+
+    const [txTariff] = await tx
+      .select()
+      .from(tariffs)
+      .where(eq(tariffs.id, lockedClient.tariffId))
+      .limit(1);
+    if (!txTariff) {
+      throw badRequest('Тариф клиента не настроен');
+    }
+    const txPricePerPdu = getPriceForDirection(txTariff, 'ru');
+    if (txPricePerPdu === null) {
+      throw badRequest('Тариф клиента не поддерживает отправку SMS по РФ', 'DIRECTION_NOT_ALLOWED');
+    }
+
+    let effectiveTotalEstimatedCost = totalEstimatedCost;
+    if (txPricePerPdu !== pricePerPdu) {
+      effectiveTotalEstimatedCost = 0;
+      for (const item of prepared) {
+        item.pricePerPduKopeks = txPricePerPdu;
+        item.costKopeks = calculateSmsCostKopeks(item.estimatedPdu, txPricePerPdu);
+        effectiveTotalEstimatedCost += item.costKopeks;
+      }
+    }
+
+    if (lockedClient.availableKopeks < effectiveTotalEstimatedCost) {
       throw badRequest(
         'Недостаточно доступных средств на балансе для запуска рассылки',
         'INSUFFICIENT_BALANCE',
         {
-          requiredKopeks: totalEstimatedCost,
+          requiredKopeks: effectiveTotalEstimatedCost,
           availableKopeks: lockedClient.availableKopeks,
         },
       );
@@ -681,7 +817,7 @@ export async function launchCampaign(
       .insert(campaigns)
       .values({
         clientId: params.clientId,
-        senderNumber: sender.phoneNumber,
+        senderNumber: txSender.phoneNumber,
         name: campaignName,
         templateText: params.templateText,
         sourceFilename: upload.filename,
@@ -690,7 +826,7 @@ export async function launchCampaign(
         validRows: prepared.length,
         skippedRows,
         totalPduEstimated,
-        estimatedCostKopeks: totalEstimatedCost,
+        estimatedCostKopeks: effectiveTotalEstimatedCost,
       })
       .returning();
 
@@ -702,7 +838,7 @@ export async function launchCampaign(
       });
     }
 
-    const nextHeld = lockedClient.heldKopeks + totalEstimatedCost;
+    const nextHeld = lockedClient.heldKopeks + effectiveTotalEstimatedCost;
     await tx
       .update(clients)
       .set({
@@ -728,7 +864,7 @@ export async function launchCampaign(
           id: item.id,
           clientId: params.clientId,
           campaignId: campaign.id,
-          senderNumber: sender.phoneNumber,
+          senderNumber: txSender.phoneNumber,
           recipientNumber: item.recipientNumber,
           text: item.text,
           direction: item.direction,
@@ -776,23 +912,27 @@ export async function launchCampaign(
   uploadStore.delete(params.uploadId);
 
   if (created.messageIds.length > 0) {
-    const chunkSize = 200;
-    for (let i = 0; i < created.messageIds.length; i += chunkSize) {
-      const slice = created.messageIds.slice(i, i + chunkSize);
-      await db.insert(smsProcedureEvents).values(
-        slice.map((msgId) => ({
-          direction: 'outgoing' as const,
-          outgoingMessageId: msgId,
-          eventType: 'queued',
-          source: 'system',
-          statusSummary: `Поставлено в очередь рассылки #${created.campaign.id} («${created.campaign.name}»)`,
-          rawPayload: {
-            campaignId: created.campaign.id,
-            campaignName: created.campaign.name,
-            senderNumber: created.campaign.senderNumber,
-          },
-        })),
-      );
+    try {
+      const chunkSize = 200;
+      for (let i = 0; i < created.messageIds.length; i += chunkSize) {
+        const slice = created.messageIds.slice(i, i + chunkSize);
+        await db.insert(smsProcedureEvents).values(
+          slice.map((msgId) => ({
+            direction: 'outgoing' as const,
+            outgoingMessageId: msgId,
+            eventType: 'queued',
+            source: 'system',
+            statusSummary: `Поставлено в очередь рассылки #${created.campaign.id} («${created.campaign.name}»)`,
+            rawPayload: {
+              campaignId: created.campaign.id,
+              campaignName: created.campaign.name,
+              senderNumber: created.campaign.senderNumber,
+            },
+          })),
+        );
+      }
+    } catch (eventErr) {
+      console.error('Failed to record campaign queued procedure events:', eventErr);
     }
   }
 
@@ -868,17 +1008,6 @@ export async function dispatchOutgoingMessage(
   const msg = claimed[0];
   if (!msg) {
     return { status: 'skipped' };
-  }
-
-  if (msg.direction === 'ru' && !msg.recipientOperator) {
-    const carrier = await lookupPhoneCarrier(db, msg.recipientNumber, {
-      provider: options.pstnProvider,
-    });
-    if (carrier.found && carrier.operator) {
-      await backfillOutgoingCarriers(db, [
-        { id: msg.id, operator: carrier.operator, gar: carrier.garTerritory },
-      ]);
-    }
   }
 
   const settings = await getRawSettings(db);
@@ -1215,10 +1344,60 @@ function formatStatDateUtc(date: Date): string {
   )}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
 }
 
+export async function requeueOrphanedQueuedMessages(
+  db: Database,
+  enqueueSendBatch: (messageIds: string[]) => Promise<void>,
+  options: { minAgeSec?: number; limit?: number } = {},
+): Promise<{ requeuedCount: number }> {
+  const minAgeSec = Math.max(5, Math.floor(options.minAgeSec ?? 30));
+  const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 200)));
+
+  const bossCheck = await db.execute(sql`SELECT to_regclass('pgboss.job')::text AS job_tbl`);
+  const jobTbl = (bossCheck.rows[0] as { job_tbl?: string | null } | undefined)?.job_tbl;
+  if (!jobTbl) {
+    return { requeuedCount: 0 };
+  }
+
+  const cutoff = new Date(Date.now() - minAgeSec * 1000);
+  const now = new Date();
+
+  const orphansRes = await db.execute(sql`
+    SELECT om.id::text AS id
+    FROM outgoing_messages om
+    WHERE om.status = 'queued'
+      AND om.billing_status = 'held'
+      AND om.expires_at > ${now}
+      AND om.created_at < ${cutoff}
+      AND NOT EXISTS (
+        SELECT 1
+        FROM pgboss.job j
+        WHERE j.name = 'sms.send'
+          AND j.state IN ('created', 'retry', 'active')
+          AND j.data->>'messageId' = om.id::text
+      )
+    ORDER BY om.created_at ASC
+    LIMIT ${limit}
+  `);
+
+  const ids = (orphansRes.rows as Array<{ id: string }>).map((r) => r.id);
+  if (ids.length === 0) {
+    return { requeuedCount: 0 };
+  }
+
+  await enqueueSendBatch(ids);
+  return { requeuedCount: ids.length };
+}
+
 export async function syncStatisticsFromProvider(
   db: Database,
   registry: ProviderRegistry = getProviderRegistry(),
-): Promise<{ checked: number; captured: number; released: number; inboundStored: number }> {
+): Promise<{
+  checked: number;
+  captured: number;
+  released: number;
+  inboundStored: number;
+  truncated: boolean;
+}> {
   const settings = await getRawSettings(db);
   const provider = registry.getClient(settings);
 
@@ -1241,13 +1420,10 @@ export async function syncStatisticsFromProvider(
       ),
     );
 
-  const openHeldProviderIds = new Set<string>();
-  let earliestHeldMs = Infinity;
+  const openHeldMap = new Map<string, Date>();
   for (const row of openHeldRows) {
     if (row.providerMessageId) {
-      openHeldProviderIds.add(row.providerMessageId);
-      const ts = row.createdAt.getTime();
-      if (ts < earliestHeldMs) earliestHeldMs = ts;
+      openHeldMap.set(row.providerMessageId, row.createdAt);
     }
   }
 
@@ -1256,101 +1432,130 @@ export async function syncStatisticsFromProvider(
   let released = 0;
   let inboundStored = 0;
 
-  // Narrow polling window without passing `incoming` query param (Runexis returns 400/500 on `incoming` filter):
-  // - Base window for inbound SMS: lastStatsSyncAt - 10 min (fallback to lookbackHours)
-  // - If open held outgoing messages exist: expand only as far back as earliestHeld - 5 min
+  const MAX_PAGES_PER_WINDOW = 20;
+  const PAGE_LIMIT = 50;
+
+  const pollWindow = async (fromStr: string, windowToStr: string): Promise<boolean> => {
+    let truncated = false;
+    for (let page = 1; page <= MAX_PAGES_PER_WINDOW; page += 1) {
+      const res = await provider.getSmsStatistic({
+        from: fromStr,
+        to: windowToStr,
+        page,
+        limit: PAGE_LIMIT,
+      });
+
+      for (const item of res.data) {
+        checked += 1;
+        const rawStat = item.rawItem ?? item;
+        const extraFields = extractUndocumentedFields(item.rawItem, DOCUMENTED_STAT_KEYS);
+
+        if (item.incoming) {
+          const parsedDate = parseProviderDate(item.date);
+          const inboundRes = await recordIncomingSms(db, {
+            providerMessageId: item.smsId,
+            senderNumber: item.senderNumber,
+            receiverNumber: item.receiverNumber,
+            text: item.message,
+            pdu: item.pdu,
+            receivedAt: parsedDate ?? new Date(),
+            source: 'poll_statistic',
+            rawPayload: rawStat,
+            extraFields,
+          });
+          if (inboundRes.stored) inboundStored += 1;
+        } else {
+          if (!openHeldMap.has(item.smsId)) {
+            continue;
+          }
+
+          if (item.delivered) {
+            const dlrRes = await processDlrEvent(db, {
+              providerMessageId: item.smsId,
+              delivered: true,
+              sent: item.sent,
+              pdu: item.pdu,
+              source: 'poll_statistic',
+              rawPayload: rawStat,
+              extraFields,
+            });
+            if (dlrRes.action === 'captured') {
+              captured += 1;
+              openHeldMap.delete(item.smsId);
+            }
+          } else if (item.sent === false) {
+            const dlrRes = await processDlrEvent(db, {
+              providerMessageId: item.smsId,
+              delivered: false,
+              sent: false,
+              pdu: item.pdu,
+              errorRaw: 'Statistic reported sent=false',
+              source: 'poll_statistic',
+              rawPayload: rawStat,
+              extraFields,
+            });
+            if (dlrRes.action === 'released') {
+              released += 1;
+              openHeldMap.delete(item.smsId);
+            }
+          } else {
+            // Still pending delivery (sent=true, delivered=false): log deduped poll snapshot
+            await processDlrEvent(db, {
+              providerMessageId: item.smsId,
+              delivered: null,
+              sent: true,
+              pdu: item.pdu,
+              source: 'poll_statistic',
+              rawPayload: rawStat,
+              extraFields,
+            });
+          }
+        }
+      }
+
+      const exhaustedPage = res.data.length < PAGE_LIMIT || page * PAGE_LIMIT >= res.meta.total;
+      if (exhaustedPage) {
+        break;
+      }
+      if (page === MAX_PAGES_PER_WINDOW) {
+        truncated = true;
+      }
+    }
+    return truncated;
+  };
+
+  // Pass 1: Narrow recent window for inbound SMS & recent DLRs (lastStatsSyncAt - 10 min)
   const inboundFromMs = settings.lastStatsSyncAt
     ? Math.max(minLookbackDate.getTime(), settings.lastStatsSyncAt.getTime() - 10 * 60 * 1000)
     : minLookbackDate.getTime();
-  const effectiveFromMs =
-    openHeldProviderIds.size > 0
-      ? Math.min(inboundFromMs, Math.max(minLookbackDate.getTime(), earliestHeldMs - 5 * 60 * 1000))
-      : inboundFromMs;
-  const fromStr = formatStatDateUtc(new Date(effectiveFromMs));
+  const recentTruncated = await pollWindow(formatStatDateUtc(new Date(inboundFromMs)), toStr);
 
-  for (let page = 1; page <= 20; page += 1) {
-    const res = await provider.getSmsStatistic({
-      from: fromStr,
-      to: toStr,
-      page,
-      limit: 50,
-    });
-
-    for (const item of res.data) {
-      checked += 1;
-      const rawStat = item.rawItem ?? item;
-      const extraFields = extractUndocumentedFields(item.rawItem, DOCUMENTED_STAT_KEYS);
-
-      if (item.incoming) {
-        const parsedDate = new Date(item.date.replace(' ', 'T') + 'Z');
-        const inboundRes = await recordIncomingSms(db, {
-          providerMessageId: item.smsId,
-          senderNumber: item.senderNumber,
-          receiverNumber: item.receiverNumber,
-          text: item.message,
-          pdu: item.pdu,
-          receivedAt: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
-          source: 'poll_statistic',
-          rawPayload: rawStat,
-          extraFields,
-        });
-        if (inboundRes.stored) inboundStored += 1;
-      } else {
-        if (!openHeldProviderIds.has(item.smsId)) {
-          continue;
-        }
-
-        if (item.delivered) {
-          const dlrRes = await processDlrEvent(db, {
-            providerMessageId: item.smsId,
-            delivered: true,
-            sent: item.sent,
-            pdu: item.pdu,
-            source: 'poll_statistic',
-            rawPayload: rawStat,
-            extraFields,
-          });
-          if (dlrRes.action === 'captured') {
-            captured += 1;
-            openHeldProviderIds.delete(item.smsId);
-          }
-        } else if (item.sent === false) {
-          const dlrRes = await processDlrEvent(db, {
-            providerMessageId: item.smsId,
-            delivered: false,
-            sent: false,
-            pdu: item.pdu,
-            errorRaw: 'Statistic reported sent=false',
-            source: 'poll_statistic',
-            rawPayload: rawStat,
-            extraFields,
-          });
-          if (dlrRes.action === 'released') {
-            released += 1;
-            openHeldProviderIds.delete(item.smsId);
-          }
-        } else {
-          // Still pending delivery (sent=true, delivered=false): log deduped poll snapshot
-          await processDlrEvent(db, {
-            providerMessageId: item.smsId,
-            delivered: null,
-            sent: true,
-            pdu: item.pdu,
-            source: 'poll_statistic',
-            rawPayload: rawStat,
-            extraFields,
-          });
-        }
-      }
+  // Pass 2: Separate backfill window strictly for older open-held outgoing SMS (before inboundFromMs)
+  // so old held messages never bloat/truncate the recent inbound polling window.
+  let earliestOlderHeldMs = Infinity;
+  for (const createdAt of openHeldMap.values()) {
+    const ts = createdAt.getTime();
+    if (ts < inboundFromMs && ts < earliestOlderHeldMs) {
+      earliestOlderHeldMs = ts;
     }
-
-    if (res.data.length < 50 || page * 50 >= res.meta.total) {
-      break;
+  }
+  if (Number.isFinite(earliestOlderHeldMs)) {
+    const olderFromMs = Math.max(minLookbackDate.getTime(), earliestOlderHeldMs - 5 * 60 * 1000);
+    const olderToMs = Math.min(now.getTime() + 5 * 60 * 1000, inboundFromMs + 60 * 1000);
+    if (olderFromMs < olderToMs) {
+      await pollWindow(
+        formatStatDateUtc(new Date(olderFromMs)),
+        formatStatDateUtc(new Date(olderToMs)),
+      );
     }
   }
 
-  await touchSyncTimestamp(db, 'lastStatsSyncAt');
-  return { checked, captured, released, inboundStored };
+  // Never advance lastStatsSyncAt if Pass 1 pagination was truncated (prevents silent data loss)
+  if (!recentTruncated) {
+    await touchSyncTimestamp(db, 'lastStatsSyncAt');
+  }
+
+  return { checked, captured, released, inboundStored, truncated: recentTruncated };
 }
 
 export async function cleanupExpiredSessionsAndOldWebhooks(
@@ -1377,47 +1582,94 @@ export async function cleanupExpiredSessionsAndOldWebhooks(
 }
 
 export async function expireStaleHolds(db: Database): Promise<{ expiredCount: number }> {
-  const now = new Date();
-  // Never expire an in-flight 'sending' row that was claimed within the last 3 minutes
-  const sendingGraceCutoff = new Date(now.getTime() - 3 * 60 * 1000);
-
-  const stale = await db
-    .select({
-      id: outgoingMessages.id,
-      clientId: outgoingMessages.clientId,
-    })
-    .from(outgoingMessages)
-    .where(
-      and(
-        eq(outgoingMessages.billingStatus, 'held'),
-        inArray(outgoingMessages.status, ['queued', 'sending', 'sent']),
-        lte(outgoingMessages.expiresAt, now),
-        or(ne(outgoingMessages.status, 'sending'), lte(outgoingMessages.updatedAt, sendingGraceCutoff)),
-      ),
-    )
-    .orderBy(asc(outgoingMessages.expiresAt))
-    .limit(500);
+  const BATCH_SIZE = 200;
+  const MAX_BATCHES = 20;
+  const TIME_BUDGET_MS = 60_000;
+  const deadlineMs = Date.now() + TIME_BUDGET_MS;
 
   let expiredCount = 0;
-  for (const row of stale) {
-    const res = await releaseHold(db, {
-      clientId: row.clientId,
-      outgoingMessageId: row.id,
-      nextStatus: 'expired',
-      clientError: 'Истёк срок ожидания подтверждения доставки',
-      rawError: 'DLR TTL expired',
-    });
-    if (res.applied) {
-      expiredCount += 1;
-      await recordProcedureEvent(db, {
-        direction: 'outgoing',
+  const affectedCampaignIds = new Set<number>();
+
+  for (let batch = 0; batch < MAX_BATCHES; batch += 1) {
+    if (Date.now() >= deadlineMs) break;
+
+    const now = new Date();
+    // Never expire an in-flight 'sending' row that was claimed within the last 3 minutes
+    const sendingGraceCutoff = new Date(now.getTime() - 3 * 60 * 1000);
+
+    const stale = await db
+      .select({
+        id: outgoingMessages.id,
+        clientId: outgoingMessages.clientId,
+      })
+      .from(outgoingMessages)
+      .where(
+        and(
+          eq(outgoingMessages.billingStatus, 'held'),
+          inArray(outgoingMessages.status, ['queued', 'sending', 'sent']),
+          lte(outgoingMessages.expiresAt, now),
+          or(
+            ne(outgoingMessages.status, 'sending'),
+            lte(outgoingMessages.updatedAt, sendingGraceCutoff),
+          ),
+        ),
+      )
+      .orderBy(asc(outgoingMessages.expiresAt))
+      .limit(BATCH_SIZE);
+
+    if (stale.length === 0) break;
+
+    let appliedInBatch = 0;
+    const eventsToInsert: Array<{
+      direction: 'outgoing';
+      outgoingMessageId: string;
+      eventType: string;
+      source: string;
+      statusSummary: string;
+      rawPayload: Record<string, unknown>;
+    }> = [];
+
+    for (const row of stale) {
+      const res = await releaseHold(db, {
+        clientId: row.clientId,
         outgoingMessageId: row.id,
-        eventType: 'ttl_expired',
-        source: 'ttl_worker',
-        statusSummary: 'Истёк срок ожидания подтверждения доставки (DLR TTL), резерв возвращён',
-        rawPayload: { reason: 'DLR TTL expired', releasedKopeks: res.releasedKopeks },
+        nextStatus: 'expired',
+        clientError: 'Истёк срок ожидания подтверждения доставки',
+        rawError: 'DLR TTL expired',
+        skipCampaignRefresh: true,
       });
+      if (res.applied) {
+        expiredCount += 1;
+        appliedInBatch += 1;
+        if (res.campaignId !== null) {
+          affectedCampaignIds.add(res.campaignId);
+        }
+        eventsToInsert.push({
+          direction: 'outgoing',
+          outgoingMessageId: row.id,
+          eventType: 'ttl_expired',
+          source: 'ttl_worker',
+          statusSummary: 'Истёк срок ожидания подтверждения доставки (DLR TTL), резерв возвращён',
+          rawPayload: { reason: 'DLR TTL expired', releasedKopeks: res.releasedKopeks },
+        });
+      }
     }
+
+    if (eventsToInsert.length > 0) {
+      try {
+        await db.insert(smsProcedureEvents).values(eventsToInsert);
+      } catch (eventErr) {
+        console.error('Failed to batch-insert ttl_expired procedure events:', eventErr);
+      }
+    }
+
+    if (stale.length < BATCH_SIZE || appliedInBatch === 0) {
+      break;
+    }
+  }
+
+  for (const cid of affectedCampaignIds) {
+    await refreshCampaignStatus(db, cid);
   }
 
   await touchSyncTimestamp(db, 'lastTtlCheckAt');
@@ -1543,7 +1795,8 @@ export async function queryClientOutgoing(
       unresolved.map((u) => u.recipientNumber),
       {
         provider: filters.pstnProvider,
-        maxLiveLookups: filters.maxLivePstnLookups,
+        maxLiveLookups: filters.maxLivePstnLookups ?? LIST_MAX_LIVE_PSTN_LOOKUPS,
+        timeBudgetMs: LIST_PSTN_TIME_BUDGET_MS,
       },
     );
     const updates: Array<{ id: string; operator: string; gar: string | null }> = [];
@@ -1656,7 +1909,8 @@ export async function queryClientIncoming(
     rows.map((r) => r.msg.senderNumber),
     {
       provider: filters.pstnProvider,
-      maxLiveLookups: filters.maxLivePstnLookups,
+      maxLiveLookups: filters.maxLivePstnLookups ?? LIST_MAX_LIVE_PSTN_LOOKUPS,
+      timeBudgetMs: LIST_PSTN_TIME_BUDGET_MS,
     },
   );
 
@@ -1898,180 +2152,249 @@ export async function queryAdminSmsTasks(
   const cursor = decodeTimeTextIdCursor(filters.cursor);
   const offset = cursor ? 0 : (page - 1) * limit;
 
-  const whereParts: SQL[] = [];
-
-  if (filters.direction === 'outgoing' || filters.direction === 'incoming') {
-    whereParts.push(sql`t.kind = ${filters.direction}`);
-  }
-  if (filters.clientId && Number.isInteger(filters.clientId) && filters.clientId > 0) {
-    whereParts.push(sql`t.client_id = ${filters.clientId}`);
-  }
-  if (
+  const validStatus =
     filters.status &&
     ['queued', 'sending', 'sent', 'delivered', 'failed', 'expired', 'received'].includes(
       filters.status,
     )
-  ) {
-    whereParts.push(sql`t.status = ${filters.status}`);
+      ? filters.status
+      : undefined;
+
+  const includeOutgoing = filters.direction !== 'incoming' && validStatus !== 'received';
+  const includeIncoming =
+    filters.direction !== 'outgoing' && (!validStatus || validStatus === 'received');
+
+  if (!includeOutgoing && !includeIncoming) {
+    return {
+      items: [],
+      total: 0,
+      page: cursor ? 1 : page,
+      limit,
+      nextCursor: null,
+      hasMore: false,
+    };
   }
+
+  const clientIdFilter =
+    filters.clientId && Number.isInteger(filters.clientId) && filters.clientId > 0
+      ? filters.clientId
+      : undefined;
   const fromDate = parseDateFilterBound(filters.from, false);
-  if (fromDate) {
-    whereParts.push(sql`t.created_at >= ${fromDate}`);
-  }
   const toDate = parseDateFilterBound(filters.to, true);
+  const rawSearch = filters.search?.trim() || '';
+  const hasSearch = rawSearch.length > 0;
+  const searchPattern = hasSearch ? `%${rawSearch}%` : '';
+  const searchDigits = hasSearch ? rawSearch.replace(/\D/g, '') : '';
+  const useDigitPhoneSearch =
+    hasSearch && searchDigits.length >= 3 && !/[A-Za-zА-Яа-яЁё]/.test(rawSearch);
+  const phonePattern = useDigitPhoneSearch ? `%${searchDigits}%` : searchPattern;
+
+  const omBaseParts: SQL[] = [];
+  if (clientIdFilter !== undefined) {
+    omBaseParts.push(sql`om.client_id = ${clientIdFilter}`);
+  }
+  if (validStatus && validStatus !== 'received') {
+    omBaseParts.push(sql`om.status = ${validStatus}`);
+  }
+  if (fromDate) {
+    omBaseParts.push(sql`om.created_at >= ${fromDate}`);
+  }
   if (toDate) {
-    whereParts.push(sql`t.created_at <= ${toDate}`);
+    omBaseParts.push(sql`om.created_at <= ${toDate}`);
   }
-  if (filters.search && filters.search.trim().length > 0) {
-    const raw = filters.search.trim();
-    const pattern = `%${raw}%`;
-    const digits = raw.replace(/\D/g, '');
-    if (digits.length >= 3 && !/[A-Za-zА-Яа-яЁё]/.test(raw)) {
-      const digitPattern = `%${digits}%`;
-      whereParts.push(sql`(
-        t.sender_number ILIKE ${digitPattern}
-        OR t.recipient_number ILIKE ${digitPattern}
-        OR t.text ILIKE ${pattern}
-        OR COALESCE(t.provider_message_id, '') ILIKE ${pattern}
-        OR t.id ILIKE ${pattern}
-        OR t.client_company_name ILIKE ${pattern}
-      )`);
-    } else {
-      whereParts.push(sql`(
-        t.sender_number ILIKE ${pattern}
-        OR t.recipient_number ILIKE ${pattern}
-        OR t.text ILIKE ${pattern}
-        OR COALESCE(t.provider_message_id, '') ILIKE ${pattern}
-        OR t.id ILIKE ${pattern}
-        OR t.client_company_name ILIKE ${pattern}
-      )`);
+  if (hasSearch) {
+    omBaseParts.push(sql`(
+      om.sender_number ILIKE ${phonePattern}
+      OR om.recipient_number ILIKE ${phonePattern}
+      OR om.text ILIKE ${searchPattern}
+      OR COALESCE(om.provider_message_id, '') ILIKE ${searchPattern}
+      OR om.id::text ILIKE ${searchPattern}
+      OR cl.company_name ILIKE ${searchPattern}
+    )`);
+  }
+
+  const imBaseParts: SQL[] = [];
+  if (clientIdFilter !== undefined) {
+    imBaseParts.push(sql`im.client_id = ${clientIdFilter}`);
+  }
+  if (fromDate) {
+    imBaseParts.push(sql`im.received_at >= ${fromDate}`);
+  }
+  if (toDate) {
+    imBaseParts.push(sql`im.received_at <= ${toDate}`);
+  }
+  if (hasSearch) {
+    imBaseParts.push(sql`(
+      im.sender_number ILIKE ${phonePattern}
+      OR im.receiver_number ILIKE ${phonePattern}
+      OR im.text ILIKE ${searchPattern}
+      OR COALESCE(im.provider_message_id, '') ILIKE ${searchPattern}
+      OR im.id::text ILIKE ${searchPattern}
+      OR cl.company_name ILIKE ${searchPattern}
+    )`);
+  }
+
+  const omWhereSql =
+    omBaseParts.length > 0 ? sql`WHERE ${sql.join(omBaseParts, sql` AND `)}` : sql``;
+  const imWhereSql =
+    imBaseParts.length > 0 ? sql`WHERE ${sql.join(imBaseParts, sql` AND `)}` : sql``;
+
+  // Skip COUNT(*) on cursor pagination pages to avoid repeated full scans during infinite scroll
+  let total = 0;
+  if (!cursor) {
+    const countPromises: Array<Promise<number>> = [];
+    if (includeOutgoing) {
+      countPromises.push(
+        db
+          .execute(
+            hasSearch
+              ? sql`
+                  SELECT COUNT(*)::int AS total
+                  FROM outgoing_messages om
+                  INNER JOIN clients cl ON cl.id = om.client_id
+                  ${omWhereSql}
+                `
+              : sql`
+                  SELECT COUNT(*)::int AS total
+                  FROM outgoing_messages om
+                  ${omWhereSql}
+                `,
+          )
+          .then((r) => Number((r.rows[0] as { total?: number } | undefined)?.total ?? 0)),
+      );
     }
+    if (includeIncoming) {
+      countPromises.push(
+        db
+          .execute(
+            hasSearch
+              ? sql`
+                  SELECT COUNT(*)::int AS total
+                  FROM incoming_messages im
+                  INNER JOIN clients cl ON cl.id = im.client_id
+                  ${imWhereSql}
+                `
+              : sql`
+                  SELECT COUNT(*)::int AS total
+                  FROM incoming_messages im
+                  ${imWhereSql}
+                `,
+          )
+          .then((r) => Number((r.rows[0] as { total?: number } | undefined)?.total ?? 0)),
+      );
+    }
+    const counts = await Promise.all(countPromises);
+    total = counts.reduce((acc, n) => acc + n, 0);
   }
 
-  const whereSql =
-    whereParts.length > 0 ? sql`WHERE ${sql.join(whereParts, sql` AND `)}` : sql``;
-  const dataWhereParts = cursor
+  const omDataParts = cursor
     ? [
-        ...whereParts,
-        sql`(t.created_at, t.id) < (${cursor.ts}::timestamptz, ${cursor.id}::text)`,
+        ...omBaseParts,
+        sql`om.created_at <= ${cursor.ts}::timestamptz`,
+        sql`(om.created_at, om.id::text) < (${cursor.ts}::timestamptz, ${cursor.id}::text)`,
       ]
-    : whereParts;
-  const dataWhereSql =
-    dataWhereParts.length > 0 ? sql`WHERE ${sql.join(dataWhereParts, sql` AND `)}` : sql``;
+    : omBaseParts;
+  const imDataParts = cursor
+    ? [
+        ...imBaseParts,
+        sql`im.received_at <= ${cursor.ts}::timestamptz`,
+        sql`(im.received_at, im.id::text) < (${cursor.ts}::timestamptz, ${cursor.id}::text)`,
+      ]
+    : imBaseParts;
 
-  const cteSql = sql`
-    WITH unified_tasks AS (
-      SELECT
-        'outgoing'::text AS kind,
-        om.id::text AS id,
-        om.client_id,
-        cl.company_name AS client_company_name,
-        om.campaign_id,
-        cp.name AS campaign_name,
-        om.sender_number,
-        om.recipient_number,
-        om.recipient_operator,
-        om.recipient_gar,
-        om.text,
-        COALESCE(om.actual_pdu, om.estimated_pdu) AS pdu,
-        om.status::text AS status,
-        om.billing_status::text AS billing_status,
-        om.held_kopeks,
-        om.charged_kopeks,
-        om.provider_message_id,
-        om.provider_error_raw,
-        (
-          SELECT COUNT(*)::int
-          FROM sms_procedure_events spe
-          WHERE spe.outgoing_message_id = om.id
-        ) AS events_count,
-        (
-          EXISTS (
-            SELECT 1
-            FROM sms_procedure_events spe
-            WHERE spe.outgoing_message_id = om.id
-              AND spe.extra_fields IS NOT NULL
-          )
-          OR (
-            om.provider_message_id IS NOT NULL
-            AND EXISTS (
-              SELECT 1
-              FROM provider_webhook_logs pwl
-              WHERE pwl.processed = FALSE
-                AND pwl.provider_message_ids @> ARRAY[om.provider_message_id]::text[]
-            )
-          )
-        ) AS has_undocumented_data,
-        om.created_at
-      FROM outgoing_messages om
-      INNER JOIN clients cl ON cl.id = om.client_id
-      LEFT JOIN campaigns cp ON cp.id = om.campaign_id
+  const omDataWhereSql =
+    omDataParts.length > 0 ? sql`WHERE ${sql.join(omDataParts, sql` AND `)}` : sql``;
+  const imDataWhereSql =
+    imDataParts.length > 0 ? sql`WHERE ${sql.join(imDataParts, sql` AND `)}` : sql``;
 
-      UNION ALL
+  const branchLimit = limit + 1 + offset;
 
-      SELECT
-        'incoming'::text AS kind,
-        im.id::text AS id,
-        im.client_id,
-        cl.company_name AS client_company_name,
-        NULL::integer AS campaign_id,
-        NULL::varchar AS campaign_name,
-        im.sender_number,
-        im.receiver_number AS recipient_number,
-        NULL::text AS recipient_operator,
-        NULL::text AS recipient_gar,
-        im.text,
-        im.pdu,
-        'received'::text AS status,
-        NULL::text AS billing_status,
-        0::bigint AS held_kopeks,
-        0::bigint AS charged_kopeks,
-        im.provider_message_id,
-        NULL::text AS provider_error_raw,
-        (
-          SELECT COUNT(*)::int
-          FROM sms_procedure_events spe
-          WHERE spe.incoming_message_id = im.id
-        ) AS events_count,
-        (
-          EXISTS (
-            SELECT 1
-            FROM sms_procedure_events spe
-            WHERE spe.incoming_message_id = im.id
-              AND spe.extra_fields IS NOT NULL
-          )
-          OR EXISTS (
-            SELECT 1
-            FROM provider_webhook_logs pwl
-            WHERE pwl.processed = FALSE
-              AND pwl.provider_message_ids @> ARRAY[im.provider_message_id]::text[]
-          )
-        ) AS has_undocumented_data,
-        im.received_at AS created_at
-      FROM incoming_messages im
-      INNER JOIN clients cl ON cl.id = im.client_id
-    )
+  const outgoingBranchSql = sql`
+    SELECT
+      'outgoing'::text AS kind,
+      om.id::text AS id,
+      om.client_id,
+      cl.company_name AS client_company_name,
+      om.campaign_id,
+      cp.name AS campaign_name,
+      om.sender_number,
+      om.recipient_number,
+      om.recipient_operator,
+      om.recipient_gar,
+      om.text,
+      COALESCE(om.actual_pdu, om.estimated_pdu) AS pdu,
+      om.status::text AS status,
+      om.billing_status::text AS billing_status,
+      om.held_kopeks,
+      om.charged_kopeks,
+      om.provider_message_id,
+      om.provider_error_raw,
+      om.created_at,
+      to_char(om.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+    FROM outgoing_messages om
+    INNER JOIN clients cl ON cl.id = om.client_id
+    LEFT JOIN campaigns cp ON cp.id = om.campaign_id
+    ${omDataWhereSql}
+    ORDER BY om.created_at DESC, om.id::text DESC
+    LIMIT ${branchLimit}
   `;
 
-  const countRes = await db.execute(sql`
-    ${cteSql}
-    SELECT COUNT(*)::int AS total
-    FROM unified_tasks t
-    ${whereSql}
-  `);
-  const total = Number((countRes.rows[0] as { total?: number } | undefined)?.total ?? 0);
-
-  const dataRes = await db.execute(sql`
-    ${cteSql}
+  const incomingBranchSql = sql`
     SELECT
-      t.*,
-      to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
-    FROM unified_tasks t
-    ${dataWhereSql}
-    ORDER BY t.created_at DESC, t.id DESC
-    LIMIT ${limit + 1}
-    OFFSET ${offset}
-  `);
+      'incoming'::text AS kind,
+      im.id::text AS id,
+      im.client_id,
+      cl.company_name AS client_company_name,
+      NULL::integer AS campaign_id,
+      NULL::varchar AS campaign_name,
+      im.sender_number,
+      im.receiver_number AS recipient_number,
+      NULL::text AS recipient_operator,
+      NULL::text AS recipient_gar,
+      im.text,
+      im.pdu,
+      'received'::text AS status,
+      NULL::text AS billing_status,
+      0::bigint AS held_kopeks,
+      0::bigint AS charged_kopeks,
+      im.provider_message_id,
+      NULL::text AS provider_error_raw,
+      im.received_at AS created_at,
+      to_char(im.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+    FROM incoming_messages im
+    INNER JOIN clients cl ON cl.id = im.client_id
+    ${imDataWhereSql}
+    ORDER BY im.received_at DESC, im.id::text DESC
+    LIMIT ${branchLimit}
+  `;
+
+  let dataQuery: SQL;
+  if (includeOutgoing && includeIncoming) {
+    dataQuery = sql`
+      SELECT * FROM (
+        (${outgoingBranchSql})
+        UNION ALL
+        (${incomingBranchSql})
+      ) t
+      ORDER BY t.created_at DESC, t.id DESC
+      LIMIT ${limit + 1}
+      OFFSET ${offset}
+    `;
+  } else if (includeOutgoing) {
+    dataQuery = sql`
+      SELECT * FROM (${outgoingBranchSql}) t
+      OFFSET ${offset}
+      LIMIT ${limit + 1}
+    `;
+  } else {
+    dataQuery = sql`
+      SELECT * FROM (${incomingBranchSql}) t
+      OFFSET ${offset}
+      LIMIT ${limit + 1}
+    `;
+  }
+
+  const dataRes = await db.execute(dataQuery);
 
   const rawRows = dataRes.rows as Array<{
     kind: AdminSmsTaskKind;
@@ -2092,8 +2415,6 @@ export async function queryAdminSmsTasks(
     charged_kopeks: number | string;
     provider_message_id: string | null;
     provider_error_raw: string | null;
-    events_count: number | string;
-    has_undocumented_data: boolean;
     created_at: Date | string;
     cursor_ts: string;
   }>;
@@ -2103,34 +2424,124 @@ export async function queryAdminSmsTasks(
   const lastRow = pageRows[pageRows.length - 1];
   const nextCursor = hasMore && lastRow ? encodeTimeIdCursor(lastRow.cursor_ts, lastRow.id) : null;
 
-  const items: AdminSmsTaskDto[] = pageRows.map((r) => ({
-    kind: r.kind,
-    id: r.id,
-    clientId: Number(r.client_id),
-    clientCompanyName: r.client_company_name,
-    campaignId: r.campaign_id !== null ? Number(r.campaign_id) : null,
-    campaignName: r.campaign_name ?? null,
-    senderNumber: r.sender_number,
-    senderOperator: null,
-    senderGar: null,
-    recipientNumber: r.recipient_number,
-    recipientOperator: r.recipient_operator ?? null,
-    recipientGar: r.recipient_gar ?? null,
-    text: r.text,
-    pdu: Number(r.pdu),
-    status: r.status,
-    billingStatus: r.billing_status ?? null,
-    heldKopeks: Number(r.held_kopeks),
-    chargedKopeks: Number(r.charged_kopeks),
-    providerMessageId: r.provider_message_id ?? null,
-    providerErrorRaw: r.provider_error_raw ?? null,
-    eventsCount: Number(r.events_count ?? 0),
-    hasUndocumentedData: Boolean(r.has_undocumented_data),
-    createdAt:
-      r.created_at instanceof Date
-        ? r.created_at.toISOString()
-        : new Date(r.created_at).toISOString(),
-  }));
+  // Compute events_count and has_undocumented_data ONLY for the limited page rows (<= 200 rows)
+  const pageOutgoingIds = pageRows.filter((r) => r.kind === 'outgoing').map((r) => r.id);
+  const pageIncomingIds = pageRows
+    .filter((r) => r.kind === 'incoming')
+    .map((r) => Number(r.id))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  const pageProviderIds = Array.from(
+    new Set(pageRows.map((r) => r.provider_message_id).filter((id): id is string => Boolean(id))),
+  );
+  const pageProviderIdSet = new Set(pageProviderIds);
+
+  const outEventStats = new Map<string, { count: number; hasExtra: boolean }>();
+  const inEventStats = new Map<string, { count: number; hasExtra: boolean }>();
+  const failedWebhookPids = new Set<string>();
+
+  await Promise.all([
+    pageOutgoingIds.length > 0
+      ? db
+          .execute(sql`
+            SELECT
+              outgoing_message_id::text AS id,
+              COUNT(*)::int AS cnt,
+              BOOL_OR(extra_fields IS NOT NULL) AS has_extra
+            FROM sms_procedure_events
+            WHERE outgoing_message_id IN (${sql.join(pageOutgoingIds.map((id) => sql`${id}::uuid`), sql`, `)})
+            GROUP BY outgoing_message_id
+          `)
+          .then((res) => {
+            for (const row of res.rows as Array<{
+              id: string;
+              cnt: number | string;
+              has_extra: boolean;
+            }>) {
+              outEventStats.set(row.id, {
+                count: Number(row.cnt ?? 0),
+                hasExtra: Boolean(row.has_extra),
+              });
+            }
+          })
+      : Promise.resolve(),
+    pageIncomingIds.length > 0
+      ? db
+          .execute(sql`
+            SELECT
+              incoming_message_id::text AS id,
+              COUNT(*)::int AS cnt,
+              BOOL_OR(extra_fields IS NOT NULL) AS has_extra
+            FROM sms_procedure_events
+            WHERE incoming_message_id IN (${sql.join(pageIncomingIds.map((id) => sql`${id}::int`), sql`, `)})
+            GROUP BY incoming_message_id
+          `)
+          .then((res) => {
+            for (const row of res.rows as Array<{
+              id: string;
+              cnt: number | string;
+              has_extra: boolean;
+            }>) {
+              inEventStats.set(row.id, {
+                count: Number(row.cnt ?? 0),
+                hasExtra: Boolean(row.has_extra),
+              });
+            }
+          })
+      : Promise.resolve(),
+    pageProviderIds.length > 0
+      ? db
+          .execute(sql`
+            SELECT DISTINCT pid
+            FROM provider_webhook_logs pwl,
+                 LATERAL unnest(pwl.provider_message_ids) AS pid
+            WHERE pwl.processed = FALSE
+              AND pwl.provider_message_ids && ARRAY[${sql.join(pageProviderIds.map((id) => sql`${id}`), sql`, `)}]::text[]
+          `)
+          .then((res) => {
+            for (const row of res.rows as Array<{ pid: string }>) {
+              if (pageProviderIdSet.has(row.pid)) {
+                failedWebhookPids.add(row.pid);
+              }
+            }
+          })
+      : Promise.resolve(),
+  ]);
+
+  const items: AdminSmsTaskDto[] = pageRows.map((r) => {
+    const stat = r.kind === 'outgoing' ? outEventStats.get(r.id) : inEventStats.get(r.id);
+    const hasUndoc =
+      Boolean(stat?.hasExtra) ||
+      Boolean(r.provider_message_id && failedWebhookPids.has(r.provider_message_id));
+
+    return {
+      kind: r.kind,
+      id: r.id,
+      clientId: Number(r.client_id),
+      clientCompanyName: r.client_company_name,
+      campaignId: r.campaign_id !== null ? Number(r.campaign_id) : null,
+      campaignName: r.campaign_name ?? null,
+      senderNumber: r.sender_number,
+      senderOperator: null,
+      senderGar: null,
+      recipientNumber: r.recipient_number,
+      recipientOperator: r.recipient_operator ?? null,
+      recipientGar: r.recipient_gar ?? null,
+      text: r.text,
+      pdu: Number(r.pdu),
+      status: r.status,
+      billingStatus: r.billing_status ?? null,
+      heldKopeks: Number(r.held_kopeks),
+      chargedKopeks: Number(r.charged_kopeks),
+      providerMessageId: r.provider_message_id ?? null,
+      providerErrorRaw: r.provider_error_raw ?? null,
+      eventsCount: stat?.count ?? 0,
+      hasUndocumentedData: hasUndoc,
+      createdAt:
+        r.created_at instanceof Date
+          ? r.created_at.toISOString()
+          : new Date(r.created_at).toISOString(),
+    };
+  });
 
   const unresolvedOutgoing = items.filter(
     (item) => item.kind === 'outgoing' && !item.recipientOperator,
@@ -2144,6 +2555,8 @@ export async function queryAdminSmsTasks(
   if (phonesToLookup.length > 0) {
     const carrierMap = await lookupPhoneCarriersBatch(db, phonesToLookup, {
       provider: filters.pstnProvider,
+      maxLiveLookups: LIST_MAX_LIVE_PSTN_LOOKUPS,
+      timeBudgetMs: LIST_PSTN_TIME_BUDGET_MS,
     });
     const outgoingUpdates: Array<{ id: string; operator: string; gar: string | null }> = [];
     for (const item of unresolvedOutgoing) {
@@ -2265,41 +2678,70 @@ export async function getAdminSmsTaskDetail(
             .limit(50)
         : [];
 
-    // Safely query pg-boss queue job(s) if pgboss schema is initialized
+    // Safely query pg-boss queue & archive job(s) filtered by name = 'sms.send' if pgboss schema is initialized
     let queueJobs: AdminQueueJobDto[] = [];
     try {
-      const jobRes = await db.execute(sql`
-        SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
-        FROM pgboss.job
-        WHERE data->>'messageId' = ${msg.id}
-        ORDER BY created_on DESC
-        LIMIT 10
+      const bossTablesRes = await db.execute(sql`
+        SELECT
+          to_regclass('pgboss.job')::text AS job_tbl,
+          to_regclass('pgboss.archive')::text AS archive_tbl
       `);
-      queueJobs = (
-        jobRes.rows as Array<{
-          id: string;
-          name: string;
-          state: string;
-          retry_count: number;
-          retry_limit: number;
-          created_on: Date | string | null;
-          started_on: Date | string | null;
-          completed_on: Date | string | null;
-          data: unknown;
-          output: unknown;
-        }>
-      ).map((j) => ({
-        id: j.id,
-        name: j.name,
-        state: j.state,
-        retryCount: Number(j.retry_count ?? 0),
-        retryLimit: Number(j.retry_limit ?? 0),
-        createdOn: j.created_on ? new Date(j.created_on).toISOString() : null,
-        startedOn: j.started_on ? new Date(j.started_on).toISOString() : null,
-        completedOn: j.completed_on ? new Date(j.completed_on).toISOString() : null,
-        data: j.data,
-        output: j.output,
-      }));
+      const bossTables = bossTablesRes.rows[0] as
+        | { job_tbl?: string | null; archive_tbl?: string | null }
+        | undefined;
+
+      const jobBranches: SQL[] = [];
+      if (bossTables?.job_tbl) {
+        jobBranches.push(sql`
+          SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
+          FROM pgboss.job
+          WHERE name = 'sms.send'
+            AND data->>'messageId' = ${msg.id}
+        `);
+      }
+      if (bossTables?.archive_tbl) {
+        jobBranches.push(sql`
+          SELECT id::text, name, state::text, retry_count, retry_limit, created_on, started_on, completed_on, data, output
+          FROM pgboss.archive
+          WHERE name = 'sms.send'
+            AND data->>'messageId' = ${msg.id}
+        `);
+      }
+
+      if (jobBranches.length > 0) {
+        const jobRes = await db.execute(sql`
+          SELECT * FROM (
+            ${sql.join(jobBranches, sql` UNION ALL `)}
+          ) qj
+          ORDER BY created_on DESC
+          LIMIT 10
+        `);
+        queueJobs = (
+          jobRes.rows as Array<{
+            id: string;
+            name: string;
+            state: string;
+            retry_count: number;
+            retry_limit: number;
+            created_on: Date | string | null;
+            started_on: Date | string | null;
+            completed_on: Date | string | null;
+            data: unknown;
+            output: unknown;
+          }>
+        ).map((j) => ({
+          id: j.id,
+          name: j.name,
+          state: j.state,
+          retryCount: Number(j.retry_count ?? 0),
+          retryLimit: Number(j.retry_limit ?? 0),
+          createdOn: j.created_on ? new Date(j.created_on).toISOString() : null,
+          startedOn: j.started_on ? new Date(j.started_on).toISOString() : null,
+          completedOn: j.completed_on ? new Date(j.completed_on).toISOString() : null,
+          data: j.data,
+          output: j.output,
+        }));
+      }
     } catch {
       queueJobs = [];
     }

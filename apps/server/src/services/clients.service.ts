@@ -13,7 +13,7 @@ import {
   incomingMessages,
   outgoingMessages,
 } from '../db/schema.js';
-import { notFound } from '../lib/errors.js';
+import { conflict, notFound } from '../lib/errors.js';
 import { clearClientUploads } from './sms.service.js';
 
 export interface DeleteClientResult extends AdminDeleteClientResponse {
@@ -137,6 +137,22 @@ export async function deleteClientCompletely(
       throw notFound('Клиент не найден');
     }
 
+    // Refuse deletion while any outgoing SMS for this client is actively in-flight ('sending')
+    const sendingCheckRes = await tx.execute(sql`
+      SELECT COUNT(*)::int AS cnt
+      FROM outgoing_messages
+      WHERE client_id = ${clientId}
+        AND status = 'sending'
+    `);
+    const sendingCount = Number(
+      (sendingCheckRes.rows[0] as { cnt?: number | string } | undefined)?.cnt ?? 0,
+    );
+    if (sendingCount > 0) {
+      throw conflict(
+        'Нельзя удалить клиента пока есть SMS в процессе отправки. Подождите несколько секунд и повторите.',
+      );
+    }
+
     // 1. Delete all client sessions (regular + admin impersonation)
     const deletedSessionsRes = await tx.execute(sql`
       DELETE FROM sessions
@@ -171,11 +187,11 @@ export async function deleteClientCompletely(
     `);
     const procedureEvents = deletedEventsRes.rowCount ?? 0;
 
-    // 4. Delete raw provider webhook logs referencing any provider_message_id belonging to this client
+    // 4. Safely delete raw provider webhook logs belonging EXCLUSIVELY to this client
+    // (never delete shared batch webhook logs containing provider_message_ids of other clients)
     const deletedWebhooksRes = await tx.execute(sql`
-      DELETE FROM provider_webhook_logs pwl
-      WHERE EXISTS (
-        SELECT 1
+      WITH client_pids AS (
+        SELECT DISTINCT provider_message_id AS pid
         FROM (
           SELECT provider_message_id
           FROM outgoing_messages
@@ -188,13 +204,38 @@ export async function deleteClientCompletely(
           WHERE client_id = ${clientId}
             AND provider_message_id IS NOT NULL
             AND length(provider_message_id) >= 4
-        ) pids
-        WHERE pwl.provider_message_ids @> ARRAY[pids.provider_message_id]::text[]
-           OR (
-             cardinality(pwl.provider_message_ids) = 0
-             AND strpos(pwl.raw_body, pids.provider_message_id) > 0
-           )
+        ) s
+      ),
+      client_pid_arr AS (
+        SELECT COALESCE(ARRAY_AGG(pid::text), ARRAY[]::text[]) AS arr
+        FROM client_pids
       )
+      DELETE FROM provider_webhook_logs pwl
+      USING client_pid_arr cpa
+      WHERE cardinality(cpa.arr) > 0
+        AND (
+          (
+            cardinality(pwl.provider_message_ids) > 0
+            AND pwl.provider_message_ids <@ cpa.arr
+          )
+          OR (
+            cardinality(pwl.provider_message_ids) = 0
+            AND EXISTS (
+              SELECT 1
+              FROM client_pids cp
+              WHERE length(cp.pid) >= 8
+                AND strpos(pwl.raw_body, cp.pid) > 0
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM outgoing_messages other_om
+              WHERE other_om.client_id <> ${clientId}
+                AND other_om.provider_message_id IS NOT NULL
+                AND length(other_om.provider_message_id) >= 8
+                AND strpos(pwl.raw_body, other_om.provider_message_id) > 0
+            )
+          )
+        )
     `);
     const webhookLogs = deletedWebhooksRes.rowCount ?? 0;
 
@@ -212,9 +253,10 @@ export async function deleteClientCompletely(
     if (bossCheck?.job_tbl) {
       const delJobs = await tx.execute(sql`
         DELETE FROM pgboss.job
-        WHERE data->>'messageId' IN (
-          SELECT id::text FROM outgoing_messages WHERE client_id = ${clientId}
-        )
+        WHERE name = 'sms.send'
+          AND data->>'messageId' IN (
+            SELECT id::text FROM outgoing_messages WHERE client_id = ${clientId}
+          )
       `);
       queueJobs += delJobs.rowCount ?? 0;
     }
@@ -222,9 +264,10 @@ export async function deleteClientCompletely(
     if (bossCheck?.archive_tbl) {
       const delArchive = await tx.execute(sql`
         DELETE FROM pgboss.archive
-        WHERE data->>'messageId' IN (
-          SELECT id::text FROM outgoing_messages WHERE client_id = ${clientId}
-        )
+        WHERE name = 'sms.send'
+          AND data->>'messageId' IN (
+            SELECT id::text FROM outgoing_messages WHERE client_id = ${clientId}
+          )
       `);
       queueJobs += delArchive.rowCount ?? 0;
     }

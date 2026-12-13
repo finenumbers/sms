@@ -1,3 +1,6 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import { isPrivateOrReservedIp } from '../lib/ip.js';
 import type { SystemSettingsDto, UpdateSystemSettingsRequest } from '@finenumbers/shared';
 import { eq } from 'drizzle-orm';
 import { getConfig } from '../config.js';
@@ -6,6 +9,88 @@ import { systemSettings, type SystemSettingsRow } from '../db/schema.js';
 import { getProviderRegistry, type ProviderRegistry } from '../integrations/runexis/factory.js';
 import { encryptSecret, generateRandomToken } from '../lib/crypto.js';
 import { badRequest } from '../lib/errors.js';
+
+export { isPrivateOrReservedIp };
+
+export async function validateRunexisBaseUrl(
+  rawUrl: string,
+  options: { strict?: boolean; resolveDns?: boolean } = {},
+): Promise<{ normalized: string; origin: string }> {
+  const strict = options.strict ?? getConfig().NODE_ENV !== 'test';
+  const resolveDns = options.resolveDns ?? strict;
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw badRequest('Некорректный Base URL для Runexis DIDAPI');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw badRequest('Base URL не должен содержать учётные данные');
+  }
+
+  if (strict) {
+    if (parsed.protocol !== 'https:') {
+      throw badRequest('Base URL для Runexis DIDAPI должен использовать протокол https://');
+    }
+  } else if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw badRequest('Некорректный Base URL для Runexis DIDAPI');
+  }
+
+  const rawHost = parsed.hostname.trim().replace(/\.+$/, '').toLowerCase();
+  const unbracketedHost = rawHost.replace(/^\[|\]$/g, '');
+
+  if (!unbracketedHost) {
+    throw badRequest('Некорректный Base URL для Runexis DIDAPI');
+  }
+
+  if (strict) {
+    if (
+      unbracketedHost === 'localhost' ||
+      unbracketedHost.endsWith('.localhost') ||
+      unbracketedHost.endsWith('.local') ||
+      unbracketedHost.endsWith('.internal') ||
+      unbracketedHost.endsWith('.localdomain') ||
+      unbracketedHost === 'metadata' ||
+      unbracketedHost === 'metadata.google.internal'
+    ) {
+      throw badRequest('Запрещено указывать локальные или внутренние адреса для Runexis Base URL');
+    }
+
+    if (net.isIP(unbracketedHost)) {
+      if (isPrivateOrReservedIp(unbracketedHost)) {
+        throw badRequest('Запрещено указывать приватные, loopback или metadata IP-адреса');
+      }
+    } else {
+      // Reject single-label internal Docker/hostnames (e.g. postgres, redis) and numeric IP encodings
+      if (!unbracketedHost.includes('.') || /^(?:0x[0-9a-f]+|\d+)$/i.test(unbracketedHost)) {
+        throw badRequest('Укажите публичное доменное имя для Runexis Base URL');
+      }
+
+      if (resolveDns) {
+        try {
+          const resolved = await dns.lookup(unbracketedHost, { all: true });
+          for (const entry of resolved) {
+            if (isPrivateOrReservedIp(entry.address)) {
+              throw badRequest(
+                'Домен Runexis Base URL указывает на приватный или локальный IP-адрес',
+              );
+            }
+          }
+        } catch (err) {
+          if (err instanceof Error && 'statusCode' in err) {
+            throw err;
+          }
+          // Ignore transient DNS lookup failures (e.g. offline env) when hostname syntax is valid
+        }
+      }
+    }
+  }
+
+  return { normalized: trimmed, origin: parsed.origin };
+}
 
 export type AdminSystemSettingsView = SystemSettingsDto & {
   lastTtlCheckAt?: string | null;
@@ -143,19 +228,20 @@ export async function updateAdminSettings(
   };
 
   let shouldClearAuthCache = false;
+  let hostOriginChanged = false;
 
   if (input.runexisBaseUrl !== undefined) {
-    const trimmed = input.runexisBaseUrl.trim().replace(/\/+$/, '');
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        throw new Error('protocol');
+    const { normalized, origin } = await validateRunexisBaseUrl(input.runexisBaseUrl);
+    patch.runexisBaseUrl = normalized;
+    if (normalized !== current.runexisBaseUrl) {
+      shouldClearAuthCache = true;
+      try {
+        const currentOrigin = new URL(current.runexisBaseUrl).origin;
+        hostOriginChanged = origin !== currentOrigin;
+      } catch {
+        hostOriginChanged = true;
       }
-    } catch {
-      throw badRequest('Некорректный Base URL для Runexis DIDAPI');
     }
-    patch.runexisBaseUrl = trimmed;
-    if (trimmed !== current.runexisBaseUrl) shouldClearAuthCache = true;
   }
 
   if (input.runexisEmail !== undefined) {
@@ -163,11 +249,16 @@ export async function updateAdminSettings(
     if (patch.runexisEmail !== current.runexisEmail) shouldClearAuthCache = true;
   }
 
+  const hasNewPassword = input.runexisPassword !== undefined && input.runexisPassword.length > 0;
   if (input.clearRunexisPassword) {
     patch.runexisPasswordEncrypted = null;
     shouldClearAuthCache = true;
-  } else if (input.runexisPassword !== undefined && input.runexisPassword.length > 0) {
-    patch.runexisPasswordEncrypted = encryptSecret(input.runexisPassword);
+  } else if (hasNewPassword) {
+    patch.runexisPasswordEncrypted = encryptSecret(input.runexisPassword!);
+    shouldClearAuthCache = true;
+  } else if (hostOriginChanged && current.runexisPasswordEncrypted) {
+    // Prevent credential exfiltration to a different host: require re-entering the password on host change
+    patch.runexisPasswordEncrypted = null;
     shouldClearAuthCache = true;
   }
 

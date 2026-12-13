@@ -44,17 +44,28 @@ const POSITIVE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (PSTN updates daily at 
 const NEGATIVE_TTL_MS = 60 * 60 * 1000; // 1 hour
 const MAX_MEMORY_RANGES = 10_000;
 const MAX_NEGATIVE_ENTRIES = 10_000;
+const PSTN_CIRCUIT_FAILURE_THRESHOLD = 5;
+const PSTN_CIRCUIT_OPEN_MS = 60_000;
+const DEFAULT_BATCH_TIME_BUDGET_MS = 4_000;
 
 const rangesByAbc = new Map<string, CachedRangeEntry[]>();
 let totalMemoryRanges = 0;
 const negativeByPhone10 = new Map<string, number>();
 const inFlightByPhone10 = new Map<string, Promise<PstnRangeMatch | null>>();
+let consecutiveUpstreamFailures = 0;
+let circuitOpenUntilMs = 0;
 
 export function resetPstnMemoryCacheForTests(): void {
   rangesByAbc.clear();
   totalMemoryRanges = 0;
   negativeByPhone10.clear();
   inFlightByPhone10.clear();
+  consecutiveUpstreamFailures = 0;
+  circuitOpenUntilMs = 0;
+}
+
+function isCircuitOpen(nowMs: number = Date.now()): boolean {
+  return circuitOpenUntilMs > nowMs;
 }
 
 function getFromMemoryCache(
@@ -214,12 +225,16 @@ async function fetchUpstreamDeduplicated(
   if (memHit) return memHit;
   if (isNegativelyCached(parsed.phone10, nowMs)) return null;
 
+  if (isCircuitOpen(nowMs)) return null;
+
   const existing = inFlightByPhone10.get(parsed.phone10);
   if (existing) return existing;
 
   const promise = (async (): Promise<PstnRangeMatch | null> => {
     try {
       const match = await provider.lookupByNational10(parsed.phone10);
+      consecutiveUpstreamFailures = 0;
+      circuitOpenUntilMs = 0;
       const doneMs = Date.now();
       if (match) {
         putInMemoryCache(match, doneMs);
@@ -229,6 +244,10 @@ async function fetchUpstreamDeduplicated(
       putNegativeCache(parsed.phone10, doneMs);
       return null;
     } catch {
+      consecutiveUpstreamFailures += 1;
+      if (consecutiveUpstreamFailures >= PSTN_CIRCUIT_FAILURE_THRESHOLD) {
+        circuitOpenUntilMs = Date.now() + PSTN_CIRCUIT_OPEN_MS;
+      }
       // Transient upstream failure: do NOT store in negative cache, degrade gracefully
       return null;
     } finally {
@@ -245,6 +264,7 @@ export interface LookupCarrierOptions {
   cacheOnly?: boolean;
   concurrency?: number;
   maxLiveLookups?: number;
+  timeBudgetMs?: number;
 }
 
 export async function lookupPhoneCarrier(
@@ -390,14 +410,34 @@ export async function lookupPhoneCarriersBatch(
     }
   }
 
-  // Upstream PSTN live lookup with bounded concurrency
-  if (allowLive && unresolved.length > 0 && unresolved.length <= maxLiveLookups) {
+  // Upstream PSTN live lookup with bounded count (slice), circuit-breaker, and time budget
+  const toLookup =
+    allowLive && unresolved.length > 0 && !isCircuitOpen()
+      ? Number.isFinite(maxLiveLookups)
+        ? unresolved.slice(0, Math.max(0, Math.floor(maxLiveLookups)))
+        : unresolved
+      : [];
+  const skipped = toLookup.length < unresolved.length ? unresolved.slice(toLookup.length) : [];
+
+  if (toLookup.length > 0) {
+    const timeBudgetMs = Math.max(100, options.timeBudgetMs ?? DEFAULT_BATCH_TIME_BUDGET_MS);
+    const deadlineMs = Date.now() + timeBudgetMs;
     let cursor = 0;
-    const workers = Array.from({ length: Math.min(concurrency, unresolved.length) }, async () => {
+    const workers = Array.from({ length: Math.min(concurrency, toLookup.length) }, async () => {
       while (true) {
         const idx = cursor++;
-        if (idx >= unresolved.length) break;
-        const item = unresolved[idx];
+        if (idx >= toLookup.length) break;
+        const item = toLookup[idx];
+        if (Date.now() >= deadlineMs || isCircuitOpen()) {
+          result.set(item.normalized, {
+            phone: item.normalized,
+            direction: 'ru',
+            operator: null,
+            garTerritory: null,
+            found: false,
+          });
+          continue;
+        }
         const match = await fetchUpstreamDeduplicated(db, item, provider);
         result.set(item.normalized, {
           phone: item.normalized,
@@ -409,16 +449,16 @@ export async function lookupPhoneCarriersBatch(
       }
     });
     await Promise.all(workers);
-  } else {
-    for (const item of unresolved) {
-      result.set(item.normalized, {
-        phone: item.normalized,
-        direction: 'ru',
-        operator: null,
-        garTerritory: null,
-        found: false,
-      });
-    }
+  }
+
+  for (const item of skipped) {
+    result.set(item.normalized, {
+      phone: item.normalized,
+      direction: 'ru',
+      operator: null,
+      garTerritory: null,
+      found: false,
+    });
   }
 
   return result;

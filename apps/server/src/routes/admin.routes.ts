@@ -10,7 +10,7 @@ import type {
   ProviderWebhookLogDto,
   TestConnectionResponse,
 } from '@finenumbers/shared';
-import { and, desc, eq, gte, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, isNull, sql } from 'drizzle-orm';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Database } from '../db/client.js';
@@ -21,6 +21,7 @@ import {
   clients,
   clientUsers,
   providerWebhookLogs,
+  sessions,
   tariffs,
 } from '../db/schema.js';
 import type { PstnLookupProvider } from '../integrations/pstn/pstn-client.js';
@@ -35,6 +36,7 @@ import {
   CLIENT_SESSION_COOKIE,
   getAdminAuthContext,
   impersonateClient,
+  logAdminAudit,
   setSessionCookie,
   type AdminAuthContext,
 } from '../services/auth.service.js';
@@ -90,8 +92,11 @@ const createClientSchema = z.object({
   companyName: z.string().trim().min(1, 'Введите название компании').max(255),
   contactName: z.string().trim().min(1, 'Введите контактное лицо').max(255),
   tariffId: z.coerce.number().int().positive('Выберите тариф'),
-  email: z.string().trim().email('Введите корректный email'),
-  password: z.string().min(8, 'Пароль должен содержать минимум 8 символов'),
+  email: z.string().trim().email('Введите корректный email').max(255),
+  password: z
+    .string()
+    .min(8, 'Пароль должен содержать минимум 8 символов')
+    .max(128, 'Пароль слишком длинный (максимум 128 символов)'),
   fullName: z.string().trim().max(255).optional(),
   numbers: z.array(z.string()).optional(),
   initialBalanceKopeks: z.number().int().min(0).optional().default(0),
@@ -107,8 +112,16 @@ const updateClientSchema = z.object({
 
 const resetPasswordSchema = z.object({
   userId: z.coerce.number().int().positive().optional(),
-  password: z.string().min(8, 'Пароль должен содержать минимум 8 символов').optional(),
-  newPassword: z.string().min(8, 'Пароль должен содержать минимум 8 символов').optional(),
+  password: z
+    .string()
+    .min(8, 'Пароль должен содержать минимум 8 символов')
+    .max(128, 'Пароль слишком длинный (максимум 128 символов)')
+    .optional(),
+  newPassword: z
+    .string()
+    .min(8, 'Пароль должен содержать минимум 8 символов')
+    .max(128, 'Пароль слишком длинный (максимум 128 символов)')
+    .optional(),
 });
 
 const assignNumbersSchema = z.object({
@@ -361,7 +374,8 @@ export function registerAdminRoutes(
       const users = await db
         .select()
         .from(clientUsers)
-        .where(eq(clientUsers.clientId, clientId));
+        .where(eq(clientUsers.clientId, clientId))
+        .orderBy(asc(clientUsers.id));
 
       if (users.length === 0) {
         throw notFound('У клиента нет пользователей');
@@ -376,12 +390,36 @@ export function registerAdminRoutes(
       }
 
       const passwordHash = await hashPassword(rawPassword);
-      await db
-        .update(clientUsers)
-        .set({ passwordHash })
-        .where(eq(clientUsers.id, targetUser.id));
+      const adminAuth = request.adminAuth!;
 
-      return { ok: true, userId: targetUser.id };
+      const revokedSessions = await db.transaction(async (tx) => {
+        await tx
+          .update(clientUsers)
+          .set({ passwordHash })
+          .where(eq(clientUsers.id, targetUser.id));
+
+        const deletedSessions = await tx
+          .delete(sessions)
+          .where(and(eq(sessions.actorType, 'client'), eq(sessions.actorId, targetUser.id)))
+          .returning({ id: sessions.id });
+
+        await logAdminAudit(tx, {
+          adminId: adminAuth.admin.id,
+          action: 'client_password_reset',
+          targetClientId: clientId,
+          targetClientUserId: targetUser.id,
+          ipAddress: request.ip,
+          userAgent: request.headers['user-agent'] ?? null,
+          details: {
+            targetUserEmail: targetUser.email,
+            revokedSessions: deletedSessions.length,
+          },
+        });
+
+        return deletedSessions.length;
+      });
+
+      return { ok: true, userId: targetUser.id, revokedSessions };
     });
 
     adminScope.put('/api/admin/clients/:id/numbers', async (request) => {
@@ -604,7 +642,7 @@ export function registerAdminRoutes(
     });
 
     adminScope.post('/api/admin/numbers/sync', async () => {
-      const res = await syncNumbersFromProvider(db, registry);
+      const res = await syncNumbersFromProvider(db, registry, { pstnProvider });
       return {
         ok: true,
         synced: res.syncedCount,

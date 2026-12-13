@@ -361,34 +361,70 @@ export async function markOutgoingSentAndAdjustHold(
 }
 
 export async function refreshCampaignStatus(db: Database, campaignId: number): Promise<void> {
-  const countsRes = await db.execute(sql`
-    SELECT
-      COUNT(*) FILTER (WHERE status IN ('queued', 'sending', 'sent'))::int AS pending_count,
-      COUNT(*) FILTER (WHERE status = 'delivered')::int AS delivered_count,
-      COUNT(*) FILTER (WHERE status IN ('failed', 'expired'))::int AS failed_count
-    FROM outgoing_messages
-    WHERE campaign_id = ${campaignId}
+  await db.execute(sql`
+    UPDATE campaigns c
+    SET
+      status = CASE
+        WHEN EXISTS (
+          SELECT 1
+          FROM outgoing_messages om
+          WHERE om.campaign_id = c.id
+            AND om.status IN ('failed', 'expired')
+        ) THEN 'partial'
+        WHEN EXISTS (
+          SELECT 1
+          FROM outgoing_messages om
+          WHERE om.campaign_id = c.id
+            AND om.status = 'delivered'
+        ) THEN 'completed'
+        ELSE 'partial'
+      END,
+      completed_at = COALESCE(c.completed_at, NOW())
+    WHERE c.id = ${campaignId}
+      AND c.status = 'processing'
+      AND NOT EXISTS (
+        SELECT 1
+        FROM outgoing_messages om
+        WHERE om.campaign_id = c.id
+          AND om.status IN ('queued', 'sending', 'sent')
+      )
   `);
+}
 
-  const row = countsRes.rows[0] as
-    | { pending_count: number; delivered_count: number; failed_count: number }
-    | undefined;
-
-  if (!row || Number(row.pending_count) > 0) {
-    return;
-  }
-
-  const deliveredCount = Number(row.delivered_count);
-  const failedCount = Number(row.failed_count);
-  const nextStatus = failedCount > 0 ? 'partial' : deliveredCount > 0 ? 'completed' : 'partial';
-
-  await db
-    .update(campaigns)
-    .set({
-      status: nextStatus,
-      completedAt: new Date(),
-    })
-    .where(eq(campaigns.id, campaignId));
+/**
+ * Sweeper that finalizes any campaigns stuck in 'processing' when all of their
+ * outgoing messages have already reached terminal states (e.g. after a crash
+ * between hold capture/release and refreshCampaignStatus).
+ */
+export async function finalizeStuckProcessingCampaigns(db: Database): Promise<number> {
+  const res = await db.execute(sql`
+    UPDATE campaigns c
+    SET
+      status = CASE
+        WHEN EXISTS (
+          SELECT 1
+          FROM outgoing_messages om
+          WHERE om.campaign_id = c.id
+            AND om.status IN ('failed', 'expired')
+        ) THEN 'partial'
+        WHEN EXISTS (
+          SELECT 1
+          FROM outgoing_messages om
+          WHERE om.campaign_id = c.id
+            AND om.status = 'delivered'
+        ) THEN 'completed'
+        ELSE 'partial'
+      END,
+      completed_at = COALESCE(c.completed_at, NOW())
+    WHERE c.status = 'processing'
+      AND NOT EXISTS (
+        SELECT 1
+        FROM outgoing_messages om
+        WHERE om.campaign_id = c.id
+          AND om.status IN ('queued', 'sending', 'sent')
+      )
+  `);
+  return Number(res.rowCount ?? 0);
 }
 
 export async function captureHold(
@@ -398,6 +434,7 @@ export async function captureHold(
     outgoingMessageId: string;
     actualPdu?: number;
     deliveredAt?: Date;
+    skipCampaignRefresh?: boolean;
   },
 ): Promise<{ applied: boolean; chargedKopeks: number; campaignId: number | null }> {
   const result = await db.transaction(async (tx) => {
@@ -527,7 +564,7 @@ export async function captureHold(
     return { applied: true, chargedKopeks: charge, campaignId };
   });
 
-  if (result.applied && result.campaignId !== null) {
+  if (result.applied && result.campaignId !== null && !params.skipCampaignRefresh) {
     await refreshCampaignStatus(db, result.campaignId);
   }
 
@@ -544,6 +581,7 @@ export async function releaseHold(
     rawError?: string | null;
     providerSent?: boolean;
     providerDelivered?: boolean;
+    skipCampaignRefresh?: boolean;
   },
 ): Promise<{ applied: boolean; releasedKopeks: number; campaignId: number | null }> {
   const result = await db.transaction(async (tx) => {
@@ -655,7 +693,7 @@ export async function releaseHold(
     return { applied: true, releasedKopeks: releaseAmount, campaignId };
   });
 
-  if (result.applied && result.campaignId !== null) {
+  if (result.applied && result.campaignId !== null && !params.skipCampaignRefresh) {
     await refreshCampaignStatus(db, result.campaignId);
   }
 

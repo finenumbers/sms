@@ -18,8 +18,11 @@ import { badRequest, tooManyRequests, unauthorized } from '../lib/errors.js';
 import { clearLoginPairLimit, consumeLoginAttempt } from '../lib/rate-limit.js';
 
 const loginSchema = z.object({
-  email: z.string().email('Введите корректный email'),
-  password: z.string().min(1, 'Введите пароль'),
+  email: z.string().email('Введите корректный email').max(255),
+  password: z
+    .string()
+    .min(1, 'Введите пароль')
+    .max(128, 'Пароль слишком длинный (максимум 128 символов)'),
 });
 
 export function registerAuthRoutes(app: FastifyInstance, db: Database): void {

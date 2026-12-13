@@ -31,6 +31,8 @@ export const CLIENT_SESSION_COOKIE = 'fn_client_sid';
 export const ADMIN_SESSION_COOKIE = 'fn_admin_sid';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const IMPERSONATION_TTL_MS = 2 * 60 * 60 * 1000;
+// Constant-time dummy scrypt hash used when a login email does not exist to equalize timing
+const DUMMY_PASSWORD_HASH = `scrypt:00000000000000000000000000000000:${'00'.repeat(64)}`;
 
 export interface ClientAuthContext extends ClientMeResponse {
   sessionId: string;
@@ -57,7 +59,7 @@ export function setSessionCookie(
 }
 
 export async function logAdminAudit(
-  db: Database,
+  db: Pick<Database, 'insert'>,
   params: {
     adminId: number | null;
     action: string;
@@ -130,6 +132,7 @@ export async function loginClient(
     .limit(1);
 
   if (rows.length === 0) {
+    await verifyPassword(password, DUMMY_PASSWORD_HASH);
     throw unauthorized('Неверный email или пароль', 'INVALID_CREDENTIALS');
   }
 
@@ -215,6 +218,7 @@ export async function loginAdmin(
     .limit(1);
 
   if (rows.length === 0) {
+    await verifyPassword(password, DUMMY_PASSWORD_HASH);
     throw unauthorized('Неверный email или пароль', 'INVALID_CREDENTIALS');
   }
 
@@ -273,119 +277,121 @@ export async function impersonateClient(
   companyName: string;
   targetUserId: number;
 }> {
-  const now = new Date();
+  return db.transaction(async (tx) => {
+    const now = new Date();
 
-  // Re-verify parent admin session is still live in DB
-  const [parentSession] = await db
-    .select({
-      id: sessions.id,
-      expiresAt: sessions.expiresAt,
-      adminActive: admins.isActive,
-    })
-    .from(sessions)
-    .innerJoin(admins, eq(sessions.actorId, admins.id))
-    .where(
-      and(
-        eq(sessions.id, params.adminAuth.sessionId),
-        eq(sessions.actorType, 'admin'),
-        eq(sessions.actorId, params.adminAuth.admin.id),
-        gt(sessions.expiresAt, now),
-      ),
-    )
-    .limit(1);
-
-  if (!parentSession || !parentSession.adminActive) {
-    throw unauthorized('Сессия администратора недействительна');
-  }
-
-  const [client] = await db
-    .select()
-    .from(clients)
-    .where(eq(clients.id, params.clientId))
-    .limit(1);
-
-  if (!client) {
-    throw notFound('Клиент не найден');
-  }
-
-  if (!client.isActive) {
-    throw badRequest('Нельзя открыть кабинет заблокированного клиента — сначала активируйте его');
-  }
-
-  const users = await db
-    .select()
-    .from(clientUsers)
-    .where(and(eq(clientUsers.clientId, client.id), eq(clientUsers.isActive, true)))
-    .orderBy(asc(clientUsers.id))
-    .limit(1);
-
-  if (users.length === 0) {
-    throw badRequest('У клиента нет активных пользователей для входа в кабинет');
-  }
-
-  const targetUser = users[0];
-
-  // Revoke any previous impersonation sessions issued by this admin session
-  await db
-    .delete(sessions)
-    .where(eq(sessions.impersonatorSessionId, params.adminAuth.sessionId));
-
-  // If the browser already holds an impersonation client cookie, revoke it as well
-  if (params.currentClientRawToken) {
-    const existingHash = hashToken(params.currentClientRawToken);
-    const [existingSession] = await db
-      .select({ id: sessions.id, impersonatedByAdminId: sessions.impersonatedByAdminId })
+    // Re-verify parent admin session is still live in DB
+    const [parentSession] = await tx
+      .select({
+        id: sessions.id,
+        expiresAt: sessions.expiresAt,
+        adminActive: admins.isActive,
+      })
       .from(sessions)
-      .where(eq(sessions.id, existingHash))
+      .innerJoin(admins, eq(sessions.actorId, admins.id))
+      .where(
+        and(
+          eq(sessions.id, params.adminAuth.sessionId),
+          eq(sessions.actorType, 'admin'),
+          eq(sessions.actorId, params.adminAuth.admin.id),
+          gt(sessions.expiresAt, now),
+        ),
+      )
       .limit(1);
-    if (existingSession?.impersonatedByAdminId !== null) {
-      await db.delete(sessions).where(eq(sessions.id, existingHash));
+
+    if (!parentSession || !parentSession.adminActive) {
+      throw unauthorized('Сессия администратора недействительна');
     }
-  }
 
-  const rawToken = generateRandomToken(32);
-  const sessionHash = hashToken(rawToken);
-  const csrfToken = generateRandomToken(24);
-  const maxExpiresMs = Math.min(
-    Date.now() + IMPERSONATION_TTL_MS,
-    parentSession.expiresAt.getTime(),
-  );
-  const expiresAt = new Date(Math.max(Date.now() + 60_000, maxExpiresMs));
-  const maxAgeSec = Math.max(60, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
+    const [client] = await tx
+      .select()
+      .from(clients)
+      .where(eq(clients.id, params.clientId))
+      .limit(1);
 
-  // Intentionally does NOT update client_users.lastLoginAt
-  await db.insert(sessions).values({
-    id: sessionHash,
-    actorType: 'client',
-    actorId: targetUser.id,
-    csrfToken,
-    impersonatedByAdminId: params.adminAuth.admin.id,
-    impersonatorSessionId: params.adminAuth.sessionId,
-    expiresAt,
-  });
+    if (!client) {
+      throw notFound('Клиент не найден');
+    }
 
-  await logAdminAudit(db, {
-    adminId: params.adminAuth.admin.id,
-    action: 'impersonate_start',
-    targetClientId: client.id,
-    targetClientUserId: targetUser.id,
-    ipAddress: params.ipAddress,
-    userAgent: params.userAgent,
-    details: {
-      companyName: client.companyName,
-      targetUserEmail: targetUser.email,
+    if (!client.isActive) {
+      throw badRequest('Нельзя открыть кабинет заблокированного клиента — сначала активируйте его');
+    }
+
+    const users = await tx
+      .select()
+      .from(clientUsers)
+      .where(and(eq(clientUsers.clientId, client.id), eq(clientUsers.isActive, true)))
+      .orderBy(asc(clientUsers.id))
+      .limit(1);
+
+    if (users.length === 0) {
+      throw badRequest('У клиента нет активных пользователей для входа в кабинет');
+    }
+
+    const targetUser = users[0];
+
+    // Revoke any previous impersonation sessions issued by this admin session
+    await tx
+      .delete(sessions)
+      .where(eq(sessions.impersonatorSessionId, params.adminAuth.sessionId));
+
+    // If the browser already holds an impersonation client cookie, revoke it as well
+    if (params.currentClientRawToken) {
+      const existingHash = hashToken(params.currentClientRawToken);
+      const [existingSession] = await tx
+        .select({ id: sessions.id, impersonatedByAdminId: sessions.impersonatedByAdminId })
+        .from(sessions)
+        .where(eq(sessions.id, existingHash))
+        .limit(1);
+      if (existingSession && existingSession.impersonatedByAdminId !== null) {
+        await tx.delete(sessions).where(eq(sessions.id, existingHash));
+      }
+    }
+
+    const rawToken = generateRandomToken(32);
+    const sessionHash = hashToken(rawToken);
+    const csrfToken = generateRandomToken(24);
+    const maxExpiresMs = Math.min(
+      Date.now() + IMPERSONATION_TTL_MS,
+      parentSession.expiresAt.getTime(),
+    );
+    const expiresAt = new Date(Math.max(Date.now() + 60_000, maxExpiresMs));
+    const maxAgeSec = Math.max(60, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
+
+    // Intentionally does NOT update client_users.lastLoginAt
+    await tx.insert(sessions).values({
+      id: sessionHash,
+      actorType: 'client',
+      actorId: targetUser.id,
+      csrfToken,
+      impersonatedByAdminId: params.adminAuth.admin.id,
+      impersonatorSessionId: params.adminAuth.sessionId,
+      expiresAt,
+    });
+
+    await logAdminAudit(tx, {
+      adminId: params.adminAuth.admin.id,
+      action: 'impersonate_start',
+      targetClientId: client.id,
+      targetClientUserId: targetUser.id,
+      ipAddress: params.ipAddress,
+      userAgent: params.userAgent,
+      details: {
+        companyName: client.companyName,
+        targetUserEmail: targetUser.email,
+        expiresAt: expiresAt.toISOString(),
+      },
+    });
+
+    return {
+      rawToken,
+      maxAgeSec,
       expiresAt: expiresAt.toISOString(),
-    },
+      clientId: client.id,
+      companyName: client.companyName,
+      targetUserId: targetUser.id,
+    };
   });
-
-  return {
-    rawToken,
-    maxAgeSec,
-    expiresAt: expiresAt.toISOString(),
-    clientId: client.id,
-    companyName: client.companyName,
-    targetUserId: targetUser.id,
-  };
 }
 
 export async function logoutByRawToken(db: Database, rawToken?: string): Promise<void> {

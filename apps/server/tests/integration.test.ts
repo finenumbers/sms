@@ -4155,8 +4155,68 @@ describe.skipIf(!dbReady)('Finenumbers Backend Integration Tests (PostgreSQL)', 
       captureHold(db, { clientId: client.id, outgoingMessageId: freshSending.id }),
       deleteClientCompletely(db, client.id),
     ]);
-    expect(delConcurrent.status).toBe('fulfilled');
-    // captureHold either succeeded before deletion or returned applied:false after deletion, never 40P01 deadlock
+    // Deletion is refused (409) while a message is actively 'sending'; otherwise it serializes
+    // cleanly with captureHold. Either way: never a 40P01 deadlock.
+    if (delConcurrent.status === 'rejected') {
+      expect((delConcurrent.reason as { statusCode?: number }).statusCode).toBe(409);
+    }
     expect(capConcurrent.status).toBe('fulfilled');
+  });
+  it('25. Wave 2: webhook secret redaction, password reset revokes sessions with audit, runexisBaseUrl validation, orphan requeue', async () => {
+    const { client, email, password } = await seedTestClientFixture(50000);
+    const adminAuth = await loginAsAdmin();
+    const clientAuth = await loginAsClient(email, password);
+    const [settingsRow] = await db.select().from(systemSettings).limit(1);
+
+    // 1. Webhook path/headers never persist the secret
+    const hookRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/hooks/delivery/${settingsRow.webhookSecret}`,
+      headers: { referer: `https://x.test/api/hooks/delivery/${settingsRow.webhookSecret}` },
+      payload: { id: 'unknown-provider-id', delivered: true },
+    });
+    expect(hookRes.statusCode).toBe(200);
+    const logs = await db.select().from(providerWebhookLogs);
+    expect(logs.length).toBeGreaterThan(0);
+    for (const log of logs) {
+      expect(log.path).toContain('[REDACTED]');
+      expect(JSON.stringify(log.headers)).not.toContain(settingsRow.webhookSecret);
+      expect(log.path).not.toContain(settingsRow.webhookSecret);
+    }
+
+    // 2. Password reset revokes the client's sessions and writes an audit record
+    const resetRes = await instance!.app.inject({
+      method: 'POST',
+      url: `/api/admin/clients/${client.id}/reset-password`,
+      headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+      payload: { password: 'BrandNewPass123!' },
+    });
+    expect(resetRes.statusCode).toBe(200);
+    expect(resetRes.json().revokedSessions).toBeGreaterThanOrEqual(1);
+    const meAfter = await instance!.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: clientAuth.cookie },
+    });
+    expect(meAfter.statusCode).toBe(401);
+    const audits = await db.select().from(adminAuditLogs);
+    expect(audits.some((a) => a.action === 'client_password_reset')).toBe(true);
+
+    // 3. Over-long password rejected
+    const longLogin = await instance!.app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email, password: 'x'.repeat(500) },
+    });
+    expect(longLogin.statusCode).toBe(400);
+
+    // 4. Settings: base URL with credentials rejected
+    const badUrl = await instance!.app.inject({
+      method: 'PUT',
+      url: '/api/admin/settings',
+      headers: { cookie: adminAuth.cookie, 'x-csrf-token': adminAuth.csrfToken },
+      payload: { runexisBaseUrl: 'https://user:pw@didapi.runexis.ru' },
+    });
+    expect(badUrl.statusCode).toBe(400);
   });
 });

@@ -65,6 +65,7 @@ export class LiveRunexisClient implements SmsProviderClient {
 
   private tokenState: TokenState | null = null;
   private refreshInFlight: Promise<string> | null = null;
+  private authGeneration = 0;
 
   constructor(options: LiveRunexisOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -74,11 +75,12 @@ export class LiveRunexisClient implements SmsProviderClient {
   }
 
   public clearAuthCache(): void {
+    this.authGeneration += 1;
     this.tokenState = null;
     this.refreshInFlight = null;
   }
 
-  private async login(): Promise<TokenState> {
+  private async login(expectedGeneration: number): Promise<TokenState> {
     if (!this.email || !this.password) {
       throw new RunexisApiError(400, 'Не заданы email или пароль для Runexis DIDAPI');
     }
@@ -106,11 +108,16 @@ export class LiveRunexisClient implements SmsProviderClient {
         Date.parse(data.refresh_token_expire) || Date.now() + 24 * 60 * 60 * 1000,
       tokenExpireIso: data.token_expire,
     };
-    this.tokenState = state;
+    if (this.authGeneration === expectedGeneration) {
+      this.tokenState = state;
+    }
     return state;
   }
 
-  private async refreshToken(currentRefreshToken: string): Promise<TokenState> {
+  private async refreshToken(
+    currentRefreshToken: string,
+    expectedGeneration: number,
+  ): Promise<TokenState> {
     const res = await this.rawFetch<{
       token: string;
       refresh_token: string;
@@ -134,7 +141,9 @@ export class LiveRunexisClient implements SmsProviderClient {
         Date.parse(data.refresh_token_expire) || Date.now() + 24 * 60 * 60 * 1000,
       tokenExpireIso: data.token_expire,
     };
-    this.tokenState = state;
+    if (this.authGeneration === expectedGeneration) {
+      this.tokenState = state;
+    }
     return state;
   }
 
@@ -150,29 +159,62 @@ export class LiveRunexisClient implements SmsProviderClient {
       return this.refreshInFlight;
     }
 
-    this.refreshInFlight = (async () => {
+    const gen = this.authGeneration;
+    let inflight!: Promise<string>;
+    inflight = (async () => {
       try {
+        const snapshot = this.tokenState;
         if (
           !forceRelogin &&
-          this.tokenState &&
-          this.tokenState.refreshToken &&
-          this.tokenState.refreshTokenExpireMs - safetyWindowMs > Date.now()
+          snapshot &&
+          snapshot.refreshToken &&
+          snapshot.refreshTokenExpireMs - safetyWindowMs > Date.now()
         ) {
           try {
-            const refreshed = await this.refreshToken(this.tokenState.refreshToken);
+            const refreshed = await this.refreshToken(snapshot.refreshToken, gen);
             return refreshed.token;
           } catch {
             // Fall back to fresh login if refresh failed
           }
         }
-        const loggedIn = await this.login();
+        const loggedIn = await this.login(gen);
         return loggedIn.token;
       } finally {
-        this.refreshInFlight = null;
+        if (this.refreshInFlight === inflight) {
+          this.refreshInFlight = null;
+        }
       }
     })();
 
-    return this.refreshInFlight;
+    this.refreshInFlight = inflight;
+    return inflight;
+  }
+
+  private async reloginIfStale(usedToken: string | undefined): Promise<string> {
+    const safetyWindowMs = 60_000;
+
+    // If another concurrent request already rotated the token, reuse the fresh token
+    if (
+      this.tokenState &&
+      this.tokenState.token !== usedToken &&
+      this.tokenState.tokenExpireMs - safetyWindowMs > Date.now()
+    ) {
+      return this.tokenState.token;
+    }
+
+    // If a refresh/login is already in flight, wait for it before initiating another
+    if (this.refreshInFlight) {
+      const nextToken = await this.refreshInFlight;
+      if (nextToken && nextToken !== usedToken) {
+        return nextToken;
+      }
+    }
+
+    if (this.tokenState && this.tokenState.token === usedToken) {
+      this.tokenState = null;
+    }
+
+    return this.getValidToken(true);
   }
 
   private async rawFetch<T>(
@@ -196,9 +238,10 @@ export class LiveRunexisClient implements SmsProviderClient {
       'Content-Type': 'application/json',
     };
 
+    let usedToken: string | undefined;
     if (useAuth) {
-      const token = await this.getValidToken(false);
-      headers.Authorization = `Bearer ${token}`;
+      usedToken = await this.getValidToken(false);
+      headers.Authorization = `Bearer ${usedToken}`;
     }
 
     const controller = new AbortController();
@@ -223,8 +266,7 @@ export class LiveRunexisClient implements SmsProviderClient {
       }
 
       if (response.status === 401 && useAuth && !opts.retried) {
-        this.tokenState = null;
-        await this.getValidToken(true);
+        await this.reloginIfStale(usedToken);
         return this.rawFetch<T>(method, path, { ...opts, retried: true });
       }
 

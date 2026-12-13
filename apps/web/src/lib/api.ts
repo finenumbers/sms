@@ -33,6 +33,31 @@ export interface ApiRequestOptions {
   signal?: AbortSignal;
 }
 
+function sanitizeNonJsonErrorText(status: number, contentType: string, rawText: string): string {
+  const trimmed = rawText.trim();
+  const looksLikeHtml =
+    contentType.toLowerCase().includes('text/html') ||
+    /^\s*<(?:!doctype|html|head|body|title|h1|h2|p|div|center)\b/i.test(trimmed);
+
+  if (!trimmed || looksLikeHtml || trimmed.length > 240) {
+    if (status === 413) {
+      return 'Размер загружаемых данных превышает допустимый лимит';
+    }
+    if (status === 429) {
+      return 'Слишком много запросов. Повторите попытку чуть позже';
+    }
+    if (status === 502 || status === 503) {
+      return 'Сервис временно недоступен. Повторите попытку позже';
+    }
+    if (status === 504) {
+      return 'Превышено время ожидания ответа сервера';
+    }
+    return `Ошибка сервера (${status})`;
+  }
+
+  return trimmed;
+}
+
 export async function apiRequest<T>(url: string, options: ApiRequestOptions = {}): Promise<T> {
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = {
@@ -74,7 +99,11 @@ export async function apiRequest<T>(url: string, options: ApiRequestOptions = {}
     payload = await response.json().catch(() => null);
   } else {
     const text = await response.text().catch(() => '');
-    payload = text ? { message: text } : null;
+    if (!response.ok) {
+      payload = { message: sanitizeNonJsonErrorText(response.status, contentType, text) };
+    } else {
+      payload = text ? { message: text } : null;
+    }
   }
 
   if (!response.ok) {

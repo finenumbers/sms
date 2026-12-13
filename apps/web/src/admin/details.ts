@@ -244,12 +244,12 @@ function renderTaskDetailHtml(detail: AdminSmsTaskDetailDto): string {
                 }
                 ${
                   e.rawPayload !== null && e.rawPayload !== undefined
-                    ? `<details class="fn-details" open><summary>Полный JSON события</summary><pre class="fn-pre-box" style="margin-top:8px">${escapeHtml(prettyJson(e.rawPayload))}</pre></details>`
+                    ? `<details class="fn-details" data-detail-key="event-json-${e.id}" open><summary>Полный JSON события</summary><pre class="fn-pre-box" style="margin-top:8px">${escapeHtml(prettyJson(e.rawPayload))}</pre></details>`
                     : ''
                 }
                 ${
                   e.rawText
-                    ? `<details class="fn-details" style="margin-top:6px"><summary>Сырой текст тела (rawBody)</summary><pre class="fn-pre-box" style="margin-top:8px">${escapeHtml(e.rawText)}</pre></details>`
+                    ? `<details class="fn-details" data-detail-key="event-raw-${e.id}" style="margin-top:6px"><summary>Сырой текст тела (rawBody)</summary><pre class="fn-pre-box" style="margin-top:8px">${escapeHtml(e.rawText)}</pre></details>`
                     : ''
                 }
               </div>
@@ -274,7 +274,7 @@ function renderTaskDetailHtml(detail: AdminSmsTaskDetailDto): string {
                   <span class="fn-field-hint tabular">${escapeHtml(formatDateTime(w.createdAt))}</span>
                 </div>
                 ${w.processingError ? `<div class="fn-field-hint" style="color:var(--fn-danger);margin-bottom:6px">${escapeHtml(w.processingError)}</div>` : ''}
-                <details class="fn-details" ${w.parsedOk ? '' : 'open'}>
+                <details class="fn-details" data-detail-key="webhook-${w.id}" ${w.parsedOk ? '' : 'open'}>
                   <summary>Полный payload и заголовки</summary>
                   <pre class="fn-pre-box" style="margin-top:8px">${escapeHtml(prettyJson({ headers: w.headers, payload: w.payload }))}</pre>
                 </details>
@@ -452,7 +452,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
               <span>По дату</span>
               <input type="date" id="adm-out-to" />
             </label>
-            <label class="fn-field" style="flex:1 1 220px;max-width:340px">
+            <label class="fn-field fn-field--search">
               <span>Поиск (номер, текст, ID, клиент)</span>
               <input type="search" id="adm-out-search" placeholder="+7 (999)…, текст или sms_id" />
             </label>
@@ -502,7 +502,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
               <span>По дату</span>
               <input type="date" id="adm-in-to" />
             </label>
-            <label class="fn-field" style="flex:1 1 220px;max-width:340px">
+            <label class="fn-field fn-field--search">
               <span>Поиск (номер, текст, ID, клиент)</span>
               <input type="search" id="adm-in-search" placeholder="+7 (999)…, текст или sms_id" />
             </label>
@@ -568,6 +568,8 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
   let modalPoller: AutoRefreshController | null = null;
   let detailOpenSeq = 0;
   let detailAbort: AbortController | null = null;
+  let destroyed = false;
+  let clientsReqSeq = 0;
 
   let appliedOutgoingFilters = {
     clientId: '',
@@ -685,13 +687,28 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
         if (nextSig !== lastDetailSig) {
           const bodyEl = dialogEl.querySelector<HTMLElement>('.fn-dialog-body');
           const prevScrollTop = bodyEl?.scrollTop ?? 0;
+          const prevDetailsOpen = new Map<string, boolean>();
+          if (isBackground && bodyEl) {
+            bodyEl.querySelectorAll<HTMLDetailsElement>('details[data-detail-key]').forEach((d) => {
+              const key = d.dataset.detailKey;
+              if (key) prevDetailsOpen.set(key, d.open);
+            });
+          }
           lastDetailSig = nextSig;
           openDialog('admin-dialog', title, renderTaskDetailHtml(detail));
           if (isBackground && bodyEl) {
+            if (prevDetailsOpen.size > 0) {
+              bodyEl.querySelectorAll<HTMLDetailsElement>('details[data-detail-key]').forEach((d) => {
+                const key = d.dataset.detailKey;
+                if (key && prevDetailsOpen.has(key)) {
+                  d.open = prevDetailsOpen.get(key)!;
+                }
+              });
+            }
             bodyEl.scrollTop = prevScrollTop;
           }
           if (isBackground) {
-            void outgoingTable.refresh(true);
+            void outgoingTable.refresh(true).catch(() => {});
           }
         }
 
@@ -737,10 +754,13 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
   };
 
   const loadClients = async () => {
+    if (destroyed) return;
+    const seq = ++clientsReqSeq;
     try {
       const res = await apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>(
         '/api/admin/clients',
       );
+      if (destroyed || seq !== clientsReqSeq) return;
       const list = Array.isArray(res) ? res : res.items ?? [];
       const optionsHtml = `<option value="">Все клиенты</option>${list
         .map((c) => `<option value="${c.id}">${escapeHtml(c.companyName)}</option>`)
@@ -927,7 +947,7 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     fastIntervalMs: 4_000,
     idleIntervalMs: 12_000,
     watchVisibilityEl: panelOutgoing,
-    isHot: () => outgoingTable.getItems().some((t) => isPendingTask(t)),
+    isHot: () => outgoingTable.getLiveItems().some((t) => isPendingTask(t)),
   });
 
   const incomingPoller = createAutoRefresh({
@@ -971,7 +991,9 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     syncOutgoingFiltersFromInputs();
     void outgoingTable
       .reset({ showLoading: true })
-      .catch(() => {})
+      .catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Не удалось загрузить исходящие SMS', 'danger');
+      })
       .then(() => outgoingPoller.reschedule());
   };
   outApplyBtn.addEventListener('click', applyOutgoing);
@@ -992,7 +1014,9 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     syncIncomingFiltersFromInputs();
     void incomingTable
       .reset({ showLoading: true })
-      .catch(() => {})
+      .catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Не удалось загрузить входящие SMS', 'danger');
+      })
       .then(() => incomingPoller.reschedule());
   };
   inApplyBtn.addEventListener('click', applyIncoming);
@@ -1011,12 +1035,16 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     if (activeTab === 'incoming') {
       void incomingTable
         .reset({ showLoading: false })
-        .catch(() => {})
+        .catch((err) => {
+          showToast(err instanceof ApiError ? err.message : 'Не удалось обновить входящие SMS', 'danger');
+        })
         .then(() => incomingPoller.reschedule());
     } else {
       void outgoingTable
         .reset({ showLoading: false })
-        .catch(() => {})
+        .catch((err) => {
+          showToast(err instanceof ApiError ? err.message : 'Не удалось обновить исходящие SMS', 'danger');
+        })
         .then(() => outgoingPoller.reschedule());
     }
   });
@@ -1028,6 +1056,8 @@ export function mountAdminDetails(container: HTMLElement, _ctx: AdminAppContext)
     .then(() => outgoingPoller.start(false));
 
   return () => {
+    destroyed = true;
+    clientsReqSeq += 1;
     outgoingPoller.stop();
     incomingPoller.stop();
     outgoingTable.destroy();

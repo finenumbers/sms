@@ -133,7 +133,11 @@ export function buildWebhookUrls(publicBaseUrl: string, webhookSecret: string): 
 
 export function toAdminSettingsView(
   row: SystemSettingsRow,
-  providerWebhooks?: { dlrUrl?: string | null; hookUrl?: string | null },
+  providerWebhooks?: {
+    dlrUrl?: string | null;
+    hookUrl?: string | null;
+    fetchError?: string | null;
+  },
 ): AdminSystemSettingsView {
   const { dlrWebhookUrl, inboundWebhookUrl } = buildWebhookUrls(
     row.publicBaseUrl,
@@ -157,6 +161,7 @@ export function toAdminSettingsView(
       ? {
           runexisCurrentDlrUrl: providerWebhooks.dlrUrl ?? null,
           runexisCurrentHookUrl: providerWebhooks.hookUrl ?? null,
+          runexisWebhooksFetchError: providerWebhooks.fetchError ?? null,
         }
       : {}),
     lastNumbersSyncAt: row.lastNumbersSyncAt?.toISOString() ?? null,
@@ -214,7 +219,9 @@ export async function getAdminSettings(
   includeRemoteWebhooks = false,
 ): Promise<AdminSystemSettingsView> {
   const row = await getRawSettings(db);
-  let providerWebhooks: { dlrUrl?: string | null; hookUrl?: string | null } | undefined;
+  let providerWebhooks:
+    | { dlrUrl?: string | null; hookUrl?: string | null; fetchError?: string | null }
+    | undefined;
 
   if (includeRemoteWebhooks) {
     try {
@@ -223,9 +230,17 @@ export async function getAdminSettings(
       providerWebhooks = {
         dlrUrl: remote.dlrUrl ?? null,
         hookUrl: remote.hookUrl ?? null,
+        fetchError: null,
       };
-    } catch {
-      providerWebhooks = undefined;
+    } catch (err) {
+      providerWebhooks = {
+        dlrUrl: null,
+        hookUrl: null,
+        fetchError:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Не удалось получить настройки вебхуков из Runexis',
+      };
     }
   }
 

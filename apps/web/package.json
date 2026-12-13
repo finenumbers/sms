@@ -16,6 +16,7 @@
     "@knadh/oat": "1.1.0"
   },
   "devDependencies": {
+    "happy-dom": "^21.0.4",
     "typescript": "^5.8.2",
     "vite": "^6.2.2",
     "vitest": "^3.0.9"

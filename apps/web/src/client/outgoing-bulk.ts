@@ -5,6 +5,7 @@ import {
   formatKopeks,
   formatPhoneDisplay,
   renderTemplate,
+  type BulkPhoneAnalysisResult,
   type ClientCampaignDto,
   type PaginatedResponse,
   type ParsedXlsxResponse,
@@ -51,10 +52,13 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
   const hasNoNumbers = numbers.length === 0;
 
   let parsedFile: ParsedXlsxResponse | null = null;
+  let isUploading = false;
   let isLaunching = false;
   let uploadSeq = 0;
   let uploadAbort: AbortController | null = null;
   let templateDebounceTimer: number | null = null;
+  let cachedPhoneAnalysis: BulkPhoneAnalysisResult | null = null;
+  let cachedPhoneAnalysisKey = '';
 
   // Cached calculation summary used for lightweight balance-only UI updates
   let lastTotalCostKopeks = 0;
@@ -440,9 +444,9 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
             <td class="tabular">${row.seqNum}</td>
             <td class="tabular fn-phone-primary">${escapeHtml(formatPhoneDisplay(row.phone))}</td>
             <td class="fn-col-carrier" data-preview-carrier-phone="${escapeHtml(row.phone)}">${carrierHtml}</td>
-            <td class="tabular">${pduHtml}</td>
-            <td class="tabular" style="font-weight:600">${costHtml}</td>
-            <td class="fn-col-text fn-col-text--wrap">${textHtml}</td>
+            <td class="tabular" data-preview-pdu>${pduHtml}</td>
+            <td class="tabular" style="font-weight:600" data-preview-cost>${costHtml}</td>
+            <td class="fn-col-text fn-col-text--wrap" data-preview-text>${textHtml}</td>
           </tr>
         `;
       })
@@ -572,6 +576,7 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     }
 
     launchBtn.disabled =
+      isUploading ||
       isLaunching ||
       hasNoNumbers ||
       !senderSelect.value ||
@@ -582,41 +587,17 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       insufficient;
   };
 
-  const recalculateAllRows = () => {
-    clearTemplateDebounce();
-    const available = ctx.me.client.availableKopeks;
-    kpiAvail.textContent = formatKopeks(available);
-
-    if (!parsedFile) {
-      lastTotalCostKopeks = 0;
-      lastValidCount = 0;
-      lastPhoneHasBlockingIssues = false;
-      lastBlockingSummary = null;
-      lastSenderBlockedMsg = null;
-      lastHasTemplate = false;
-      launchBtn.disabled = true;
-      return;
+  const ensurePhoneAnalysis = (file: ParsedXlsxResponse, phoneCol: string): BulkPhoneAnalysisResult => {
+    const cacheKey = `${file.uploadId}\0${phoneCol}`;
+    if (cachedPhoneAnalysis && cachedPhoneAnalysisKey === cacheKey) {
+      return cachedPhoneAnalysis;
     }
 
-    const phoneCol = phoneColSelect.value;
-    const templateText = templateTextarea.value;
-    const phoneAnalysis = analyzeBulkPhoneColumn(parsedFile.rows, phoneCol);
-    const emptyRowsRemoved = parsedFile.emptyRowsRemoved ?? 0;
+    const phoneAnalysis = analyzeBulkPhoneColumn(file.rows, phoneCol, file.rowNumbers);
+    cachedPhoneAnalysis = phoneAnalysis;
+    cachedPhoneAnalysisKey = cacheKey;
 
-    let validCount = 0;
-    let totalPdu = 0;
-    let totalCostKopeks = 0;
-    const templateSkipped: TemplateSkippedRowInfo[] = [];
-    const previews: PreviewRowInfo[] = [];
-
-    const tariff = me.client.tariff;
-    const selectedSender = numbers.find((n) => n.phoneNumber === senderSelect.value) ?? null;
-    const senderBlockedMsg =
-      selectedSender && !selectedSender.smsDomOut
-        ? 'Запуск рассылки заблокирован: на выбранном номере отправителя не подключена отправка SMS по РФ.'
-        : null;
-    const maxSmsPdu = parsedFile.maxSmsPdu ?? 10;
-    const hasTemplate = templateText.trim().length > 0;
+    const emptyRowsRemoved = file.emptyRowsRemoved ?? 0;
 
     // 1. Phone validation & deduplication summary banner
     const summaryStats: string[] = [
@@ -715,6 +696,84 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     } else {
       duplicatesBox.hidden = true;
     }
+
+    return phoneAnalysis;
+  };
+
+  const patchRenderedPreviewCells = (nextPreviews: PreviewRowInfo[]): boolean => {
+    if (renderedPreviewCount === 0 || previewTbody.children.length !== renderedPreviewCount) {
+      return false;
+    }
+    if (nextPreviews.length !== allPreviews.length) {
+      return false;
+    }
+    for (let i = 0; i < renderedPreviewCount; i += 1) {
+      if (
+        nextPreviews[i].phone !== allPreviews[i].phone ||
+        nextPreviews[i].seqNum !== allPreviews[i].seqNum
+      ) {
+        return false;
+      }
+    }
+    allPreviews = nextPreviews;
+    for (let i = 0; i < renderedPreviewCount; i += 1) {
+      const tr = previewTbody.children[i] as HTMLElement | undefined;
+      if (!tr) return false;
+      const row = allPreviews[i];
+      const pduCell = tr.querySelector<HTMLElement>('[data-preview-pdu]');
+      const costCell = tr.querySelector<HTMLElement>('[data-preview-cost]');
+      const textCell = tr.querySelector<HTMLElement>('[data-preview-text]');
+      if (!pduCell || !costCell || !textCell) return false;
+      pduCell.textContent =
+        row.encoding && row.pdu !== null ? `${row.encoding} · ${row.pdu} PDU` : '—';
+      costCell.textContent = row.costKopeks !== null ? formatKopeks(row.costKopeks) : '—';
+      if (row.text !== null) {
+        textCell.textContent = row.text;
+      } else {
+        textCell.innerHTML = '<span class="fn-field-hint">Введите шаблон текста…</span>';
+      }
+    }
+    updatePreviewFooterAndCounter();
+    return true;
+  };
+
+  const recalculateAllRows = (options?: { preservePreview?: boolean }) => {
+    clearTemplateDebounce();
+    const preservePreview = options?.preservePreview === true;
+    const available = ctx.me.client.availableKopeks;
+    kpiAvail.textContent = formatKopeks(available);
+
+    if (!parsedFile) {
+      cachedPhoneAnalysis = null;
+      cachedPhoneAnalysisKey = '';
+      lastTotalCostKopeks = 0;
+      lastValidCount = 0;
+      lastPhoneHasBlockingIssues = false;
+      lastBlockingSummary = null;
+      lastSenderBlockedMsg = null;
+      lastHasTemplate = false;
+      launchBtn.disabled = true;
+      return;
+    }
+
+    const phoneCol = phoneColSelect.value;
+    const templateText = templateTextarea.value;
+    const phoneAnalysis = ensurePhoneAnalysis(parsedFile, phoneCol);
+
+    let validCount = 0;
+    let totalPdu = 0;
+    let totalCostKopeks = 0;
+    const templateSkipped: TemplateSkippedRowInfo[] = [];
+    const previews: PreviewRowInfo[] = [];
+
+    const tariff = me.client.tariff;
+    const selectedSender = numbers.find((n) => n.phoneNumber === senderSelect.value) ?? null;
+    const senderBlockedMsg =
+      selectedSender && !selectedSender.smsDomOut
+        ? 'Запуск рассылки заблокирован: на выбранном номере отправителя не подключена отправка SMS по РФ.'
+        : null;
+    const maxSmsPdu = parsedFile.maxSmsPdu ?? 10;
+    const hasTemplate = templateText.trim().length > 0;
 
     // 3. Evaluate template, PDU, cost, and full preview list on cleaned unique DEF rows (only when not blocked)
     if (!phoneAnalysis.hasBlockingIssues && !senderBlockedMsg) {
@@ -830,20 +889,40 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       skippedBox.hidden = true;
     }
 
-    // 5. Full preview table with infinite scroll (100 rows per batch)
-    resetPreviewCarrierLookup();
-    allPreviews = !phoneAnalysis.hasBlockingIssues ? previews : [];
-    renderedPreviewCount = 0;
-    previewTbody.innerHTML = '';
-    previewTableWrap.scrollTop = 0;
+    // 5. Full preview table with infinite scroll (preserve scroll & PSTN cells on template edits)
+    const nextPreviews = !phoneAnalysis.hasBlockingIssues ? previews : [];
+    const patchedInPlace =
+      preservePreview && nextPreviews.length > 0 && patchRenderedPreviewCells(nextPreviews);
 
-    if (allPreviews.length > 0) {
-      previewSection.hidden = false;
-      appendNextPreviewBatch(150);
-    } else {
-      previewSection.hidden = true;
-      previewCounter.textContent = '';
-      previewFooter.hidden = true;
+    if (!patchedInPlace) {
+      const prevScrollTop = preservePreview ? previewTableWrap.scrollTop : 0;
+      const prevRendered = preservePreview ? renderedPreviewCount : 0;
+
+      resetPreviewCarrierLookup();
+      allPreviews = nextPreviews;
+      renderedPreviewCount = 0;
+      previewTbody.innerHTML = '';
+
+      if (allPreviews.length > 0) {
+        previewSection.hidden = false;
+        const targetCount = preservePreview
+          ? Math.min(allPreviews.length, Math.max(PREVIEW_BATCH_SIZE, prevRendered))
+          : Math.min(allPreviews.length, PREVIEW_BATCH_SIZE);
+        const batch = allPreviews.slice(0, targetCount);
+        const pendingPhones: string[] = [];
+        previewTbody.insertAdjacentHTML('beforeend', renderPreviewBatchHtml(batch, pendingPhones));
+        renderedPreviewCount = batch.length;
+        updatePreviewFooterAndCounter();
+        if (pendingPhones.length > 0) {
+          enqueuePreviewCarrierLookup(pendingPhones, 150);
+        }
+        previewTableWrap.scrollTop = preservePreview ? prevScrollTop : 0;
+      } else {
+        previewTableWrap.scrollTop = 0;
+        previewSection.hidden = true;
+        previewCounter.textContent = '';
+        previewFooter.hidden = true;
+      }
     }
 
     // 6. Cache calculation state and update balance availability + launch button state
@@ -857,17 +936,52 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     updateBalanceAvailability();
   };
 
+  const clearLoadedFileState = () => {
+    clearTemplateDebounce();
+    resetPreviewCarrierLookup();
+    parsedFile = null;
+    cachedPhoneAnalysis = null;
+    cachedPhoneAnalysisKey = '';
+    allPreviews = [];
+    renderedPreviewCount = 0;
+    previewTbody.innerHTML = '';
+    previewTableWrap.scrollTop = 0;
+    previewSection.hidden = true;
+    previewCounter.textContent = '';
+    previewFooter.hidden = true;
+    editor.hidden = true;
+    phoneSummaryEl.hidden = true;
+    blockingBox.hidden = true;
+    duplicatesBox.hidden = true;
+    skippedBox.hidden = true;
+    balanceError.hidden = true;
+    lastTotalCostKopeks = 0;
+    lastValidCount = 0;
+    lastPhoneHasBlockingIssues = false;
+    lastBlockingSummary = null;
+    lastSenderBlockedMsg = null;
+    lastHasTemplate = false;
+    updateBalanceAvailability();
+  };
+
   const handleFileUpload = async (file: File) => {
+    if (isLaunching) {
+      showToast('Дождитесь завершения запуска рассылки', 'warning');
+      return;
+    }
     if (!file.name.toLowerCase().endsWith('.xlsx')) {
       showToast('Поддерживаются только файлы формата .xlsx', 'danger');
       return;
     }
 
-    clearTemplateDebounce();
     const seq = ++uploadSeq;
     uploadAbort?.abort();
     const controller = new AbortController();
     uploadAbort = controller;
+
+    // Immediately invalidate previous parsed file so a failed upload can never launch stale data
+    isUploading = true;
+    clearLoadedFileState();
 
     dropzoneTitle.textContent = `Загрузка и разбор ${file.name}…`;
     dropzoneSub.textContent = 'Пожалуйста, подождите';
@@ -883,7 +997,10 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       });
       if (seq !== uploadSeq || controller.signal.aborted) return;
 
+      isUploading = false;
       parsedFile = res;
+      cachedPhoneAnalysis = null;
+      cachedPhoneAnalysisKey = '';
       dropzoneTitle.textContent = `Загружен файл: ${res.filename}`;
       dropzoneSub.textContent = `Строк: ${res.totalRows} · Колонки: ${res.columns.join(', ')}`;
 
@@ -896,9 +1013,9 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
       editor.hidden = false;
       renderVariableChips();
-      recalculateAllRows();
+      recalculateAllRows({ preservePreview: false });
 
-      const initialCheck = analyzeBulkPhoneColumn(res.rows, res.detectedPhoneColumn);
+      const initialCheck = cachedPhoneAnalysis ?? analyzeBulkPhoneColumn(res.rows, res.detectedPhoneColumn, res.rowNumbers);
       if (initialCheck.hasBlockingIssues) {
         showToast(
           `Файл загружен, но запуск заблокирован: найдено ${initialCheck.issues.length} невалидных или не-DEF номеров`,
@@ -917,6 +1034,8 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       }
     } catch (err) {
       if (seq !== uploadSeq || controller.signal.aborted) return;
+      isUploading = false;
+      clearLoadedFileState();
       const msg = err instanceof ApiError ? err.message : 'Не удалось разобрать XLSX-файл';
       showToast(msg, 'danger');
       dropzoneTitle.textContent = 'Перетащите .xlsx файл сюда или нажмите для выбора';
@@ -925,24 +1044,37 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
       if (uploadAbort === controller) {
         uploadAbort = null;
       }
+      if (seq === uploadSeq) {
+        isUploading = false;
+        updateBalanceAvailability();
+      }
     }
   };
 
-  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('click', () => {
+    if (isLaunching) return;
+    fileInput.click();
+  });
   dropzone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
+      if (isLaunching) return;
       fileInput.click();
     }
   });
   dropzone.addEventListener('dragover', (e) => {
     e.preventDefault();
+    if (isLaunching) return;
     dropzone.classList.add('is-dragover');
   });
   dropzone.addEventListener('dragleave', () => dropzone.classList.remove('is-dragover'));
   dropzone.addEventListener('drop', (e) => {
     e.preventDefault();
     dropzone.classList.remove('is-dragover');
+    if (isLaunching) {
+      showToast('Дождитесь завершения запуска рассылки', 'warning');
+      return;
+    }
     const file = e.dataTransfer?.files?.[0];
     if (file) void handleFileUpload(file);
   });
@@ -954,14 +1086,14 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
 
   phoneColSelect.addEventListener('change', () => {
     renderVariableChips();
-    recalculateAllRows();
+    recalculateAllRows({ preservePreview: false });
   });
-  senderSelect.addEventListener('change', recalculateAllRows);
+  senderSelect.addEventListener('change', () => recalculateAllRows({ preservePreview: true }));
   templateTextarea.addEventListener('input', () => {
     clearTemplateDebounce();
     templateDebounceTimer = window.setTimeout(() => {
       templateDebounceTimer = null;
-      recalculateAllRows();
+      recalculateAllRows({ preservePreview: true });
     }, 150);
   });
 
@@ -969,27 +1101,13 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     uploadSeq += 1;
     uploadAbort?.abort();
     uploadAbort = null;
-    clearTemplateDebounce();
-    resetPreviewCarrierLookup();
-    parsedFile = null;
-    allPreviews = [];
-    renderedPreviewCount = 0;
-    previewTbody.innerHTML = '';
-    previewSection.hidden = true;
-    previewCounter.textContent = '';
-    previewFooter.hidden = true;
-    editor.hidden = true;
+    isUploading = false;
     nameInput.value = '';
     templateTextarea.value = '';
     dropzoneTitle.textContent = 'Перетащите .xlsx файл сюда или нажмите для выбора';
     dropzoneSub.textContent =
       'Первая строка — заголовки колонок (например: phone, name, code). Разрешены только российские DEF-номера (+7 9XX), дубликаты очищаются автоматически';
-    phoneSummaryEl.hidden = true;
-    blockingBox.hidden = true;
-    duplicatesBox.hidden = true;
-    skippedBox.hidden = true;
-    balanceError.hidden = true;
-    recalculateAllRows();
+    clearLoadedFileState();
   };
 
   resetBtn.addEventListener('click', resetUploadEditor);
@@ -1079,18 +1197,18 @@ export function mountOutgoingBulk(container: HTMLElement, ctx: ClientAppContext)
     watchVisibilityEl: container,
     isHot: () =>
       campaignsTable
-        .getItems()
+        .getLiveItems()
         .some((c) => c.status === 'processing' || (c.queuedCount ?? 0) + (c.sentCount ?? 0) > 0),
   });
 
   launchBtn.addEventListener('click', async () => {
     if (templateDebounceTimer !== null) {
-      recalculateAllRows();
+      recalculateAllRows({ preservePreview: true });
     }
-    if (!parsedFile || launchBtn.disabled) return;
-    const precheck = analyzeBulkPhoneColumn(parsedFile.rows, phoneColSelect.value);
+    if (!parsedFile || isUploading || isLaunching || launchBtn.disabled) return;
+    const precheck = ensurePhoneAnalysis(parsedFile, phoneColSelect.value);
     if (precheck.hasBlockingIssues) {
-      recalculateAllRows();
+      recalculateAllRows({ preservePreview: false });
       showToast(
         precheck.blockingSummary ?? 'В файле есть номера, не соответствующие формату российских DEF-номеров',
         'danger',

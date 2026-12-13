@@ -9,6 +9,7 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
   let numbers: AdminNumberDto[] = [];
   let lastNumbersSig = '';
   let requestSeq = 0;
+  let destroyed = false;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -31,7 +32,7 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
             <option value="assigned">Назначенные клиентам</option>
           </select>
         </label>
-        <label class="fn-field" style="flex:1 1 240px;max-width:360px">
+        <label class="fn-field fn-field--search">
           <span>Поиск по номеру или клиенту</span>
           <input type="search" id="num-search" placeholder="+7 (939)… или название компании" />
         </label>
@@ -79,9 +80,9 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       <tr>
         <td class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</td>
         <td style="font-weight:700">${escapeHtml(n.operator || '—')}</td>
-        <td>${escapeHtml(n.garTerritory || '—')}</td>
+        <td>${escapeHtml(n.garTerritory || n.cityName || n.regionName || '—')}</td>
         <td>
-          <span class="fn-status" data-variant="${n.blockStatus === 'active' ? 'success' : 'neutral'}">
+          <span class="fn-status" data-variant="${!n.blockStatus || n.blockStatus === 'active' ? 'success' : 'neutral'}">
             ${escapeHtml(n.blockStatus || 'active')}
           </span>
         </td>
@@ -125,12 +126,13 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
   };
 
   const fetchNumbers = async (isBackground = false) => {
+    if (destroyed) return;
     const seq = ++requestSeq;
     try {
       const res = await apiRequest<AdminNumberDto[] | { items: AdminNumberDto[] }>(
         '/api/admin/numbers',
       );
-      if (seq !== requestSeq) return;
+      if (destroyed || seq !== requestSeq) return;
       const nextNumbers = Array.isArray(res) ? res : res.items ?? [];
       const nextSig = JSON.stringify(
         nextNumbers.map((n) => [
@@ -157,6 +159,7 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       lastNumbersSig = nextSig;
       renderTable(isBackground && hadPrev);
     } catch (err) {
+      if (destroyed || seq !== requestSeq) return;
       if (!isBackground && lastNumbersSig === '') {
         tbody.innerHTML = `<tr><td colspan="7" class="fn-empty-state">Не удалось загрузить номера</td></tr>`;
       }
@@ -180,13 +183,17 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
       });
       const count = res.smsEnabledCount ?? res.syncedCount ?? res.synced ?? res.count ?? 0;
       showToast(`Синхронизировано SMS-номеров: ${count}`, 'success');
-      await fetchNumbers(false);
-      poller.reschedule();
+      if (!destroyed) {
+        await fetchNumbers(false);
+        poller.reschedule();
+      }
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : 'Ошибка синхронизации номеров', 'danger');
     } finally {
-      syncBtn.disabled = false;
-      syncBtn.textContent = 'Синхронизировать с API';
+      if (!destroyed && syncBtn.isConnected) {
+        syncBtn.disabled = false;
+        syncBtn.textContent = 'Синхронизировать с API';
+      }
     }
   });
 
@@ -205,6 +212,8 @@ export function mountAdminNumbers(container: HTMLElement, _ctx: AdminAppContext)
   void fetchNumbers(false).then(() => poller.start(false));
 
   return () => {
+    destroyed = true;
+    requestSeq += 1;
     poller.stop();
     numbersTable.destroy();
   };

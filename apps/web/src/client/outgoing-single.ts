@@ -171,6 +171,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
 
   let isSubmitting = false;
   let openDialogMsgId: string | null = null;
+  let openDialogMsgSig = '';
 
   const carrierCache = new Map<string, PhoneCarrierInfoDto>();
   let carrierTimer: number | null = null;
@@ -184,6 +185,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   };
 
   const cancelCarrierLookup = () => {
+    carrierLookupSeq += 1;
     if (carrierTimer !== null) {
       window.clearTimeout(carrierTimer);
       carrierTimer = null;
@@ -259,10 +261,27 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
   const dialogEl = document.getElementById('client-dialog') as HTMLDialogElement | null;
   const onDialogClose = () => {
     openDialogMsgId = null;
+    openDialogMsgSig = '';
   };
   dialogEl?.addEventListener('close', onDialogClose);
 
+  const computeMsgModalSig = (found: ClientOutgoingMessageDto): string =>
+    JSON.stringify([
+      found.id,
+      found.status,
+      found.billingStatus,
+      found.actualPdu,
+      found.estimatedPdu,
+      found.heldKopeks,
+      found.chargedKopeks,
+      found.errorMessage,
+      found.deliveredAt,
+      found.recipientOperator,
+      found.recipientGar,
+    ]);
+
   const renderMessageModal = (found: ClientOutgoingMessageDto) => {
+    openDialogMsgSig = computeMsgModalSig(found);
     openDialog(
       'client-dialog',
       `SMS на номер ${formatPhoneDisplay(found.recipientNumber)}`,
@@ -435,7 +454,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     onAfterRender: (items) => {
       if (openDialogMsgId && dialogEl?.open) {
         const updatedOpen = items.find((item) => item.id === openDialogMsgId);
-        if (updatedOpen) {
+        if (updatedOpen && computeMsgModalSig(updatedOpen) !== openDialogMsgSig) {
           renderMessageModal(updatedOpen);
         }
       }
@@ -486,9 +505,9 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
           text,
         },
       });
-      ctx.updateBalanceUI(res.balance);
       textArea.value = '';
       recipientInput.value = '';
+      ctx.updateBalanceUI(res.balance);
       showToast('SMS принято в отправку', 'success');
       await recentTable.reset({ showLoading: false }).catch(() => {});
       poller.reschedule();
@@ -512,7 +531,7 @@ export function mountOutgoingSingle(container: HTMLElement, ctx: ClientAppContex
     watchVisibilityEl: container,
     isHot: () =>
       recentTable
-        .getItems()
+        .getLiveItems()
         .some(
           (m) =>
             m.billingStatus === 'held' ||

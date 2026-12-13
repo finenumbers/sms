@@ -2,8 +2,8 @@
 
 Целевая схема развёртывания:
 - **CI/CD и реестр образов**: GitHub Actions + GitHub Container Registry (`ghcr.io`).
-- **Docker-хост**: Portainer Stack на базе [`docker-compose.prod.yml`](../docker-compose.prod.yml) (**строго 1 реплика `app`**, без публикации портов на хост: PostgreSQL 16 в приватной сети `internal`, `app` дополнительно подключён к внешней Docker-сети `proxy`).
-- **Reverse Proxy и HTTPS**: **Nginx Proxy Manager (NPM)** в общей Docker-сети `proxy`, проксирующий `https://sms.finenumbers.com` на `finenumbers-sms-app-1:3000`.
+- **Docker-хост**: Portainer Stack на базе [`docker-compose.prod.yml`](../docker-compose.prod.yml) (**строго 1 реплика `app`**, без публикации портов на хост: PostgreSQL 16 в приватной сети `internal`, `app` дополнительно подключён к внешней Docker-сети `proxy`). Для локальной разработки используется [`docker-compose.yml`](../docker-compose.yml) с `NODE_ENV:-development`.
+- **Reverse Proxy и HTTPS**: **Nginx Proxy Manager (NPM)** в общей Docker-сети `proxy`, проксирующий `https://sms.finenumbers.com` на `<stack>-app-1:3000` (при имени стека `finenumbers-sms` — `finenumbers-sms-app-1:3000`).
 
 > [!IMPORTANT]
 > Запускайте ровно **1 реплику** контейнера `app`: буфер загрузок XLSX (`uploadStore`), лимитер попыток входа и троттлер скорости отправки SMS хранятся в памяти процесса.
@@ -19,8 +19,8 @@
    ```
 2. Модель деплоя через **GitHub Releases**:
    - Каждый `push` / `pull_request` в `main` запускает только CI-проверки (`verify`: сборка, `typecheck`, white-label проверка, unit + PostgreSQL integration тесты) и **не перезаписывает** продовый `:latest`.
-   - Публикация нового **GitHub Release** (`v1.0.0`, `v1.0.1`, ... — через GitHub UI или `gh release create vX.Y.Z --generate-notes`) собирает и публикует `ghcr.io/finenumbers/sms:vX.Y.Z`, `:X.Y.Z` и обновляет `:latest`, после чего вызывает `PORTAINER_WEBHOOK_URL` для автоматического обновления стека в Portainer (с `pull_policy: always`).
-   - Pre-release и draft релизы не обновляют `:latest` и не выкатываются в прод.
+   - Публикация нового **GitHub Release** (`v1.0.0`, `v1.0.1`, ... — через GitHub UI или `gh release create vX.Y.Z --target main --title vX.Y.Z --generate-notes`) собирает и публикует `ghcr.io/finenumbers/sms:vX.Y.Z`, `:X.Y.Z` и обновляет `:latest` (только если коммит релиза строго совпадает с `origin/main` и тег не содержит пререлизного суффикса), после чего вызывает `PORTAINER_WEBHOOK_URL` для автоматического обновления стека в Portainer (с `pull_policy: always`).
+   - Pre-release, draft релизы и релизы от устаревших коммитов не обновляют `:latest` и не выкатываются в прод.
 3. Пакет GHCR `ghcr.io/finenumbers/sms` публичный и привязан к репозиторию `finenumbers/sms`, поэтому настраивать авторизацию GHCR в Portainer не требуется.
 
 ---
@@ -36,7 +36,12 @@ printf "POSTGRES_PASSWORD=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_SECRET=%s\n" \
   "$(openssl rand -hex 24)"
 ```
 
-Также подготовьте сильный пароль для `ADMIN_PASSWORD` (менеджер паролей, от 16 символов).
+Также подготовьте сильный пароль для `ADMIN_PASSWORD` (менеджер паролей, от 16 до 128 символов).
+В production сервер блокирует старт (`getFatalProductionConfigErrors`), если:
+- `APP_ENCRYPTION_KEY` короче 32 символов или содержит dev/placeholder-значение;
+- `WEBHOOK_SECRET` короче 16 символов или содержит placeholder (`REPLACE_WITH_...`);
+- `ADMIN_PASSWORD` содержит dev-значение или превышает 128 символов;
+- `COOKIE_SECURE` не равен `true`.
 
 ---
 
@@ -51,9 +56,12 @@ printf "POSTGRES_PASSWORD=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_SECRET=%s\n" \
 3. В блоке **Environment variables** переключитесь в **Advanced mode** и вставьте заполненные значения по шаблону [`.env.production.example`](../.env.production.example). Обязательно проверьте:
    - `APP_IMAGE=ghcr.io/finenumbers/sms:latest`
    - `PROXY_NETWORK=proxy` (имя существующей внешней Docker-сети, в которой работает Nginx Proxy Manager)
-   - `COOKIE_SECURE=true`
+   - `COOKIE_SECURE=true` и `TRUST_PROXY=1`
    - `PUBLIC_BASE_URL=https://sms.finenumbers.com`
-   - сгенерированные `POSTGRES_PASSWORD`, `APP_ENCRYPTION_KEY`, `WEBHOOK_SECRET`, `ADMIN_PASSWORD`
+   - `ENABLE_WORKERS=true`
+   - `ADMIN_EMAIL`, `ADMIN_PASSWORD` (при первом запуске создаётся начальный админ, если таблица `admins` пуста)
+   - `PSTN_ENABLED=true` и при необходимости `PSTN_API_KEY`
+   - сгенерированные `POSTGRES_PASSWORD`, `APP_ENCRYPTION_KEY`, `WEBHOOK_SECRET`
 4. Нажмите **Deploy the stack** и дождитесь статуса `healthy` у сервисов `postgres` и `app`.
 5. **Подключение автодеплоя через Stack Webhook**:
    - В настройках созданного стека включите **Stack webhook** (если доступно в вашей версии Portainer, включите опцию *Re-pull image* / *Update stack* — в Portainer BE/CE 2.19+ webhook автоматически перетягивает тег `latest`).
@@ -73,7 +81,7 @@ printf "POSTGRES_PASSWORD=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_SECRET=%s\n" \
 1. Откройте **Hosts → Proxy Hosts → Add Proxy Host**:
    - **Domain Names**: `sms.finenumbers.com`
    - **Scheme**: `http`
-   - **Forward Hostname / IP**: `finenumbers-sms-app-1`
+   - **Forward Hostname / IP**: `<stack>-app-1` (например, `finenumbers-sms-app-1`, если стек назван `finenumbers-sms`; уточнить можно через `docker ps --filter name=app`)
    - **Forward Port**: `3000`
    - **Cache Assets**: **выключить** (чтобы API и HTML-страницы не кэшировались прокси)
    - **Block Common Exploits**: **выключить** (правила WAF в NPM иногда режут JSON-вебхуки или загрузку XLSX)
@@ -137,15 +145,16 @@ printf "POSTGRES_PASSWORD=%s\nAPP_ENCRYPTION_KEY=%s\nWEBHOOK_SECRET=%s\n" \
 ## 7. Резервное копирование PostgreSQL и обслуживание
 
 ### Разовый бэкап (на Docker-хосте)
-Найдите имя контейнера БД (`docker ps --filter name=postgres`), например `finenumbers-sms-postgres-1`:
+Найдите имя контейнера БД (`docker ps --filter name=postgres`), например `PG_CONTAINER=finenumbers-sms-postgres-1` (имя зависит от имени стека в Portainer):
 
 ```bash
 set -euo pipefail
 umask 077
+PG_CONTAINER="${PG_CONTAINER:-finenumbers-sms-postgres-1}"
 mkdir -p /var/backups/finenumbers-sms
 OUT="/var/backups/finenumbers-sms/finenumbers_sms_$(date +%Y%m%d_%H%M%S).dump"
 TMP="${OUT}.tmp"
-docker exec finenumbers-sms-postgres-1 \
+docker exec "${PG_CONTAINER}" \
   pg_dump -U finenumbers -d finenumbers_sms -Fc > "${TMP}"
 test -s "${TMP}"
 mv "${TMP}" "${OUT}"
@@ -159,12 +168,13 @@ chmod 600 "${OUT}"
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+PG_CONTAINER="${PG_CONTAINER:-finenumbers-sms-postgres-1}"
 BACKUP_DIR="/var/backups/finenumbers-sms"
 mkdir -p "${BACKUP_DIR}"
 OUT="${BACKUP_DIR}/finenumbers_sms_$(date +%Y%m%d_%H%M%S).dump"
 TMP="${OUT}.tmp"
 trap 'rm -f "${TMP}"' ERR
-docker exec finenumbers-sms-postgres-1 \
+docker exec "${PG_CONTAINER}" \
   pg_dump -U finenumbers -d finenumbers_sms -Fc > "${TMP}"
 test -s "${TMP}"
 mv "${TMP}" "${OUT}"
@@ -173,11 +183,12 @@ find "${BACKUP_DIR}" -maxdepth 1 -name '*.dump' -type f -mtime +14 -delete
 
 ### Восстановление из бэкапа
 1. Остановите контейнер `app` (чтобы воркеры не писали в БД во время восстановления).
-2. Проверьте целостность архива и восстановите дамп в одной транзакции:
+2. Проверьте целостность архива и восстановите дамп в одной транзакции (подставьте имя вашего контейнера БД в `PG_CONTAINER`):
    ```bash
-   docker exec -i finenumbers-sms-postgres-1 \
+   PG_CONTAINER="${PG_CONTAINER:-finenumbers-sms-postgres-1}"
+   docker exec -i "${PG_CONTAINER}" \
      pg_restore --list < /var/backups/finenumbers-sms/finenumbers_sms_YYYYMMDD_HHMMSS.dump > /dev/null
-   docker exec -i finenumbers-sms-postgres-1 \
+   docker exec -i "${PG_CONTAINER}" \
      pg_restore -U finenumbers -d finenumbers_sms --clean --if-exists --single-transaction --exit-on-error \
      < /var/backups/finenumbers-sms/finenumbers_sms_YYYYMMDD_HHMMSS.dump
    ```

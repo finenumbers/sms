@@ -1,10 +1,20 @@
 import { formatKopeks, rubToKopeks, type AdminTariffDto } from '@finenumbers/shared';
 import { apiRequest, ApiError } from '../lib/api';
-import { bindGuardedSubmit, closeDialog, escapeHtml, formatDateTime, openDialog, showToast } from '../lib/dom';
+import {
+  bindGuardedSubmit,
+  closeDialog,
+  escapeHtml,
+  formatDateTime,
+  getDialogToken,
+  openDialog,
+  showToast,
+} from '../lib/dom';
 import type { AdminAppContext } from './main';
 
 export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext): () => void {
   let tariffs: AdminTariffDto[] = [];
+  let destroyed = false;
+  let reqSeq = 0;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -44,11 +54,15 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
   const createBtn = container.querySelector<HTMLButtonElement>('#tariffs-create-btn')!;
 
   const fetchTariffs = async () => {
+    if (destroyed) return;
+    const seq = ++reqSeq;
     try {
       const res = await apiRequest<AdminTariffDto[] | { items: AdminTariffDto[] }>('/api/admin/tariffs');
+      if (destroyed || seq !== reqSeq) return;
       tariffs = Array.isArray(res) ? res : res.items ?? [];
       renderTable();
     } catch (err) {
+      if (destroyed || seq !== reqSeq) return;
       tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить тарифы</td></tr>`;
       console.error(err);
     }
@@ -136,6 +150,7 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
       `,
     );
 
+    const dialogToken = getDialogToken('admin-dialog');
     const form = dialog?.querySelector<HTMLFormElement>('#tariff-form');
     const allowIntlCheckbox = dialog?.querySelector<HTMLInputElement>('#tariff-allow-intl');
     const priceIntlInput = dialog?.querySelector<HTMLInputElement>('#tariff-price-intl');
@@ -200,8 +215,10 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
             });
             showToast('Тариф создан', 'success');
           }
-          closeDialog('admin-dialog');
-          await fetchTariffs();
+          closeDialog('admin-dialog', dialogToken);
+          if (!destroyed) {
+            await fetchTariffs();
+          }
         } catch (err) {
           showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения тарифа', 'danger');
         }
@@ -215,5 +232,8 @@ export function mountAdminTariffs(container: HTMLElement, _ctx: AdminAppContext)
 
   void fetchTariffs();
 
-  return () => {};
+  return () => {
+    destroyed = true;
+    reqSeq += 1;
+  };
 }

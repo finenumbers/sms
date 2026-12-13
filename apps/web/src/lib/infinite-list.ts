@@ -143,6 +143,8 @@ export interface CursorInfiniteTableController<T> {
   loadMore: () => Promise<void>;
   /** Returns all currently loaded items across all fetched pages. */
   getItems: () => T[];
+  /** Returns only items inside the active background-refreshed window (safe for `isHot` polling). */
+  getLiveItems: () => T[];
   /** Returns total server-reported count matching current filters. */
   getTotal: () => number;
   /** Returns true if initial load has succeeded at least once. */
@@ -191,6 +193,7 @@ export function createCursorInfiniteTable<T>(
   let generation = 0;
   let mutationSeq = 0;
   let lastWindowSig = '';
+  let tbodyNeedsFullRender = false;
   let destroyed = false;
 
   // Inject "new items available" banner right before tableWrap
@@ -309,7 +312,14 @@ export function createCursorInfiniteTable<T>(
     footerEl.innerHTML = '';
   };
 
+  const appendRowsHtml = (html: string) => {
+    const scratch = document.createElement('tbody');
+    scratch.innerHTML = html;
+    tbody.append(...Array.from(scratch.children));
+  };
+
   const renderAllRows = () => {
+    tbodyNeedsFullRender = false;
     if (items.length === 0) {
       tbody.innerHTML = `<tr><td colspan="${colSpan}" class="fn-empty-state">${emptyText}</td></tr>`;
     } else {
@@ -361,7 +371,7 @@ export function createCursorInfiniteTable<T>(
       if (freshItems.length > 0) {
         items = items.concat(freshItems);
         const rowsHtml = freshItems.map((item, offset) => renderRow(item, startIndex + offset)).join('');
-        tbody.insertAdjacentHTML('beforeend', rowsHtml);
+        appendRowsHtml(rowsHtml);
       }
 
       total = Math.max(total, typeof res.total === 'number' ? res.total : 0, items.length);
@@ -404,6 +414,8 @@ export function createCursorInfiniteTable<T>(
     renderNewItemsBar();
 
     if (showLoading) {
+      lastWindowSig = '';
+      tbodyNeedsFullRender = true;
       tbody.innerHTML = `<tr><td colspan="${colSpan}" class="fn-loading-state">${loadingText}</td></tr>`;
       footerEl.hidden = true;
     }
@@ -434,8 +446,19 @@ export function createCursorInfiniteTable<T>(
       if (destroyed || gen !== generation) return;
       console.error(err);
       isLoadingInitial = false;
-      if (!initialized) {
-        tbody.innerHTML = `<tr><td colspan="${colSpan}" class="fn-empty-state">${errorText}</td></tr>`;
+      if (showLoading || !initialized) {
+        lastWindowSig = '';
+        tbodyNeedsFullRender = true;
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="${colSpan}" class="fn-empty-state">
+              <div class="fn-error-retry">
+                <span>${errorText}</span>
+                <button type="button" class="outline fn-btn-sm" data-infinite-reset-retry>Повторить</button>
+              </div>
+            </td>
+          </tr>
+        `;
         footerEl.hidden = true;
       }
       throw err;
@@ -502,7 +525,7 @@ export function createCursorInfiniteTable<T>(
         lastWindowSig = nextSig;
 
         renderNewItemsBar();
-        if (sameOrderAndIds) {
+        if (!tbodyNeedsFullRender && sameOrderAndIds && tbody.children.length === prevItems.length) {
           if (changedIndices.length === 0) {
             renderFooter();
           } else if (patchRowsInPlace(changedIndices)) {
@@ -528,14 +551,18 @@ export function createCursorInfiniteTable<T>(
       items.forEach((item, idx) => existingIndex.set(getId(item), idx));
 
       const changedIndices: number[] = [];
-      let freshHeadNewCount = 0;
+      let leadingNewCount = 0;
+      let seenExisting = false;
 
       for (const fresh of res.items) {
         const id = getId(fresh);
         const idx = existingIndex.get(id);
         if (idx === undefined) {
-          freshHeadNewCount += 1;
+          if (!seenExisting) {
+            leadingNewCount += 1;
+          }
         } else {
+          seenExisting = true;
           const oldSig = serializeItemSig(items[idx]);
           const newSig = serializeItemSig(fresh);
           if (oldSig !== newSig) {
@@ -546,9 +573,20 @@ export function createCursorInfiniteTable<T>(
       }
 
       const inPlaceChanged = changedIndices.length > 0;
-      const headTotal = typeof res.total === 'number' ? res.total : headBaselineTotal;
+      const hasServerTotal = typeof res.total === 'number';
+      const headTotal = hasServerTotal ? (res.total as number) : headBaselineTotal;
+      const freshHeadNewCount = seenExisting
+        ? leadingNewCount
+        : hasServerTotal && headBaselineTotal > 0 && headTotal <= headBaselineTotal
+          ? 0
+          : leadingNewCount;
       const totalDelta = Math.max(0, headTotal - headBaselineTotal);
       const nextPending = Math.max(freshHeadNewCount, totalDelta);
+
+      if (hasServerTotal && freshHeadNewCount === 0 && headTotal < headBaselineTotal) {
+        headBaselineTotal = headTotal;
+      }
+
       let anythingChanged = inPlaceChanged;
 
       if (typeof res.total === 'number' && res.total > total) {
@@ -587,7 +625,15 @@ export function createCursorInfiniteTable<T>(
     }
   };
 
-  // Click handlers on footer & new-items bar
+  // Click handlers on footer, error retry & new-items bar
+  const onTbodyRetryClick = (e: Event) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-infinite-reset-retry]')) {
+      void reset({ showLoading: true }).catch(() => {});
+    }
+  };
+  tbody.addEventListener('click', onTbodyRetryClick);
+
   footerEl.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest('[data-infinite-more]') || target?.closest('[data-infinite-retry]')) {
@@ -637,6 +683,10 @@ export function createCursorInfiniteTable<T>(
     refresh,
     loadMore,
     getItems: () => items,
+    getLiveItems: () =>
+      isNearTableTop() && items.length <= effectiveMaxLiveWindowRows
+        ? items
+        : items.slice(0, pageSize),
     getTotal: () => total,
     isInitialized: () => initialized,
     destroy() {
@@ -645,6 +695,7 @@ export function createCursorInfiniteTable<T>(
       mutationSeq += 1;
       activeRefreshToken += 1;
       isRefreshing = false;
+      tbody.removeEventListener('click', onTbodyRetryClick);
       observer?.disconnect();
       observer = null;
       window.removeEventListener('scroll', onWindowScroll);
@@ -750,7 +801,9 @@ export function createClientChunkedTable<T>(
     if (slice.length === 0) return;
 
     const html = slice.map((item, offset) => renderRow(item, renderedCount + offset)).join('');
-    tbody.insertAdjacentHTML('beforeend', html);
+    const scratch = document.createElement('tbody');
+    scratch.innerHTML = html;
+    tbody.append(...Array.from(scratch.children));
     renderedCount = nextEnd;
     renderFooter();
     onAfterRender?.(allItems.slice(0, renderedCount), allItems, tbody);

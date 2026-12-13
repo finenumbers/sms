@@ -4,7 +4,7 @@ import {
   type ClientIncomingMessageDto,
   type PaginatedResponse,
 } from '@finenumbers/shared';
-import { apiRequest, buildQuery } from '../lib/api';
+import { apiRequest, ApiError, buildQuery } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
 import {
   escapeHtml,
@@ -15,6 +15,7 @@ import {
   renderDateTimeCell,
   renderPrimaryPhoneCell,
   renderStatusBadge,
+  showToast,
 } from '../lib/dom';
 import { createCursorInfiniteTable } from '../lib/infinite-list';
 import type { ClientAppContext } from './main';
@@ -52,7 +53,7 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
               .join('')}
           </select>
         </label>
-        <label class="fn-field" style="flex:1 1 240px;max-width:380px">
+        <label class="fn-field fn-field--search">
           <span>Поиск (отправитель или текст)</span>
           <input type="search" id="inc-search" placeholder="Номер или фрагмент текста…" />
         </label>
@@ -185,7 +186,9 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
     syncFiltersFromInputs();
     void incomingTable
       .reset({ showLoading: true })
-      .catch(() => {})
+      .catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Не удалось загрузить входящие SMS', 'danger');
+      })
       .then(() => poller.reschedule());
   };
 
@@ -196,7 +199,9 @@ export function mountIncoming(container: HTMLElement, ctx: ClientAppContext): ()
   refreshBtn.addEventListener('click', () => {
     void incomingTable
       .reset({ showLoading: false })
-      .catch(() => {})
+      .catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Не удалось обновить входящие SMS', 'danger');
+      })
       .then(() => poller.reschedule());
   });
 

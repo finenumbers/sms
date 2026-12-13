@@ -438,6 +438,7 @@ export async function parseXlsxUpload(
   const rawColumns: Array<{ colIndex: number; name: string }> = [];
   const usedNames = new Set<string>();
   const rows: Record<string, string>[] = [];
+  const rowNumbers: number[] = [];
   let emptyRowsRemoved = 0;
   let foundWorksheet = false;
 
@@ -515,6 +516,7 @@ export async function parseXlsxUpload(
     }
 
     rows.push(record);
+    rowNumbers.push(rowNumber);
     rowsByteSize += rowBytes;
 
     if (rows.length > maxRows) {
@@ -553,6 +555,7 @@ export async function parseXlsxUpload(
     totalRows: rows.length,
     emptyRowsRemoved,
     rows,
+    rowNumbers,
     createdAtMs: Date.now(),
     sourceFileBuffer: params.buffer,
     estimatedBytes,
@@ -566,6 +569,7 @@ export async function parseXlsxUpload(
     totalRows: rows.length,
     emptyRowsRemoved,
     rows,
+    rowNumbers,
     maxSmsPdu: settings.maxSmsPdu,
   };
 }
@@ -868,7 +872,11 @@ export async function launchCampaign(
     costKopeks: number;
   }
 
-  const phoneAnalysis = analyzeBulkPhoneColumn(upload.rows, params.phoneColumn);
+  const phoneAnalysis = analyzeBulkPhoneColumn(
+    upload.rows,
+    params.phoneColumn,
+    upload.rowNumbers,
+  );
   if (phoneAnalysis.hasBlockingIssues) {
     throw badRequest(
       phoneAnalysis.blockingSummary ??

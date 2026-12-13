@@ -1,17 +1,36 @@
-import { describe, expect, it } from 'vitest';
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  bindGuardedClick,
+  bindGuardedSubmit,
+  closeDialog,
   escapeHtml,
   formatDateTime,
   formatSignedKopeks,
+  getDialogToken,
+  isDialogTokenCurrent,
   localDateInputToIsoBound,
+  openDialog,
   renderBillingBadge,
   renderCarrierCell,
   renderDateTimeCell,
   renderStatusBadge,
+  showToast,
   txTypeLabel,
+  updateSelectOptionsSafely,
+  wireDialogClose,
 } from '../src/lib/dom';
 
 describe('web dom utilities', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('escapes HTML special characters against XSS', () => {
     expect(escapeHtml(`<script>alert("x" & 'y')</script>`)).toBe(
       '&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;',
@@ -76,5 +95,161 @@ describe('web dom utilities', () => {
 
     expect(txTypeLabel('capture')).toBe('Списание');
     expect(txTypeLabel('custom_type')).toBe('custom_type');
+  });
+
+  it('updateSelectOptionsSafely preserves valid selection, falls back to index 0 when removed, and defers while focused', () => {
+    document.body.innerHTML = `<select id="s"><option value="">Все</option><option value="1">A</option><option value="2">B</option></select>`;
+    const select = document.getElementById('s') as HTMLSelectElement;
+    select.value = '2';
+
+    // Option 2 still exists -> preserved
+    updateSelectOptionsSafely(
+      select,
+      `<option value="">Все</option><option value="2">B updated</option><option value="3">C</option>`,
+    );
+    expect(select.value).toBe('2');
+    expect(select.selectedIndex).toBe(1);
+
+    // Option 2 removed -> falls back to first option instead of selectedIndex = -1
+    updateSelectOptionsSafely(select, `<option value="">Все</option><option value="3">C</option>`);
+    expect(select.selectedIndex).toBe(0);
+    expect(select.value).toBe('');
+
+    // Deferred while focused until blur
+    select.focus();
+    expect(document.activeElement).toBe(select);
+    updateSelectOptionsSafely(
+      select,
+      `<option value="">Все</option><option value="4">D</option>`,
+    );
+    expect(select.options[1].value).toBe('3');
+    select.blur();
+    expect(select.options[1].value).toBe('4');
+  });
+
+  it('openDialog/closeDialog isolates shared dialog mutations with monotonic dialog tokens', () => {
+    document.body.innerHTML = `
+      <dialog id="admin-dialog">
+        <header><h3></h3><button data-close-dialog>×</button></header>
+        <div class="fn-dialog-body"></div>
+      </dialog>
+    `;
+    const dialog = wireDialogClose('admin-dialog')!;
+    // Polyfill showModal/close if happy-dom does not toggle open cleanly
+    if (typeof dialog.showModal !== 'function') {
+      dialog.showModal = () => {
+        dialog.setAttribute('open', '');
+      };
+    }
+
+    openDialog('admin-dialog', 'First', '<p>One</p>');
+    const firstToken = getDialogToken('admin-dialog');
+    expect(firstToken).toBeGreaterThan(0);
+    expect(isDialogTokenCurrent('admin-dialog', firstToken)).toBe(true);
+
+    // Second dialog replaces first -> firstToken becomes stale
+    openDialog('admin-dialog', 'Second', '<p>Two</p>');
+    const secondToken = getDialogToken('admin-dialog');
+    expect(secondToken).toBeGreaterThan(firstToken);
+    expect(isDialogTokenCurrent('admin-dialog', firstToken)).toBe(false);
+    expect(isDialogTokenCurrent('admin-dialog', secondToken)).toBe(true);
+
+    // Late close from first dialog must NOT close second dialog
+    expect(closeDialog('admin-dialog', firstToken)).toBe(false);
+    expect(dialog.open).toBe(true);
+
+    // Matching token closes dialog
+    expect(closeDialog('admin-dialog', secondToken)).toBe(true);
+    expect(dialog.open).toBe(false);
+  });
+
+  it('showToast renders message, promotes popover top-layer, supports close button and auto-dismiss', () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = `<div id="fn-toast-region" popover="manual"></div>`;
+    const region = document.getElementById('fn-toast-region') as HTMLElement & {
+      showPopover?: () => void;
+      hidePopover?: () => void;
+    };
+    let popoverOpen = false;
+    const showSpy = vi.fn(() => {
+      popoverOpen = true;
+    });
+    const hideSpy = vi.fn(() => {
+      popoverOpen = false;
+    });
+    region.showPopover = showSpy;
+    region.hidePopover = hideSpy;
+    const origMatches = region.matches.bind(region);
+    region.matches = (sel: string) => (sel === ':popover-open' ? popoverOpen : origMatches(sel));
+
+    showToast('Первое уведомление', 'success', 2000);
+    expect(region.querySelectorAll('.fn-toast')).toHaveLength(1);
+    expect(region.textContent).toContain('Первое уведомление');
+    expect(showSpy).toHaveBeenCalledTimes(1);
+
+    // Second toast re-promotes top layer via hidePopover + showPopover
+    showToast('Второе уведомление', 'danger', 2000);
+    expect(region.querySelectorAll('.fn-toast')).toHaveLength(2);
+    expect(hideSpy).toHaveBeenCalledTimes(1);
+    expect(showSpy).toHaveBeenCalledTimes(2);
+
+    // Manual dismiss of first toast keeps popover open while second remains
+    const closeButtons = region.querySelectorAll<HTMLButtonElement>('.fn-toast-close');
+    closeButtons[0].click();
+    expect(region.querySelectorAll('.fn-toast')).toHaveLength(1);
+    expect(hideSpy).toHaveBeenCalledTimes(1);
+
+    // Auto-dismiss removes remaining toast and hides popover
+    vi.advanceTimersByTime(2300);
+    expect(region.querySelectorAll('.fn-toast')).toHaveLength(0);
+    expect(hideSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('bindGuardedSubmit and bindGuardedClick prevent concurrent double invocations', async () => {
+    document.body.innerHTML = `
+      <form id="f"><button type="submit">Save</button></form>
+      <button type="button" id="b">Run</button>
+    `;
+    const form = document.getElementById('f') as HTMLFormElement;
+    const submitBtn = form.querySelector('button') as HTMLButtonElement;
+    const btn = document.getElementById('b') as HTMLButtonElement;
+
+    let resolveForm!: () => void;
+    const formHandler = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveForm = resolve;
+        }),
+    );
+    bindGuardedSubmit(form, formHandler, 'Saving…');
+
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(formHandler).toHaveBeenCalledTimes(1);
+    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.textContent).toBe('Saving…');
+    resolveForm();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(submitBtn.disabled).toBe(false);
+    expect(submitBtn.textContent).toBe('Save');
+
+    let resolveClick!: () => void;
+    const clickHandler = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveClick = resolve;
+        }),
+    );
+    bindGuardedClick(btn, clickHandler, 'Running…');
+
+    btn.click();
+    btn.click();
+    expect(clickHandler).toHaveBeenCalledTimes(1);
+    expect(btn.disabled).toBe(true);
+    resolveClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(btn.disabled).toBe(false);
   });
 });

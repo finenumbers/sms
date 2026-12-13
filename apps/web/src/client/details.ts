@@ -8,7 +8,7 @@ import {
   type ClientOutgoingMessageDto,
   type PaginatedResponse,
 } from '@finenumbers/shared';
-import { apiRequest, buildQuery } from '../lib/api';
+import { apiRequest, ApiError, buildQuery } from '../lib/api';
 import { createAutoRefresh } from '../lib/auto-refresh';
 import {
   escapeHtml,
@@ -21,6 +21,7 @@ import {
   renderDateTimeCell,
   renderPrimaryPhoneCell,
   renderStatusBadge,
+  showToast,
   txTypeLabel,
   updateSelectOptionsSafely,
 } from '../lib/dom';
@@ -85,6 +86,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
               <select id="det-status">
                 <option value="">Все статусы</option>
                 <option value="queued">В очереди</option>
+                <option value="sending">Отправка</option>
                 <option value="sent">Отправлено</option>
                 <option value="delivered">Доставлено</option>
                 <option value="failed">Ошибка</option>
@@ -155,7 +157,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
                 ${numberOptionsHtml}
               </select>
             </label>
-            <label class="fn-field" style="flex:1 1 240px;max-width:380px">
+            <label class="fn-field fn-field--search">
               <span>Поиск (отправитель или текст)</span>
               <input type="search" id="det-inc-search" placeholder="Номер или фрагмент текста…" />
             </label>
@@ -329,12 +331,29 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   };
 
   let openDialogOutgoingId: string | null = null;
+  let openDialogOutgoingSig = '';
 
   const dialogEl = document.getElementById('client-dialog') as HTMLDialogElement | null;
   const onDialogClose = () => {
     openDialogOutgoingId = null;
+    openDialogOutgoingSig = '';
   };
   dialogEl?.addEventListener('close', onDialogClose);
+
+  const computeOutgoingModalSig = (found: ClientOutgoingMessageDto): string =>
+    JSON.stringify([
+      found.id,
+      found.status,
+      found.billingStatus,
+      found.actualPdu,
+      found.estimatedPdu,
+      found.heldKopeks,
+      found.chargedKopeks,
+      found.errorMessage,
+      found.deliveredAt,
+      found.recipientOperator,
+      found.recipientGar,
+    ]);
 
   const readOutgoingFiltersFromInputs = () => ({
     from: localDateInputToIsoBound(fromInput.value, false) ?? '',
@@ -363,6 +382,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   };
 
   const renderOutgoingModal = (found: ClientOutgoingMessageDto) => {
+    openDialogOutgoingSig = computeOutgoingModalSig(found);
     const typeLabel = found.campaignName ? `Рассылка: ${found.campaignName}` : 'Одиночное SMS';
     openDialog(
       'client-dialog',
@@ -400,6 +420,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
 
   const renderIncomingModal = (found: ClientIncomingMessageDto) => {
     openDialogOutgoingId = null;
+    openDialogOutgoingSig = '';
     const senderDir = normalizePhone(found.senderNumber).direction;
     openDialog(
       'client-dialog',
@@ -513,7 +534,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
       syncExportLimitWarning(exportLimitWarning, outgoingTable.getTotal());
       if (openDialogOutgoingId && dialogEl?.open) {
         const updatedOpen = items.find((i) => i.id === openDialogOutgoingId);
-        if (updatedOpen) {
+        if (updatedOpen && computeOutgoingModalSig(updatedOpen) !== openDialogOutgoingSig) {
           renderOutgoingModal(updatedOpen);
         }
       }
@@ -641,7 +662,7 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     watchVisibilityEl: panelOutgoing,
     isHot: () =>
       outgoingTable
-        .getItems()
+        .getLiveItems()
         .some(
           (m) =>
             m.billingStatus === 'held' ||
@@ -675,7 +696,9 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     appliedOutgoingFilters = readOutgoingFiltersFromInputs();
     void outgoingTable
       .reset({ showLoading: true })
-      .catch(() => {})
+      .catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка загрузки исходящих SMS', 'danger');
+      })
       .then(() => outgoingPoller.reschedule());
   };
   applyBtn.addEventListener('click', applyOutgoing);
@@ -697,7 +720,9 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
     appliedIncomingFilters = readIncomingFiltersFromInputs();
     void incomingTable
       .reset({ showLoading: true })
-      .catch(() => {})
+      .catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка загрузки входящих SMS', 'danger');
+      })
       .then(() => incomingPoller.reschedule());
   };
   incApplyBtn.addEventListener('click', applyIncoming);
@@ -716,7 +741,9 @@ export function mountDetails(container: HTMLElement, ctx: ClientAppContext): () 
   ledgerRefresh.addEventListener('click', () => {
     void ledgerTable
       .reset({ showLoading: false })
-      .catch(() => {})
+      .catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Ошибка обновления операций', 'danger');
+      })
       .then(() => ledgerPoller.reschedule());
     void ctx.refreshBalance();
   });

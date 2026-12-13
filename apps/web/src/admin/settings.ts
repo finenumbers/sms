@@ -13,6 +13,7 @@ import {
   closeDialog,
   escapeHtml,
   formatDateTime,
+  getDialogToken,
   openDialog,
   renderStatusBadge,
   showToast,
@@ -32,6 +33,9 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   let settings: SystemSettingsDto | null = null;
   let hasActiveQueueJobs = false;
   let lastQueueSig = '';
+  let destroyed = false;
+  let settingsReqSeq = 0;
+  let queueReqSeq = 0;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -275,17 +279,31 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
 
   type SettingsSection = 'all' | 'access' | 'limits' | 'sync' | 'webhooks';
 
+  const getUrlOriginSafe = (rawUrl: string): string | null => {
+    try {
+      return new URL(rawUrl.trim()).origin;
+    } catch {
+      return null;
+    }
+  };
+
   const populateSettings = (s: SystemSettingsDto, section: SettingsSection = 'all') => {
+    const hasRemotePayload =
+      s.runexisWebhooksFetchError !== undefined ||
+      s.runexisCurrentDlrUrl !== undefined ||
+      s.runexisCurrentHookUrl !== undefined;
+
     const merged: SystemSettingsDto = {
       ...s,
-      runexisCurrentDlrUrl:
-        s.runexisCurrentDlrUrl !== undefined
-          ? s.runexisCurrentDlrUrl
-          : (settings?.runexisCurrentDlrUrl ?? null),
-      runexisCurrentHookUrl:
-        s.runexisCurrentHookUrl !== undefined
-          ? s.runexisCurrentHookUrl
-          : (settings?.runexisCurrentHookUrl ?? null),
+      runexisCurrentDlrUrl: hasRemotePayload
+        ? (s.runexisCurrentDlrUrl ?? null)
+        : (settings?.runexisCurrentDlrUrl ?? null),
+      runexisCurrentHookUrl: hasRemotePayload
+        ? (s.runexisCurrentHookUrl ?? null)
+        : (settings?.runexisCurrentHookUrl ?? null),
+      runexisWebhooksFetchError: hasRemotePayload
+        ? (s.runexisWebhooksFetchError ?? null)
+        : (settings?.runexisWebhooksFetchError ?? null),
     };
     settings = merged;
 
@@ -318,26 +336,43 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
         merged.dlrWebhookUrl || `${base}/api/hooks/delivery/${merged.webhookSecret}`;
       inboundUrlCode.textContent =
         merged.inboundWebhookUrl || `${base}/api/hooks/inbound/${merged.webhookSecret}`;
-      runexisDlrHint.textContent = merged.runexisCurrentDlrUrl
-        ? `В Runexis: ${merged.runexisCurrentDlrUrl}`
-        : 'В Runexis: API Runexis не возвращает текущий dlr-url (применяется через «Применить вебхуки в Runexis»)';
-      runexisHookHint.textContent = `В Runexis: ${merged.runexisCurrentHookUrl || 'не задан'}`;
+
+      if (merged.runexisWebhooksFetchError) {
+        runexisDlrHint.textContent = `В Runexis: ошибка получения (${merged.runexisWebhooksFetchError})`;
+        runexisDlrHint.style.color = 'var(--fn-danger)';
+        runexisHookHint.textContent = `В Runexis: ошибка получения (${merged.runexisWebhooksFetchError})`;
+        runexisHookHint.style.color = 'var(--fn-danger)';
+      } else {
+        runexisDlrHint.style.color = '';
+        runexisHookHint.style.color = '';
+        runexisDlrHint.textContent = merged.runexisCurrentDlrUrl
+          ? `В Runexis: ${merged.runexisCurrentDlrUrl}`
+          : 'В Runexis: API Runexis не возвращает текущий dlr-url (применяется через «Применить вебхуки в Runexis»)';
+        runexisHookHint.textContent = `В Runexis: ${merged.runexisCurrentHookUrl || 'не задан'}`;
+      }
     }
   };
 
-  const loadSettings = async () => {
+  const loadSettings = async (section: SettingsSection = 'all') => {
+    if (destroyed) return;
+    const seq = ++settingsReqSeq;
     try {
       const s = await apiRequest<SystemSettingsDto>('/api/admin/settings');
-      populateSettings(s);
+      if (destroyed || seq !== settingsReqSeq) return;
+      populateSettings(s, section);
     } catch (err) {
+      if (destroyed || seq !== settingsReqSeq) return;
       showToast('Не удалось загрузить настройки', 'danger');
       console.error(err);
     }
   };
 
   const loadQueueHealth = async (isBackground = false) => {
+    if (destroyed) return;
+    const seq = ++queueReqSeq;
     try {
       const qh = await apiRequest<QueueHealthDto>('/api/admin/settings/queue-health');
+      if (destroyed || seq !== queueReqSeq) return;
       const queues = qh.queues ?? [];
       const summary = qh.outgoingStatusSummary ?? {
         queued: 0,
@@ -399,6 +434,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
         )
         .join('');
     } catch (err) {
+      if (destroyed || seq !== queueReqSeq) return;
       if (!isBackground && lastQueueSig === '') {
         queueTbody.innerHTML = `<tr><td colspan="5" class="fn-empty-state">Не удалось получить состояние очередей</td></tr>`;
         statusSummaryTbody.innerHTML = `<tr><td colspan="2" class="fn-empty-state">Не удалось загрузить сводку</td></tr>`;
@@ -474,26 +510,76 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   });
 
   // Save Card 1: Runexis access
+  const submitRunexisAccess = async (body: Record<string, unknown>, hadPasswordBefore: boolean) => {
+    try {
+      const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
+        method: 'PUT',
+        body,
+      });
+      if (destroyed) return;
+      populateSettings(updated, 'access');
+      if (hadPasswordBefore && !updated.runexisPasswordSet) {
+        showToast(
+          'Домен Base URL изменён — сохранённый пароль Runexis сброшен из соображений безопасности. Введите пароль заново.',
+          'warning',
+        );
+      } else {
+        showToast('Настройки доступа Runexis сохранены', 'success');
+      }
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения настроек', 'danger');
+    }
+  };
+
   bindGuardedSubmit(
     container.querySelector<HTMLFormElement>('#form-runexis-access'),
     async () => {
+      const nextBaseUrl = baseUrlInput.value.trim();
+      const hasNewPassword = passwordInput.value.trim().length > 0;
       const body: Record<string, unknown> = {
-        runexisBaseUrl: baseUrlInput.value.trim(),
+        runexisBaseUrl: nextBaseUrl,
         runexisEmail: emailInput.value.trim(),
       };
-      if (passwordInput.value.trim().length > 0) {
+      if (hasNewPassword) {
         body.runexisPassword = passwordInput.value;
       }
-      try {
-        const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings', {
-          method: 'PUT',
-          body,
-        });
-        populateSettings(updated, 'access');
-        showToast('Настройки доступа Runexis сохранены', 'success');
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : 'Ошибка сохранения настроек', 'danger');
+
+      const prevOrigin = settings?.runexisBaseUrl ? getUrlOriginSafe(settings.runexisBaseUrl) : null;
+      const nextOrigin = getUrlOriginSafe(nextBaseUrl);
+      const originChanged = Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
+      const hadPasswordBefore = Boolean(settings?.runexisPasswordSet);
+
+      if (originChanged && hadPasswordBefore && !hasNewPassword) {
+        const dialog = openDialog(
+          'admin-dialog',
+          'Смена домена Runexis сбросит пароль',
+          `
+            <div class="fn-form-stack">
+              <div class="fn-alert" data-variant="warning">
+                Вы изменили домен Base URL с <code>${escapeHtml(prevOrigin)}</code> на <code>${escapeHtml(nextOrigin)}</code>, не указав новый пароль.
+                Для защиты учётных данных сервер <strong>сбросит текущий сохранённый пароль Runexis</strong>, и отправка SMS остановится до ввода пароля.
+              </div>
+              <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
+                <button type="button" class="outline" data-close-dialog>Отмена</button>
+                <button type="button" class="fn-btn-danger" id="confirm-origin-reset-btn">Сохранить и сбросить пароль</button>
+              </div>
+            </div>
+          `,
+        );
+        const dialogToken = getDialogToken('admin-dialog');
+        const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-origin-reset-btn');
+        bindGuardedClick(
+          confirmBtn,
+          async () => {
+            await submitRunexisAccess(body, hadPasswordBefore);
+            closeDialog('admin-dialog', dialogToken);
+          },
+          'Сохранение…',
+        );
+        return;
       }
+
+      await submitRunexisAccess(body, hadPasswordBefore);
     },
     'Сохранение…',
   );
@@ -507,6 +593,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
       const res = await apiRequest<TestConnectionResponse>('/api/admin/settings/test-connection', {
         method: 'POST',
       });
+      if (destroyed) return;
       testConnResult.hidden = false;
       testConnResult.dataset.variant = res.ok ? 'success' : 'danger';
       testConnResult.innerHTML = `
@@ -516,12 +603,15 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
         ${res.tokenExpiresAt ? ` · Токен до: ${escapeHtml(formatDateTime(res.tokenExpiresAt))}` : ''}
       `;
     } catch (err) {
+      if (destroyed) return;
       testConnResult.hidden = false;
       testConnResult.dataset.variant = 'danger';
       testConnResult.textContent = err instanceof ApiError ? err.message : 'Ошибка проверки подключения';
     } finally {
-      testConnBtn.disabled = false;
-      testConnBtn.textContent = 'Проверить подключение';
+      if (!destroyed && testConnBtn.isConnected) {
+        testConnBtn.disabled = false;
+        testConnBtn.textContent = 'Проверить подключение';
+      }
     }
   });
 
@@ -539,6 +629,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
             maxSmsPdu: Number(maxPduInput.value),
           },
         });
+        if (destroyed) return;
         populateSettings(updated, 'limits');
         showToast('Параметры биллинга и лимитов сохранены', 'success');
       } catch (err) {
@@ -561,6 +652,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
             publicBaseUrl: publicUrlInput.value.trim(),
           },
         });
+        if (destroyed) return;
         populateSettings(updated, 'sync');
         showToast('Настройки синхронизации сохранены', 'success');
       } catch (err) {
@@ -578,9 +670,12 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
 
     const nextDlr = dlrUrlCode.textContent || '—';
     const nextHook = inboundUrlCode.textContent || '—';
-    const curDlr =
-      settings.runexisCurrentDlrUrl || 'не возвращается API Runexis (будет перезаписан)';
-    const curHook = settings.runexisCurrentHookUrl || 'не задан';
+    const curDlr = settings.runexisWebhooksFetchError
+      ? `ошибка получения (${settings.runexisWebhooksFetchError})`
+      : settings.runexisCurrentDlrUrl || 'не возвращается API Runexis (будет перезаписан)';
+    const curHook = settings.runexisWebhooksFetchError
+      ? `ошибка получения (${settings.runexisWebhooksFetchError})`
+      : settings.runexisCurrentHookUrl || 'не задан';
 
     const dialog = openDialog(
       'admin-dialog',
@@ -607,21 +702,24 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
       `,
     );
 
+    const dialogToken = getDialogToken('admin-dialog');
     const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-apply-webhooks-btn');
-    confirmBtn?.addEventListener('click', async () => {
-      confirmBtn.disabled = true;
-      confirmBtn.textContent = 'Применение…';
-      try {
-        await apiRequest('/api/admin/settings/apply-webhooks', { method: 'POST' });
-        closeDialog('admin-dialog');
-        showToast('Глобальные вебхуки применены в Runexis', 'success');
-        await loadSettings();
-      } catch (err) {
-        confirmBtn.disabled = false;
-        confirmBtn.textContent = 'Применить глобально';
-        showToast(err instanceof ApiError ? err.message : 'Ошибка применения вебхуков', 'danger');
-      }
-    });
+    bindGuardedClick(
+      confirmBtn,
+      async () => {
+        try {
+          await apiRequest('/api/admin/settings/apply-webhooks', { method: 'POST' });
+          closeDialog('admin-dialog', dialogToken);
+          showToast('Глобальные вебхуки применены в Runexis', 'success');
+          if (!destroyed) {
+            await loadSettings('webhooks');
+          }
+        } catch (err) {
+          showToast(err instanceof ApiError ? err.message : 'Ошибка применения вебхуков', 'danger');
+        }
+      },
+      'Применение…',
+    );
   });
 
   container.querySelector<HTMLButtonElement>('#regen-secret-btn')!.addEventListener('click', () => {
@@ -642,6 +740,7 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
       `,
     );
 
+    const dialogToken = getDialogToken('admin-dialog');
     const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-regen-secret-btn');
     bindGuardedClick(
       confirmBtn,
@@ -650,11 +749,13 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
           const updated = await apiRequest<SystemSettingsDto>('/api/admin/settings/regenerate-webhook-secret', {
             method: 'POST',
           });
-          closeDialog('admin-dialog');
-          if (updated && updated.webhookSecret) {
-            populateSettings(updated, 'webhooks');
-          } else {
-            await loadSettings();
+          closeDialog('admin-dialog', dialogToken);
+          if (!destroyed) {
+            if (updated && updated.webhookSecret) {
+              populateSettings(updated, 'webhooks');
+            } else {
+              await loadSettings('webhooks');
+            }
           }
           showToast('Секрет вебхуков перегенерирован. Не забудьте применить новые URL в Runexis.', 'success');
         } catch (err) {
@@ -738,6 +839,9 @@ export function mountAdminSettings(container: HTMLElement, _ctx: AdminAppContext
   ]).then(() => monitoringPoller.start(false));
 
   return () => {
+    destroyed = true;
+    settingsReqSeq += 1;
+    queueReqSeq += 1;
     monitoringPoller.stop();
     logsTable.destroy();
     void settings;

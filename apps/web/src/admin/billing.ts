@@ -24,6 +24,9 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   let clients: AdminClientDto[] = [];
   let totalHeldKopeks = 0;
   let lastSummarySig = '';
+  let destroyed = false;
+  let summaryReqSeq = 0;
+  let clientsReqSeq = 0;
 
   container.innerHTML = `
     <div class="fn-page-header">
@@ -87,7 +90,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
           <h2 class="fn-card-title">Общий журнал операций (Ledger)</h2>
         </div>
         <div class="fn-actions-row">
-          <select id="ba-filter-client" style="width:auto;min-width:200px">
+          <select id="ba-filter-client" class="fn-inline-filter-select">
             <option value="">Все клиенты</option>
           </select>
         </div>
@@ -123,8 +126,11 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   const tbody = container.querySelector<HTMLElement>('#admin-ledger-tbody')!;
 
   const loadSummary = async (isBackground = false): Promise<boolean> => {
+    if (destroyed) return false;
+    const seq = ++summaryReqSeq;
     try {
       const s = await apiRequest<AdminBillingSummaryDto>('/api/admin/billing/summary');
+      if (destroyed || seq !== summaryReqSeq) return false;
       totalHeldKopeks = s.totalHeldKopeks;
       const nextSig = JSON.stringify(s);
       if (nextSig === lastSummarySig && lastSummarySig !== '') {
@@ -143,6 +149,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
       set('bs-topups', s.topupsMonthKopeks);
       return true;
     } catch (err) {
+      if (destroyed || seq !== summaryReqSeq) return false;
       console.error(err);
       if (isBackground) throw err;
       return false;
@@ -150,8 +157,11 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   };
 
   const loadClients = async () => {
+    if (destroyed) return;
+    const seq = ++clientsReqSeq;
     try {
       const res = await apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>('/api/admin/clients');
+      if (destroyed || seq !== clientsReqSeq) return;
       clients = Array.isArray(res) ? res : res.items ?? [];
       const opts = clients
         .map(
@@ -162,6 +172,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
       updateSelectOptionsSafely(clientSelect, `<option value="">Выберите клиента…</option>${opts}`);
       updateSelectOptionsSafely(filterClientSelect, `<option value="">Все клиенты</option>${opts}`);
     } catch (err) {
+      if (destroyed || seq !== clientsReqSeq) return;
       console.error(err);
     }
   };
@@ -258,6 +269,7 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
           body: { clientId, txType, amountKopeks, comment },
         });
         showToast('Финансовая операция проведена', 'success');
+        if (destroyed) return;
         adjustForm.reset();
         lastSummarySig = '';
         await Promise.all([
@@ -265,7 +277,9 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
           loadClients().catch(() => {}),
           ledgerTable.reset({ showLoading: false }).catch(() => {}),
         ]);
-        poller.reschedule();
+        if (!destroyed) {
+          poller.reschedule();
+        }
       } catch (err) {
         showToast(err instanceof ApiError ? err.message : 'Ошибка проведения операции', 'danger');
       }
@@ -276,7 +290,9 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
   filterClientSelect.addEventListener('change', () => {
     void ledgerTable
       .reset({ showLoading: true })
-      .catch(() => {})
+      .catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Не удалось загрузить журнал', 'danger');
+      })
       .then(() => poller.reschedule());
   });
   refreshBtn.addEventListener('click', () => {
@@ -284,7 +300,9 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
     void Promise.all([
       loadSummary(false),
       loadClients(),
-      ledgerTable.reset({ showLoading: false }).catch(() => {}),
+      ledgerTable.reset({ showLoading: false }).catch((err) => {
+        showToast(err instanceof ApiError ? err.message : 'Не удалось обновить журнал', 'danger');
+      }),
     ]).then(() => poller.reschedule());
   });
 
@@ -292,9 +310,16 @@ export function mountAdminBilling(container: HTMLElement, _ctx: AdminAppContext)
     loadSummary(false),
     loadClients(),
     ledgerTable.reset({ showLoading: true }).catch(() => {}),
-  ]).then(() => poller.start(false));
+  ]).then(() => {
+    if (!destroyed) {
+      poller.start(false);
+    }
+  });
 
   return () => {
+    destroyed = true;
+    summaryReqSeq += 1;
+    clientsReqSeq += 1;
     poller.stop();
     ledgerTable.destroy();
   };

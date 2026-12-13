@@ -236,6 +236,7 @@ export interface BulkPhoneAnalysisResult {
 export function analyzeBulkPhoneColumn(
   rows: Record<string, string>[],
   phoneColumn: string,
+  rowNumbers?: number[],
 ): BulkPhoneAnalysisResult {
   const uniqueValidRows: BulkCleanedRow[] = [];
   const duplicates: BulkDuplicateInfo[] = [];
@@ -247,7 +248,11 @@ export function analyzeBulkPhoneColumn(
   let notDefCount = 0;
 
   rows.forEach((row, idx) => {
-    const rowNum = idx + 2; // 1-based Excel row (row 1 = headers)
+    const rawRowNum = rowNumbers?.[idx];
+    const rowNum =
+      typeof rawRowNum === 'number' && Number.isInteger(rawRowNum) && rawRowNum >= 1
+        ? rawRowNum
+        : idx + 2; // 1-based Excel row (row 1 = headers)
     const rawPhone = String(row[phoneColumn] ?? '').trim();
     const check = validateRussianDefRecipient(rawPhone);
 

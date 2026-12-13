@@ -62,8 +62,10 @@ export function updateSelectOptionsSafely(
     const prevVal = select.value;
     select.innerHTML = html;
     select.dataset.fnLastOptionsHtml = html;
-    if (prevVal) {
+    if (prevVal && Array.from(select.options).some((opt) => opt.value === prevVal)) {
       select.value = prevVal;
+    } else if (select.options.length > 0) {
+      select.selectedIndex = 0;
     }
   };
 
@@ -196,6 +198,45 @@ export function txTypeLabel(txType: string): string {
   return map[txType] ?? txType;
 }
 
+function promoteToastRegionToTopLayer(region: HTMLElement): void {
+  if (typeof region.showPopover !== 'function') return;
+  if (!region.hasAttribute('popover')) {
+    region.setAttribute('popover', 'manual');
+  }
+  try {
+    let isOpen = false;
+    try {
+      isOpen = region.matches(':popover-open');
+    } catch {
+      isOpen = false;
+    }
+    if (isOpen && typeof region.hidePopover === 'function') {
+      region.hidePopover();
+    }
+    region.showPopover();
+  } catch {
+    // Ignore environments without full Popover API support
+  }
+}
+
+function hideToastRegionIfEmpty(region: HTMLElement): void {
+  if (region.childElementCount > 0) return;
+  if (typeof region.hidePopover !== 'function') return;
+  try {
+    let isOpen = true;
+    try {
+      isOpen = region.matches(':popover-open');
+    } catch {
+      isOpen = true;
+    }
+    if (isOpen) {
+      region.hidePopover();
+    }
+  } catch {
+    // Ignore environments without full Popover API support
+  }
+}
+
 export function showToast(
   message: string,
   variant: 'success' | 'danger' | 'warning' | 'info' = 'info',
@@ -206,19 +247,121 @@ export function showToast(
   const item = document.createElement('div');
   item.className = 'fn-toast';
   item.dataset.variant = variant;
-  item.textContent = message;
+
+  const textSpan = document.createElement('span');
+  textSpan.className = 'fn-toast-text';
+  textSpan.textContent = message;
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'fn-toast-close';
+  closeBtn.setAttribute('aria-label', 'Закрыть уведомление');
+  closeBtn.textContent = '×';
+
+  item.appendChild(textSpan);
+  item.appendChild(closeBtn);
   region.appendChild(item);
-  window.setTimeout(() => {
+  promoteToastRegionToTopLayer(region);
+
+  let dismissed = false;
+  let paused = false;
+  let dismissTimer: number | null = null;
+  let removeTimer: number | null = null;
+
+  const removeNow = () => {
+    if (dismissed) return;
+    dismissed = true;
+    if (dismissTimer !== null) {
+      window.clearTimeout(dismissTimer);
+      dismissTimer = null;
+    }
+    if (removeTimer !== null) {
+      window.clearTimeout(removeTimer);
+      removeTimer = null;
+    }
+    item.remove();
+    hideToastRegionIfEmpty(region);
+  };
+
+  const fadeAndRemove = () => {
+    if (dismissed) return;
+    if (paused) return;
     item.style.opacity = '0';
     item.style.transition = 'opacity 0.2s ease';
-    window.setTimeout(() => item.remove(), 220);
-  }, durationMs);
+    removeTimer = window.setTimeout(removeNow, 220);
+  };
+
+  const scheduleDismiss = (delay: number) => {
+    if (dismissTimer !== null) {
+      window.clearTimeout(dismissTimer);
+    }
+    dismissTimer = window.setTimeout(fadeAndRemove, delay);
+  };
+
+  closeBtn.addEventListener('click', removeNow);
+  item.addEventListener('pointerenter', () => {
+    paused = true;
+    if (dismissTimer !== null) {
+      window.clearTimeout(dismissTimer);
+      dismissTimer = null;
+    }
+  });
+  item.addEventListener('pointerleave', () => {
+    paused = false;
+    if (!dismissed && !item.contains(document.activeElement)) {
+      scheduleDismiss(Math.min(1800, durationMs));
+    }
+  });
+  item.addEventListener('focusin', () => {
+    paused = true;
+    if (dismissTimer !== null) {
+      window.clearTimeout(dismissTimer);
+      dismissTimer = null;
+    }
+  });
+  item.addEventListener('focusout', () => {
+    if (!item.contains(document.activeElement)) {
+      paused = false;
+      if (!dismissed) {
+        scheduleDismiss(Math.min(1800, durationMs));
+      }
+    }
+  });
+
+  scheduleDismiss(durationMs);
+}
+
+let dialogSeqCounter = 0;
+const dialogTokens = new WeakMap<HTMLDialogElement, number>();
+
+function bumpDialogToken(dialog: HTMLDialogElement): number {
+  const next = ++dialogSeqCounter;
+  dialogTokens.set(dialog, next);
+  dialog.dataset.fnDialogToken = String(next);
+  return next;
+}
+
+export function getDialogToken(dialogId: string): number {
+  const dialog = document.getElementById(dialogId) as HTMLDialogElement | null;
+  if (!dialog) return 0;
+  return dialogTokens.get(dialog) ?? 0;
+}
+
+export function isDialogTokenCurrent(dialogId: string, expectedToken: number): boolean {
+  if (expectedToken <= 0) return false;
+  const dialog = document.getElementById(dialogId) as HTMLDialogElement | null;
+  if (!dialog || !dialog.open) return false;
+  return dialogTokens.get(dialog) === expectedToken;
 }
 
 export function wireDialogClose(dialogId: string): HTMLDialogElement | null {
   const dialog = document.getElementById(dialogId) as HTMLDialogElement | null;
   if (!dialog) return null;
   let pointerDownOnBackdrop = false;
+
+  dialog.addEventListener('close', () => {
+    bumpDialogToken(dialog);
+  });
 
   dialog.addEventListener('pointerdown', (e) => {
     pointerDownOnBackdrop = e.target === dialog;
@@ -249,6 +392,7 @@ export function openDialog(
 ): HTMLDialogElement | null {
   const dialog = document.getElementById(dialogId) as HTMLDialogElement | null;
   if (!dialog) return null;
+  bumpDialogToken(dialog);
   const titleEl = dialog.querySelector('h3');
   const bodyEl = dialog.querySelector('.fn-dialog-body');
   if (titleEl) titleEl.textContent = title;
@@ -259,11 +403,17 @@ export function openDialog(
   return dialog;
 }
 
-export function closeDialog(dialogId: string): void {
+export function closeDialog(dialogId: string, expectedToken?: number): boolean {
   const dialog = document.getElementById(dialogId) as HTMLDialogElement | null;
-  if (dialog?.open) {
-    dialog.close();
+  if (!dialog) return false;
+  if (expectedToken !== undefined && dialogTokens.get(dialog) !== expectedToken) {
+    return false;
   }
+  if (dialog.open) {
+    dialog.close();
+    return true;
+  }
+  return false;
 }
 
 export function wireMobileSidebarToggle(): void {

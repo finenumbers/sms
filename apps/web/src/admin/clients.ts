@@ -15,6 +15,8 @@ import {
   bindGuardedSubmit,
   closeDialog,
   escapeHtml,
+  getDialogToken,
+  isDialogTokenCurrent,
   openDialog,
   showToast,
 } from '../lib/dom';
@@ -26,9 +28,12 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   let tariffs: AdminTariffDto[] = [];
   let numbers: AdminNumberDto[] = [];
   let isLoading = true;
+  let destroyed = false;
   let lastClientsSig = '';
   let clientsReqSeq = 0;
   let fetchAllSeq = 0;
+  let numbersDialogSeq = 0;
+  let numbersDialogAbort: AbortController | null = null;
   let deleteDialogSeq = 0;
   let deleteSummaryAbort: AbortController | null = null;
 
@@ -152,7 +157,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     const action = btn.dataset.action;
     if (action === 'impersonate') openImpersonateDialog(client);
     else if (action === 'edit') openEditDialog(client);
-    else if (action === 'numbers') openNumbersDialog(client);
+    else if (action === 'numbers') void openNumbersDialog(client);
     else if (action === 'topup') openTopupDialog(client);
     else if (action === 'password') openPasswordDialog(client);
     else if (action === 'delete') void openDeleteDialog(client);
@@ -178,13 +183,13 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
 
   const fetchClientsOnly = async (isBackground = true) => {
     // Do not race with an active full reload (clients + tariffs + numbers)
-    if (isLoading) return;
+    if (destroyed || isLoading) return;
     const seq = ++clientsReqSeq;
     try {
       const clientsRes = await apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>(
         '/api/admin/clients',
       );
-      if (seq !== clientsReqSeq || isLoading) return;
+      if (destroyed || seq !== clientsReqSeq || isLoading) return;
       const nextClients = Array.isArray(clientsRes) ? clientsRes : clientsRes.items ?? [];
       const nextSig = computeClientsSig(nextClients);
       clients = nextClients;
@@ -195,6 +200,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       lastClientsSig = nextSig;
       renderTable(isBackground && hadPrev);
     } catch (err) {
+      if (destroyed) return;
       if (!isBackground && lastClientsSig === '') {
         tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить клиентов</td></tr>`;
       }
@@ -204,6 +210,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   };
 
   const fetchAll = async () => {
+    if (destroyed) return;
     const seq = ++fetchAllSeq;
     // Invalidate any in-flight background fetchClientsOnly request
     clientsReqSeq += 1;
@@ -214,7 +221,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         apiRequest<AdminTariffDto[] | { items: AdminTariffDto[] }>('/api/admin/tariffs'),
         apiRequest<AdminNumberDto[] | { items: AdminNumberDto[] }>('/api/admin/numbers'),
       ]);
-      if (seq !== fetchAllSeq) return;
+      if (destroyed || seq !== fetchAllSeq) return;
       clients = Array.isArray(clientsRes) ? clientsRes : clientsRes.items ?? [];
       tariffs = Array.isArray(tariffsRes) ? tariffsRes : tariffsRes.items ?? [];
       numbers = Array.isArray(numbersRes) ? numbersRes : numbersRes.items ?? [];
@@ -222,6 +229,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       lastClientsSig = computeClientsSig(clients);
       renderTable(hadPrev);
     } catch (err) {
+      if (destroyed) return;
       if (seq === fetchAllSeq && lastClientsSig === '') {
         tbody.innerHTML = `<tr><td colspan="6" class="fn-empty-state">Не удалось загрузить клиентов</td></tr>`;
       }
@@ -328,6 +336,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       `,
     );
 
+    const dialogToken = getDialogToken('admin-dialog');
     const form = dialog?.querySelector<HTMLFormElement>('#create-client-form');
     bindGuardedSubmit(
       form,
@@ -341,6 +350,10 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
           initialBalanceKopeks = rubToKopeks(rubRaw);
         } catch {
           showToast('Некорректная сумма стартового баланса', 'danger');
+          return;
+        }
+        if (initialBalanceKopeks < 0) {
+          showToast('Стартовый баланс не может быть отрицательным', 'danger');
           return;
         }
 
@@ -359,9 +372,11 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
               initialBalanceComment: String(fd.get('initialBalanceComment') ?? '').trim() || undefined,
             },
           });
-          closeDialog('admin-dialog');
+          closeDialog('admin-dialog', dialogToken);
           showToast('Клиент создан', 'success');
-          await fetchAll();
+          if (!destroyed) {
+            await fetchAll();
+          }
         } catch (err) {
           showToast(err instanceof ApiError ? err.message : 'Ошибка создания клиента', 'danger');
         }
@@ -407,6 +422,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       `,
     );
 
+    const dialogToken = getDialogToken('admin-dialog');
     const form = dialog?.querySelector<HTMLFormElement>('#edit-client-form');
     bindGuardedSubmit(
       form,
@@ -422,9 +438,11 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
               isActive: fd.get('isActive') === 'on',
             },
           });
-          closeDialog('admin-dialog');
+          closeDialog('admin-dialog', dialogToken);
           showToast('Данные клиента обновлены', 'success');
-          await fetchAll();
+          if (!destroyed) {
+            await fetchAll();
+          }
         } catch (err) {
           showToast(err instanceof ApiError ? err.message : 'Ошибка обновления клиента', 'danger');
         }
@@ -433,68 +451,149 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
     );
   };
 
-  const openNumbersDialog = (client: AdminClientDto) => {
-    const eligible = numbers.filter(
-      (n) => n.assignedClientId === null || n.assignedClientId === client.id,
+  const openNumbersDialog = async (client: AdminClientDto) => {
+    const seq = ++numbersDialogSeq;
+    numbersDialogAbort?.abort();
+    const controller = new AbortController();
+    numbersDialogAbort = controller;
+
+    const title = `Номера клиента: ${client.companyName}`;
+    openDialog(
+      'admin-dialog',
+      title,
+      `<div class="fn-loading-state">Загрузка актуального списка SMS-номеров…</div>`,
     );
-    const assignedSet = new Set(client.numbers);
+    const loadingToken = getDialogToken('admin-dialog');
+
+    let freshNumbers: AdminNumberDto[];
+    let freshClient = client;
+    try {
+      const [numbersRes, clientsRes] = await Promise.all([
+        apiRequest<AdminNumberDto[] | { items: AdminNumberDto[] }>('/api/admin/numbers', {
+          signal: controller.signal,
+        }),
+        apiRequest<AdminClientDto[] | { items: AdminClientDto[] }>('/api/admin/clients', {
+          signal: controller.signal,
+        }),
+      ]);
+      if (
+        destroyed ||
+        seq !== numbersDialogSeq ||
+        controller.signal.aborted ||
+        !isDialogTokenCurrent('admin-dialog', loadingToken)
+      ) {
+        return;
+      }
+      freshNumbers = Array.isArray(numbersRes) ? numbersRes : numbersRes.items ?? [];
+      numbers = freshNumbers;
+      const freshClients = Array.isArray(clientsRes) ? clientsRes : clientsRes.items ?? [];
+      const foundFresh = freshClients.find((c) => c.id === client.id);
+      if (foundFresh) {
+        freshClient = foundFresh;
+      }
+    } catch (err) {
+      if (
+        destroyed ||
+        seq !== numbersDialogSeq ||
+        controller.signal.aborted ||
+        !isDialogTokenCurrent('admin-dialog', loadingToken)
+      ) {
+        return;
+      }
+      const msg = err instanceof ApiError ? err.message : 'Не удалось загрузить актуальный список номеров';
+      openDialog(
+        'admin-dialog',
+        title,
+        `
+          <div class="fn-form-stack">
+            <div class="fn-alert" data-variant="danger">${escapeHtml(msg)}</div>
+            <div class="fn-actions-row" style="justify-content:flex-end">
+              <button type="button" class="outline" data-close-dialog>Закрыть</button>
+            </div>
+          </div>
+        `,
+      );
+      showToast(msg, 'danger');
+      return;
+    } finally {
+      if (numbersDialogAbort === controller) {
+        numbersDialogAbort = null;
+      }
+    }
+
+    const eligible = freshNumbers.filter(
+      (n) => n.assignedClientId === null || n.assignedClientId === freshClient.id,
+    );
+    const eligibleSet = new Set(eligible.map((n) => n.phoneNumber));
+    const assignedSet = new Set(freshClient.numbers);
+    const retainedOnlyNumbers = freshClient.numbers.filter((num) => !eligibleSet.has(num));
+
+    const checkboxesHtml = [
+      ...eligible.map(
+        (n) => `
+          <label class="fn-checkbox-label">
+            <input type="checkbox" name="numbers" value="${escapeHtml(n.phoneNumber)}" ${
+              assignedSet.has(n.phoneNumber) ? 'checked' : ''
+            } />
+            <span class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</span>
+            <span class="fn-field-hint">
+              ${escapeHtml(n.garTerritory || n.cityName || n.regionName || '')}
+              · SMS: ${n.smsDomOut ? 'РФ ✓' : 'РФ ✗'} / ${n.smsIntOut ? 'МН ✓' : 'МН ✗'} / ${n.smsIn ? 'Вх ✓' : 'Вх ✗'}
+            </span>
+          </label>
+        `,
+      ),
+      ...retainedOnlyNumbers.map(
+        (phoneNum) => `
+          <label class="fn-checkbox-label">
+            <input type="checkbox" name="numbers" value="${escapeHtml(phoneNum)}" checked />
+            <span class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(phoneNum))}</span>
+            <span class="fn-field-hint" style="color:var(--fn-warning)">
+              исходящие SMS отключены в шлюзе — останется привязан, пока вы не снимете галочку
+            </span>
+          </label>
+        `,
+      ),
+    ].join('');
 
     const dialog = openDialog(
       'admin-dialog',
-      `Номера клиента: ${client.companyName}`,
+      `Номера клиента: ${freshClient.companyName}`,
       `
         <form id="assign-numbers-form" class="fn-form-stack">
           <p class="fn-card-desc">Выберите SMS-номера, привязанные к этому клиенту. Доступны только номера с поддержкой исходящих SMS; один номер может принадлежать только одному активному клиенту.</p>
           ${
-            isLoading
-              ? `<div class="fn-loading-state">Загрузка доступных SMS-номеров…</div>`
-              : eligible.length === 0
-                ? `<div class="fn-alert" data-variant="warning">Нет доступных номеров с поддержкой отправки SMS. Синхронизируйте номера в разделе «Номера».</div>`
-                : `<div style="max-height:260px;overflow-y:auto;border:1px solid var(--fn-border);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px">
-                    ${eligible
-                      .map(
-                        (n) => `
-                          <label class="fn-checkbox-label">
-                            <input type="checkbox" name="numbers" value="${escapeHtml(n.phoneNumber)}" ${
-                              assignedSet.has(n.phoneNumber) ? 'checked' : ''
-                            } />
-                            <span class="tabular" style="font-weight:600;white-space:nowrap">${escapeHtml(formatPhoneDisplay(n.phoneNumber))}</span>
-                            <span class="fn-field-hint">
-                              ${escapeHtml(n.garTerritory || n.cityName || n.regionName || '')}
-                              · SMS: ${n.smsDomOut ? 'РФ ✓' : 'РФ ✗'} / ${n.smsIntOut ? 'МН ✓' : 'МН ✗'} / ${n.smsIn ? 'Вх ✓' : 'Вх ✗'}
-                            </span>
-                          </label>
-                        `,
-                      )
-                      .join('')}
-                  </div>`
+            eligible.length === 0 && retainedOnlyNumbers.length === 0
+              ? `<div class="fn-alert" data-variant="warning">Нет доступных номеров с поддержкой отправки SMS. Синхронизируйте номера в разделе «Номера».</div>`
+              : `<div style="max-height:260px;overflow-y:auto;border:1px solid var(--fn-border);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px">
+                  ${checkboxesHtml}
+                </div>`
           }
           <div class="fn-actions-row" style="justify-content:flex-end;margin-top:6px">
             <button type="button" class="outline" data-close-dialog>Отмена</button>
-            <button type="submit" class="fn-btn-yellow" ${isLoading ? 'disabled' : ''}>Сохранить номера</button>
+            <button type="submit" class="fn-btn-yellow">Сохранить номера</button>
           </div>
         </form>
       `,
     );
 
+    const formToken = getDialogToken('admin-dialog');
     const form = dialog?.querySelector<HTMLFormElement>('#assign-numbers-form');
     bindGuardedSubmit(
       form,
       async () => {
-        if (isLoading) {
-          showToast('Дождитесь окончания загрузки списка SMS-номеров', 'info');
-          return;
-        }
         const fd = new FormData(form!);
         const selected = fd.getAll('numbers').map(String);
         try {
-          await apiRequest(`/api/admin/clients/${client.id}/numbers`, {
+          await apiRequest(`/api/admin/clients/${freshClient.id}/numbers`, {
             method: 'PUT',
             body: { numbers: selected },
           });
-          closeDialog('admin-dialog');
+          closeDialog('admin-dialog', formToken);
           showToast('Привязка номеров обновлена', 'success');
-          await fetchAll();
+          if (!destroyed) {
+            await fetchAll();
+          }
         } catch (err) {
           showToast(err instanceof ApiError ? err.message : 'Ошибка привязки номеров', 'danger');
         }
@@ -526,6 +625,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       `,
     );
 
+    const dialogToken = getDialogToken('admin-dialog');
     const form = dialog?.querySelector<HTMLFormElement>('#quick-topup-form');
     bindGuardedSubmit(
       form,
@@ -552,9 +652,11 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
               comment: String(fd.get('comment') ?? '').trim(),
             },
           });
-          closeDialog('admin-dialog');
+          closeDialog('admin-dialog', dialogToken);
           showToast(`Баланс пополнен на ${formatKopeks(amountKopeks)}`, 'success');
-          await fetchAll();
+          if (!destroyed) {
+            await fetchAll();
+          }
         } catch (err) {
           showToast(err instanceof ApiError ? err.message : 'Ошибка пополнения баланса', 'danger');
         }
@@ -593,6 +695,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       `,
     );
 
+    const dialogToken = getDialogToken('admin-dialog');
     const form = dialog?.querySelector<HTMLFormElement>('#reset-password-form');
     bindGuardedSubmit(
       form,
@@ -608,7 +711,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
               password,
             },
           });
-          closeDialog('admin-dialog');
+          closeDialog('admin-dialog', dialogToken);
           showToast('Пароль успешно обновлён', 'success');
         } catch (err) {
           showToast(err instanceof ApiError ? err.message : 'Ошибка сброса пароля', 'danger');
@@ -644,6 +747,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       `,
     );
 
+    const dialogToken = getDialogToken('admin-dialog');
     const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-impersonate-btn');
     confirmBtn?.addEventListener('click', async () => {
       confirmBtn.disabled = true;
@@ -664,7 +768,13 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
           `/api/admin/clients/${client.id}/impersonate`,
           { method: 'POST' },
         );
-        closeDialog('admin-dialog');
+        if (destroyed || !isDialogTokenCurrent('admin-dialog', dialogToken)) {
+          if (popup && !popup.closed) {
+            popup.close();
+          }
+          return;
+        }
+        closeDialog('admin-dialog', dialogToken);
         showToast(`Открыт кабинет клиента «${res.companyName}»`, 'success');
         if (popup && !popup.closed) {
           popup.location.href = res.redirectUrl || '/';
@@ -675,8 +785,10 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         if (popup && !popup.closed) {
           popup.close();
         }
-        confirmBtn.disabled = false;
-        confirmBtn.textContent = 'Открыть кабинет';
+        if (confirmBtn.isConnected) {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = 'Открыть кабинет';
+        }
         showToast(
           err instanceof ApiError ? err.message : 'Не удалось открыть клиентский кабинет',
           'danger',
@@ -697,6 +809,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       title,
       `<div class="fn-loading-state">Подсчёт связанных данных клиента…</div>`,
     );
+    const loadingToken = getDialogToken('admin-dialog');
 
     let summary: AdminClientDeleteSummaryDto;
     try {
@@ -705,7 +818,14 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
         { signal: controller.signal },
       );
     } catch (err) {
-      if (seq !== deleteDialogSeq || controller.signal.aborted || !dialogEl?.open) return;
+      if (
+        destroyed ||
+        seq !== deleteDialogSeq ||
+        controller.signal.aborted ||
+        !isDialogTokenCurrent('admin-dialog', loadingToken)
+      ) {
+        return;
+      }
       const msg = err instanceof ApiError ? err.message : 'Не удалось получить сводку по клиенту';
       openDialog(
         'admin-dialog',
@@ -727,7 +847,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       }
     }
 
-    if (seq !== deleteDialogSeq || !dialogEl?.open) return;
+    if (destroyed || seq !== deleteDialogSeq || !isDialogTokenCurrent('admin-dialog', loadingToken)) return;
 
     const assignedNumsText =
       summary.assignedNumbers.length > 0
@@ -784,6 +904,7 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
       `,
     );
 
+    const deleteFormToken = getDialogToken('admin-dialog');
     const form = dialog?.querySelector<HTMLFormElement>('#delete-client-form');
     const confirmInput = dialog?.querySelector<HTMLInputElement>('#delete-client-confirm-input');
     const confirmBtn = dialog?.querySelector<HTMLButtonElement>('#confirm-delete-client-btn');
@@ -810,14 +931,16 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
           `/api/admin/clients/${client.id}`,
           { method: 'DELETE' },
         );
-        closeDialog('admin-dialog');
+        closeDialog('admin-dialog', deleteFormToken);
         showToast(
           `Клиент «${res.companyName}» полностью удалён (SMS: ${res.deleted.outgoingMessages + res.deleted.incomingMessages}, операций: ${res.deleted.balanceTransactions})`,
           'success',
         );
-        lastClientsSig = '';
-        await fetchAll().catch(() => {});
-        poller.reschedule();
+        if (!destroyed) {
+          lastClientsSig = '';
+          await fetchAll().catch(() => {});
+          poller.reschedule();
+        }
       } catch (err) {
         deleting = false;
         if (confirmBtn && confirmBtn.isConnected) {
@@ -838,6 +961,9 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   });
 
   const onDialogClose = () => {
+    numbersDialogSeq += 1;
+    numbersDialogAbort?.abort();
+    numbersDialogAbort = null;
     deleteDialogSeq += 1;
     deleteSummaryAbort?.abort();
     deleteSummaryAbort = null;
@@ -853,6 +979,12 @@ export function mountAdminClients(container: HTMLElement, _ctx: AdminAppContext)
   void fetchAll().then(() => poller.start(false));
 
   return () => {
+    destroyed = true;
+    clientsReqSeq += 1;
+    fetchAllSeq += 1;
+    numbersDialogSeq += 1;
+    numbersDialogAbort?.abort();
+    numbersDialogAbort = null;
     deleteDialogSeq += 1;
     deleteSummaryAbort?.abort();
     deleteSummaryAbort = null;

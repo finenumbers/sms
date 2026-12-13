@@ -144,6 +144,7 @@ export interface ParsedXlsxResponse {
   totalRows: number;
   emptyRowsRemoved?: number;
   rows: Record<string, string>[];
+  rowNumbers?: number[];
   maxSmsPdu?: number;
 }
 
@@ -390,6 +391,7 @@ export interface SystemSettingsDto {
   inboundWebhookUrl?: string;
   runexisCurrentDlrUrl?: string | null;
   runexisCurrentHookUrl?: string | null;
+  runexisWebhooksFetchError?: string | null;
   lastNumbersSyncAt?: string | null;
   lastPollAt?: string | null;
 }

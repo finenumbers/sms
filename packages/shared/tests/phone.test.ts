@@ -215,4 +215,19 @@ describe('Russian DEF validation & bulk phone column analysis', () => {
     expect(blocked.issues).toHaveLength(3);
     expect(blocked.blockingSummary).toContain('DEF');
   });
+
+  it('analyzeBulkPhoneColumn preserves exact Excel rowNumbers when empty rows were skipped', () => {
+    const res = analyzeBulkPhoneColumn(
+      [
+        { phone: '+7 (999) 111-22-33' },
+        { phone: '89991112233' },
+        { phone: '+7 (495) 123-45-67' },
+      ],
+      'phone',
+      [2, 7, 15],
+    );
+    expect(res.uniqueValidRows[0].rowNum).toBe(2);
+    expect(res.duplicates[0]).toMatchObject({ rowNum: 7, firstRowNum: 2 });
+    expect(res.issues[0]).toMatchObject({ rowNum: 15, reason: 'not_def' });
+  });
 });
